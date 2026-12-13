@@ -11,6 +11,8 @@ const APP_DIR: &str = "AES_Oxide";
 #[serde(default, rename_all = "PascalCase")]
 pub struct Settings {
     pub window: Window,
+    /// Virtual window size at which the main widgets have their preferred size.
+    pub widget_canvas: [f32; 2],
     pub clock: Clock,
     pub player: Player,
     /// The "Player Info" widget (Lacrima's WidgetSettingsKey=PlayerInfo)
@@ -868,6 +870,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             window: Window::default(),
+            widget_canvas: [0.0; 2],
             clock: Clock::default(),
             player: Player::default(),
             player_info: Player::default(),

@@ -484,6 +484,47 @@ struct SwitchSettle {
     sent: std::time::Instant,
     /// The switch resized the window (not the Wayland subsurface).
     resize: bool,
+    wayland: bool,
+    saw_target: bool,
+    floor: SwitchFloor,
+}
+
+#[derive(PartialEq)]
+enum SwitchFloor {
+    Normal,
+    Raised,
+    Restored,
+}
+
+impl SwitchSettle {
+    fn ready(&mut self, size: Vec2, target: Vec2, elapsed: f32) -> bool {
+        if self.wayland {
+            // A client resize can reach egui before a pending compositor
+            // configure restores the old geometry. Keep the saved target
+            // intact through that race, but allow a new manual size.
+            self.saw_target |= switch_size_applied(size, target);
+            if self.saw_target && elapsed < 1.5 {
+                return !switch_size_applied(size, target)
+                    && !switch_size_applied(size, self.from);
+            }
+        }
+        size_mirror_ready(size, target, self.from, Some(elapsed))
+    }
+
+    fn retry_min(&self, size: Vec2, target: Vec2, min: Vec2, elapsed: f32) -> Vec2 {
+        // A tiled Wayland window can ignore request_inner_size entirely.
+        // Advertise the larger minimum for one retry interval so the
+        // compositor can negotiate the expansion. Never pin a user resize.
+        if self.wayland && self.floor == SwitchFloor::Normal && elapsed < 1.0
+            && switch_size_applied(size, self.from)
+        {
+            return Vec2::new(
+                if size.x < target.x { target.x } else { min.x },
+                if size.y < target.y { target.y } else { min.y },
+            );
+        }
+        min
+    }
 }
 
 /// Launch geometry `(inner size, min size, position)`. The persisted
@@ -877,6 +918,7 @@ struct AesRustApp {
     /// stays off until the window reaches the new shell's size (see
     /// `size_mirror_ready`).
     switch_settle: Option<SwitchSettle>,
+    wayland: bool,
     /// Wayland-only floating mini window (subsurface + private egui
     /// context). None on X11/Windows — they keep the resize path.
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -2052,6 +2094,10 @@ impl AesRustApp {
             dpi_base,
             mode_switch: None,
             switch_settle: None,
+            wayland: {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                matches!(cc.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
+            },
             #[cfg(all(unix, not(target_os = "macos")))]
             miniwin: None,
             #[cfg(all(unix, not(target_os = "macos")))]
@@ -2944,25 +2990,33 @@ impl AesRustApp {
             } else {
                 Vec2::new(w.width.max(360.0), w.height.max(260.0))
             };
-            let since = self.switch_settle.as_ref().map(|s| s.at.elapsed().as_secs_f32());
-            let from = self.switch_settle.as_ref().map_or(cur_size, |s| s.from);
-            let ready = size_mirror_ready(cur_size, target, from, since);
-            if ready {
-                self.switch_settle = None;
-            } else if let Some(s) = &mut self.switch_settle {
-                if s.resize
-                    && switch_resend_due(
-                        cur_size,
-                        target,
-                        s.at.elapsed().as_secs_f32(),
-                        s.sent.elapsed().as_secs_f32(),
-                    )
+            let min = if w.mini { mini::MIN_SIZE } else { Vec2::new(360.0, 260.0) };
+            let ready = self.switch_settle.as_mut().is_none_or(|s| {
+                let elapsed = s.at.elapsed().as_secs_f32();
+                let since_sent = s.sent.elapsed().as_secs_f32();
+                let ready = s.ready(cur_size, target, elapsed);
+                let retry = s.resize && switch_resend_due(cur_size, target, elapsed, since_sent);
+                if s.floor == SwitchFloor::Raised
+                    && (ready || since_sent >= 0.25 || maximized || is_fullscreen)
                 {
-                    let min = if w.mini { mini::MIN_SIZE } else { Vec2::new(360.0, 260.0) };
                     ui.ctx().send_viewport_cmd(ViewportCommand::MinInnerSize(min));
+                    s.floor = SwitchFloor::Restored;
+                } else if !ready && retry && !maximized && !is_fullscreen {
+                    let floor = s.retry_min(cur_size, target, min, elapsed);
+                    ui.ctx().send_viewport_cmd(ViewportCommand::MinInnerSize(floor));
                     ui.ctx().send_viewport_cmd(ViewportCommand::InnerSize(target));
+                    if floor != min {
+                        s.floor = SwitchFloor::Raised;
+                    }
                     s.sent = std::time::Instant::now();
                 }
+                if s.floor == SwitchFloor::Raised {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                }
+                ready
+            });
+            if ready {
+                self.switch_settle = None;
             }
             ready
         };
@@ -3619,6 +3673,20 @@ impl AesRustApp {
         {
             ui.ctx().request_repaint();
         }
+        let (widget_area, widget_scale) = if !settings.window.mini && frame_rect.is_positive()
+            && content.is_positive()
+        {
+            widgets::layout(
+                [&mut clock.frame, &mut player_widget.frame, &mut player_info.frame],
+                &mut settings.widget_canvas,
+                frame_rect,
+                content,
+                MENU_DOCK_HEIGHT - MENU_DOCK_OVERLAP + (MENU_BUTTON_HEIGHT + MENU_ICON_SIZE) * 0.5,
+                s,
+            )
+        } else {
+            (content, s)
+        };
         // Feed the shadertoy's iChannel0 spectrum texture + iMouse, and
         // keep the GPU selection in sync with the persisted name (the
         // UI-tab ComboBox writes settings, this applies it live).
@@ -3712,6 +3780,9 @@ impl AesRustApp {
                     from,
                     sent: now,
                     resize: !via_subsurface,
+                    wayland: self.wayland && !via_subsurface,
+                    saw_target: false,
+                    floor: SwitchFloor::Normal,
                 });
             }
             // Smoothstep on both halves — the veil eases in, sits at
@@ -3831,6 +3902,7 @@ impl AesRustApp {
                                 &mut player_widget.frame,
                                 &mut player_info.frame,
                                 widget_edit,
+                                &mut settings.widget_canvas,
                                 content,
                                 frame_rect,
                                 s,
@@ -4134,21 +4206,21 @@ impl AesRustApp {
                         }
                         let cout = clock.ui(
                             ui,
-                            content,
+                            widget_area,
                             frame_rect,
                             *widget_edit && view_interactive,
                             elapsed,
-                            s,
+                            widget_scale,
                         );
                         ended = cout.ended;
                         let pout = player_widget.ui(
                             ui,
-                            content,
+                            widget_area,
                             frame_rect,
                             *widget_edit && view_interactive,
                             view_interactive,
                             elapsed,
-                            s,
+                            widget_scale,
                             playing_cover.as_ref(),
                             player
                                 .as_ref()
@@ -4193,11 +4265,11 @@ impl AesRustApp {
                             .map(|tp| carousel.display_for(tp));
                         let iout = player_info.ui(
                             ui,
-                            content,
+                            widget_area,
                             frame_rect,
                             *widget_edit && view_interactive,
                             elapsed,
-                            s,
+                            widget_scale,
                             info_track
                                 .as_ref()
                                 .map(|(t, a, al)| (t.as_str(), a.as_str(), al.as_str())),
@@ -4211,6 +4283,10 @@ impl AesRustApp {
                                 .unwrap_or(0.0),
                         );
                         ended = ended || iout.ended;
+                        if ended && widget_scale >= s * 0.999 {
+                            // A layout edited at full size defines its own reference window.
+                            settings.widget_canvas = (frame_rect.size() / s).into();
+                        }
                         for r in [cout.menu_resp, pout.menu_resp, iout.menu_resp]
                             .into_iter()
                             .flatten()
@@ -4222,6 +4298,7 @@ impl AesRustApp {
                                     &mut player_widget.frame,
                                     &mut player_info.frame,
                                     widget_edit,
+                                    &mut settings.widget_canvas,
                                     content,
                                     frame_rect,
                                     s,
@@ -5756,7 +5833,7 @@ impl AesRustApp {
                 let (mut differs, mut pdiffers, mut idiffers) = (false, false, false);
                 if !settings.window.mini {
                 let off = clock.anchor_offset(frame_rect);
-                let wsize = clock.rect.size() / s;
+                let wsize = clock.preferred_size();
                 differs = settings.clock.left != off.x
                     || settings.clock.top != off.y
                     || settings.clock.width != wsize.x
@@ -5769,7 +5846,7 @@ impl AesRustApp {
                 settings.clock.visible = clock.visible;
                 // The turntable widget persists the same way.
                 let poff = player_widget.anchor_offset(frame_rect);
-                let psize = player_widget.rect.size() / s;
+                let psize = player_widget.preferred_size();
                 pdiffers = settings.player.left != poff.x
                     || settings.player.top != poff.y
                     || settings.player.width != psize.x
@@ -5782,7 +5859,7 @@ impl AesRustApp {
                 settings.player.visible = player_widget.visible;
                 // The PlayerInfo strip persists the same way.
                 let ioff = player_info.anchor_offset(frame_rect);
-                let isize = player_info.rect.size() / s;
+                let isize = player_info.preferred_size();
                 idiffers = settings.player_info.left != ioff.x
                     || settings.player_info.top != ioff.y
                     || settings.player_info.width != isize.x
@@ -6234,6 +6311,7 @@ fn widget_menu(
     player: &mut widgets::WidgetFrame,
     player_info: &mut widgets::WidgetFrame,
     widget_edit: &mut bool,
+    canvas: &mut [f32; 2],
     content: Rect,
     frame: Rect,
     s: f32,
@@ -6273,6 +6351,7 @@ fn widget_menu(
     }
     ui.checkbox(widget_edit, "Widget Edit Mode");
     if ui.button("Reset Widget Layout").clicked() {
+        *canvas = (frame.size() / s).into();
         clock.reset(content, frame, s);
         player.reset(content, frame, s);
         player_info.reset(content, frame, s);
@@ -10703,6 +10782,32 @@ mod tests {
         assert!(!switch_resend_due(mini, normal, 0.5, 0.1), "paced");
         assert!(!switch_resend_due(normal, normal, 0.5, 0.3), "applied");
         assert!(!switch_resend_due(mini, normal, 3.5, 0.3), "gives up");
+    }
+
+    #[test]
+    fn wayland_switch_survives_late_mini_configure() {
+        let mini = Vec2::new(510.0, 620.0);
+        let full = Vec2::new(1280.0, 800.0);
+        let min = Vec2::new(360.0, 260.0);
+        let now = std::time::Instant::now();
+        let mut pending = SwitchSettle {
+            at: now, sent: now, from: mini, resize: true,
+            wayland: true, saw_target: false, floor: SwitchFloor::Normal,
+        };
+        assert!(!pending.ready(full, full, 0.02));
+        assert!(!pending.ready(mini, full, 0.45));
+        assert_eq!(pending.retry_min(mini, full, min, 0.45), full);
+        pending.floor = SwitchFloor::Raised;
+        assert_eq!(pending.retry_min(mini, full, min, 0.7), min);
+        pending.floor = SwitchFloor::Restored;
+        assert_eq!(pending.retry_min(mini, full, min, 0.8), min);
+        assert!(pending.ready(Vec2::new(940.0, 700.0), full, 0.8));
+        assert!(!pending.ready(mini, full, 5.0));
+        assert!(pending.ready(full, full, 5.1));
+        pending.floor = SwitchFloor::Normal;
+        pending.wayland = false;
+        assert!(pending.ready(full, full, 0.02));
+        assert_eq!(pending.retry_min(mini, full, min, 0.45), min);
     }
 
     /// The switch veil lifts only once the window has the target size

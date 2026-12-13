@@ -45,10 +45,67 @@ fn player_default(content: Rect, frame: Rect, s: f32) -> Rect {
     Rect::from_min_size(frame.center() - d.center.to_vec2(), size)
 }
 
-/// Translate `r` inside `bounds` without ever resizing: if the widget
-/// is larger than the content on an axis it pins to that edge and
-/// overflows (the painter clips it). A small window must not shrink
-/// a fixed-size widget — the size would persist permanently.
+fn widget_bounds(content: Rect) -> Rect {
+    let margin = EDIT_MARGIN.min(content.size().min_elem() * 0.2);
+    content.shrink(margin)
+}
+
+/// Use one scale for the three widgets. The menu and title bar keep their own scale.
+pub fn layout(
+    widgets: [&mut WidgetFrame; 3],
+    canvas: &mut [f32; 2],
+    frame: Rect,
+    content: Rect,
+    dock: f32,
+    s: f32,
+) -> (Rect, f32) {
+    let mut area = content;
+    let reserve = (dock * s).min(content.height() * 0.65);
+    area.max.y -= reserve;
+    let window = frame.size() / s;
+    let mut design = Vec2::from(*canvas);
+    if design.min_elem() <= 0.0 {
+        // Older settings store sizes and focus fractions only. Infer the
+        // smallest canvas that could have held those widgets at full size.
+        design = Vec2::ZERO;
+        for w in widgets.iter() {
+            let Some(f) = w.anchor else { continue };
+            if !w.visible || f.min_elem() <= 0.0 || f.max_elem() >= 1.0 {
+                continue;
+            }
+            let r = w.rect_at_focus(Pos2::ZERO, w.preferred);
+            let before = Vec2::new(0.0, (content.top() - frame.top()) / s) - r.min.to_vec2();
+            let after = r.max.to_vec2() + Vec2::new(0.0, dock);
+            design = design.max(before / f).max(after / (Vec2::splat(1.0) - f));
+        }
+        if design.min_elem() <= 0.0 {
+            design = window;
+        } else {
+            // The edit handles sit just outside the widget rectangles.
+            design.x += 2.0 * EDIT_MARGIN / s;
+        }
+        *canvas = design.into();
+    }
+    let bars = (frame.height() - area.height()) / s;
+    // The turntable stays on the shader origin. Reserve space below that
+    // point for the track information even as the fixed dock approaches it.
+    let bottom = (reserve + EDIT_MARGIN) / s;
+    let below_center = (window.y * 0.5 - bottom).max((window.y - bars) * 0.25);
+    let width = widget_bounds(area).width() / s;
+    let ratio = (width / (design.x - 2.0 * EDIT_MARGIN / s).max(1.0))
+        .min((window.y - bars) / (design.y - bars).max(1.0))
+        .min(below_center / (design.y * 0.5 - bottom).max(1.0))
+        .clamp(0.01, 1.0);
+    let scale = s * ratio;
+    for w in widgets {
+        if w.anchor.is_none() {
+            w.reset(content, frame, s);
+        }
+        w.begin(area, frame, scale);
+    }
+    (area, scale)
+}
+
 fn fit_inside(rect: Rect, bounds: Rect) -> Rect {
     let (w, h) = (rect.width(), rect.height());
     let x = if w <= bounds.width() {
@@ -98,8 +155,6 @@ pub struct WidgetFrame {
     pub visible: bool,
     /// True while the user is moving/resizing the widget.
     pub dragging: bool,
-    saved_offset: Option<Vec2>,
-    saved_size: Option<Vec2>,
     /// Canonical placement — the widget's FOCUS point as a fraction
     /// of the whole window, captured once and re-evaluated every
     /// frame, so the layout always looks the same at any window size
@@ -110,7 +165,7 @@ pub struct WidgetFrame {
     /// tonearm jutting right, so anchoring the rect center would
     /// drift the disc off the window center as it widens.
     focus: fn(Rect) -> Pos2,
-    last_scale: f32,
+    preferred: Vec2,
     /// Rect at drag start — `drag_delta` applies to this snapshot, not
     /// the live rect (which would compound the delta every frame).
     drag_from: Option<Rect>,
@@ -141,11 +196,9 @@ impl WidgetFrame {
             rect: Rect::NOTHING,
             visible: saved.map(|s| s.2).unwrap_or(true),
             dragging: false,
-            saved_offset: saved.map(|s| s.0),
-            saved_size: saved.map(|s| s.1),
-            anchor: None,
+            anchor: saved.map(|s| s.0),
             focus,
-            last_scale: 0.0,
+            preferred: saved.map_or(Vec2::ZERO, |v| v.1),
             drag_from: None,
             default_rect,
             min_size,
@@ -155,6 +208,7 @@ impl WidgetFrame {
 
     pub fn reset(&mut self, content: Rect, frame: Rect, s: f32) {
         self.rect = (self.default_rect)(content, frame, s);
+        self.preferred = self.rect.size() / s;
         let r = self.rect;
         self.anchor = Some(self.anchor_of(r, frame));
     }
@@ -178,59 +232,21 @@ impl WidgetFrame {
     /// Initialize the rect (or restore it) and re-place it as the
     /// window/scale changes. `frame` is the whole window — anchoring
     /// there (not `content`) keeps widgets at the same screen spot
-    /// when the title bar collapses in fullscreen. Returns `visible`.
-    fn begin(&mut self, content: Rect, frame: Rect, s: f32) -> bool {
-        if !self.rect.is_finite() || !self.rect.is_positive() {
-            // The anchor derives from the UNCLAMPED intent — on a
-            // transient small first frame the display rect pins to an
-            // edge, and anchoring THAT would glue the widget to the
-            // corner permanently (the random drift on fresh builds).
-            let (rect, intent) = match (self.saved_offset, self.saved_size) {
-                (Some(off), Some(size)) => {
-                    // Offset is the widget FOCUS as a fraction of the
-                    // whole window, so a widget keeps its screen spot
-                    // in any mode; size is absolute virtual units
-                    // (logical ÷ s at save, × s at restore) — neither
-                    // fullscreen nor a differently-scaled monitor
-                    // inflates widgets.
-                    let restored =
-                        self.rect_at_focus(frame.min + off * frame.size(), size * s);
-                    (fit_inside(restored, content.shrink(EDIT_MARGIN)), restored)
-                }
-                _ => {
-                    let r = (self.default_rect)(content, frame, s);
-                    (r, r)
-                }
-            };
-            self.rect = rect;
-            self.anchor = Some(self.anchor_of(intent, frame));
+    /// when the title bar collapses in fullscreen.
+    fn begin(&mut self, content: Rect, frame: Rect, s: f32) {
+        if self.anchor.is_none() {
+            self.reset(content, frame, s);
         }
-        // The widget lives inside the ScalableDecorator: on a UI-scale
-        // change the rect rescales once; the anchor stays canonical —
-        // re-deriving it here would read a rect still positioned for
-        // the OLD frame (a DPI flip and the window's logical resize
-        // land in the same frame; so does a shell switch), permanently
-        // dragging the widget off its spot. The placement below
-        // re-projects through the live frame anyway.
-        if self.last_scale > 0.0 && (s - self.last_scale).abs() > 1e-6 {
-            let k = s / self.last_scale;
-            self.rect = Rect::from_center_size(self.rect.center(), self.rect.size() * k);
+        if let (Some(anchor), false) = (self.anchor, self.dragging) {
+            let bounds = widget_bounds(content);
+            let target = frame.min + anchor * frame.size();
+            let fit = (bounds.size() / self.preferred).min_elem().min(s);
+            self.rect = fit_inside(self.rect_at_focus(target, self.preferred * fit), bounds);
         }
-        self.last_scale = s;
-        // Placement is a pure function of (anchor, frame) — the center
-        // fraction re-projected through the live window size —
-        // recomputed every frame so transient sizes converge back to
-        // the same spot instead of chaining off a stale rect. Skipped
-        // while dragging (chrome writes the rect; the anchor
-        // re-derives on release).
-        if let (Some(frac), false) = (self.anchor, self.dragging) {
-            let size = self.rect.size();
-            self.rect = fit_inside(
-                self.rect_at_focus(frame.min + frac * frame.size(), size),
-                content.shrink(EDIT_MARGIN),
-            );
-        }
-        self.visible
+    }
+
+    pub fn preferred_size(&self) -> Vec2 {
+        self.preferred
     }
 
     /// Edit-mode chrome: marching-ants outline, move drag, resize grip.
@@ -272,7 +288,7 @@ impl WidgetFrame {
             // the cumulative press-to-now offset is `total_drag_delta`.
             let from = self.drag_from.unwrap_or(self.rect);
             let moved = from.translate(move_resp.total_drag_delta().unwrap_or_default());
-            let r = fit_inside(moved, content.shrink(EDIT_MARGIN));
+            let r = fit_inside(moved, widget_bounds(content));
             if r.is_positive() {
                 self.rect = r;
             }
@@ -305,12 +321,13 @@ impl WidgetFrame {
             let size = (from.size() + grip_resp.total_drag_delta().unwrap_or_default())
                 .max(self.min_size * s);
             let resized = Rect::from_min_size(from.min, size);
-            let r = clamp_inside(resized.expand(EDIT_MARGIN), content).shrink(EDIT_MARGIN);
+            let r = clamp_inside(resized, widget_bounds(content));
             if r.is_positive() {
                 self.rect = r;
             }
         }
         if grip_resp.drag_stopped() {
+            self.preferred = self.rect.size() / s;
             self.drag_from = None;
             let r = self.rect;
             self.anchor = Some(self.anchor_of(r, frame));
@@ -378,7 +395,7 @@ impl ClockWidget {
         elapsed: f32,
         s: f32,
     ) -> WidgetOut {
-        if !self.frame.begin(content, frame, s) {
+        if !self.frame.visible {
             return WidgetOut::default();
         }
 
@@ -455,14 +472,14 @@ impl PlayerInfoWidget {
         position: f64,
         duration: f64,
     ) -> WidgetOut {
-        if !self.frame.begin(content, frame, s) {
+        if !self.frame.visible {
             return WidgetOut::default();
         }
         if let Some((title, artist, album)) = track {
             paint_player_info(
                 ui.painter(),
                 self.frame.rect,
-                s,
+                (self.frame.rect.width() / self.frame.preferred.x).min(s),
                 title,
                 artist,
                 album,
@@ -491,15 +508,25 @@ fn paint_player_info(
     position: f64,
     duration: f64,
 ) {
+    let painter = &painter.with_clip_rect(painter.clip_rect().intersect(rect));
+    let mut rows: f32 = if duration > 0.0 { 50.0 } else { 0.0 };
+    for (text, height) in [(title, 32.0), (artist, 24.0), (album, 24.0)] {
+        if !text.is_empty() {
+            rows += height;
+        }
+    }
+    let s = s.min(rect.height() / (rows * 1.25).max(1.0));
+    let spare = (rect.height() / s - rows * 1.25).max(0.0);
     let wrap = (rect.width() - 42.0 * s).max(1.0);
     // Emoji chars ride along as TRANSPARENT sections (same wrap) —
     // `galley_overlay` draws their color strikes after the text.
     let lay = |text: &str, size: f32, color: Color32| {
         let mut job = crate::emoji::rich_job(
             text,
-            egui::TextFormat::simple(FontId::proportional(size), color),
+            egui::TextFormat::simple(FontId::proportional(size.round().max(1.0)), color),
         );
         job.wrap.max_width = wrap;
+        job.wrap.max_rows = if text == title { 1 + (spare / 40.0) as usize } else { 1 };
         painter.layout_job(job)
     };
     let mut lines: Vec<(std::sync::Arc<egui::Galley>, f32, f32)> = Vec::with_capacity(4);
@@ -561,12 +588,13 @@ pub struct DiscLayout {
 /// `PlayerCompositionArmMetrics.GetDiscLayout` on a widget-local size.
 fn disc_metrics(w: f32, h: f32) -> DiscLayoutParts {
     let size = w.min(h);
-    let reserved_right = 24.0f32.max(size * 0.2);
-    let reserved_bottom = 18.0f32.max(size * 0.13);
+    let small = (size / 120.0).min(1.0);
+    let reserved_right = (24.0 * small).max(size * 0.2);
+    let reserved_bottom = (18.0 * small).max(size * 0.13);
     let avail_w = (w - reserved_right).max(1.0);
     let avail_h = (h - reserved_bottom).max(1.0);
-    let diameter = 40.0f32.max(avail_w.min(avail_h));
-    let ring_radius = 12.0f32.max(diameter * 0.5 - 13.5);
+    let diameter = avail_w.min(avail_h);
+    let ring_radius = diameter * 0.5 - 13.5 * small;
     DiscLayoutParts {
         center_v: Vec2::new(avail_w * 0.5, avail_h * 0.5),
         ring_radius,
@@ -615,10 +643,11 @@ fn arm_layout(rect: Rect, angle_deg: f32) -> ArmLayout {
     let elbow_len = (size * 0.26).max(pivot.distance(play_elbow));
     let headshell_len = size * 0.085;
     let counterweight_len = size * 0.075;
-    let tube = (size * 0.018).max(5.0);
-    let headshell_t = (size * 0.022).max(6.5);
-    let pivot_r = (size * 0.05).max(13.0);
-    let counterweight_w = (size * 0.022).max(6.0);
+    let small = (size / 120.0).min(1.0);
+    let tube = (size * 0.018).max(5.0 * small);
+    let headshell_t = (size * 0.022).max(6.5 * small);
+    let pivot_r = (size * 0.05).max(13.0 * small);
+    let counterweight_w = (size * 0.022).max(6.0 * small);
 
     let rad = angle_deg.to_radians();
     let (sn, cs) = rad.sin_cos();
@@ -748,7 +777,7 @@ impl PlayerWidget {
         is_playing: bool,
     ) -> PlayerOut {
         let mut out = PlayerOut::default();
-        if !self.frame.begin(content, frame, s) {
+        if !self.frame.visible {
             return out;
         }
         let ctx = ui.ctx().clone();
@@ -1163,8 +1192,8 @@ fn paint_clock(painter: &egui::Painter, rect: Rect, have_font: bool) {
     // Round to whole pixels: every fractional font size is a separate
     // glyph rasterization in egui's font atlas, and continuous resizing
     // would thrash it.
-    let time_size = (size / 3.6).clamp(20.0, 64.0).round();
-    let date_size = (time_size * 0.36).clamp(11.0, 22.0).round();
+    let time_size = (size / 3.6).clamp(1.0, 64.0).round();
+    let date_size = (time_size * 0.36).clamp(1.0, 22.0).round();
 
     let text_color = Color32::WHITE;
     let date_color = Color32::from_rgb(200, 200, 200);
@@ -1174,7 +1203,7 @@ fn paint_clock(painter: &egui::Painter, rect: Rect, have_font: bool) {
     let time_galley = painter.layout_no_wrap(time_str, time_font, text_color);
     let date_galley = painter.layout_no_wrap(date_str, date_font, date_color);
 
-    let gap = 4.0 + size * 0.03;
+    let gap = (4.0 + size * 0.03).min(size * 0.08);
     let block_h = time_galley.rect.height() + gap + 1.5 + gap + date_galley.rect.height();
     let cx = rect.center().x;
     let mut y = rect.center().y - block_h / 2.0;
@@ -1285,6 +1314,45 @@ mod tests {
         // left-of-center so the offset focus lands on the middle.
         assert_eq!(w.rect.min.x + 50.0, wide_frame.center().x);
         assert!((w.rect.center().x - wide_frame.center().x).abs() > 1.0);
+    }
+
+    #[test]
+    fn widgets_shrink_together_and_restore_after_restart() {
+        let clock_size = Vec2::splat(250.0);
+        let player_size = Vec2::new(904.0, 890.0);
+        let info_size = Vec2::new(2099.0, 211.0);
+        let mut clock = ClockWidget::new(false, Some((Vec2::new(0.06, 0.134), clock_size, true)));
+        let mut player = PlayerWidget::new(Some((Vec2::splat(0.5), player_size, true)));
+        let mut info = PlayerInfoWidget::new(Some((Vec2::new(0.5, 0.818), info_size, true)));
+        let mut canvas = [0.0; 2];
+        for (width, height) in [(913.0, 626.0), (360.0, 260.0), (700.0, 910.0), (2400.0, 1700.0)] {
+            let frame = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+            let mut content = frame;
+            content.min.y += 70.0;
+            let (area, scale) = layout(
+                [&mut clock.frame, &mut player.frame, &mut info.frame],
+                &mut canvas, frame, content, 125.0, 1.0,
+            );
+            for w in [&clock.frame, &player.frame, &info.frame] {
+                assert!(area.contains_rect(w.rect));
+                assert!((w.rect.size() - w.preferred_size() * scale).length() < 0.01);
+            }
+            if height > 300.0 {
+                let d = disc_layout(player.rect);
+                assert!(d.center.distance(frame.center()) < 0.01);
+                assert!(d.center.y + d.ring_radius < info.rect.top());
+            }
+            if width == 913.0 {
+                assert!(scale < 0.5);
+                player = PlayerWidget::new(Some((player.anchor_offset(frame), player.preferred_size(), true)));
+            }
+        }
+        assert_eq!(player.preferred_size(), player_size);
+        assert_eq!(clock.preferred_size(), clock_size);
+        assert_eq!(info.preferred_size(), info_size);
+        // Subtracting fractional screen coordinates introduces subpixel rounding.
+        assert!((clock.rect.size() - clock_size).length() < 0.001);
+        assert!((info.rect.size() - info_size).length() < 0.001);
     }
 
     /// A widget that never began (the app ran only in the mini shell,
