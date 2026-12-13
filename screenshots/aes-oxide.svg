@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 504 211" fill-rule="evenodd">
+  <defs>
+    <linearGradient id="ice" x2="0" y2="1">
+      <stop stop-color="#fff"/><stop offset=".66" stop-color="#fbf8ff"/><stop offset="1" stop-color="#dcd3ff"/>
+    </linearGradient>
+    <linearGradient id="rose" x2="0" y2="1">
+      <stop stop-color="#ff5197"/><stop offset=".38" stop-color="#ff2683"/><stop offset="1" stop-color="#ff0866"/>
+    </linearGradient>
+    <path id="aes" d="M0 94 36 0h62l13 94H77l-2-17H41l-6 17zm49-39h24l-4-31H60z M120 0h99v23h-65v13h59v21h-59v14h65v23h-99z M246 0h91v23h-74v12h58l16 16v26l-17 17h-91V70h75V58h-59l-16-16V17z"/>
+    <path id="oxide" d="M18 0h78l17 17v60L96 94H18L1 77V17zm18 24v46h42V24z M114 0h40l19 28 19-28h39l-37 47 37 47h-41l-18-28-19 28h-40l38-47z M237 0h34v94h-34z M283 0h90l20 20v54l-20 20h-90zm34 24v46h41V24z M403 0h99v23h-65v13h59v21h-59v14h65v23h-99z"/>
+  </defs>
+  <g transform="translate(46 3) skewX(-13) scale(.91 1)">
+    <use href="#aes" y="5" fill="#53477e"/><use href="#aes" fill="url(#ice)"/>
+    <use href="#oxide" y="106" fill="#791347"/><use href="#oxide" y="101" fill="url(#rose)"/>
+    <path d="M-17 60h84l-86 2zm209-26h142l-91 2zm160 38h-92l70-2zM-36 171h117l-91 3zm163-45h77l-42 2zm120 60h81l-66 3zm193-57h90l-84 3z" fill="#110d23" opacity=".85"/>
+    <path d="M-10 89h34v3h-34zm-20 96h64v2h-64zm427-30h48v2h-48z" fill="#ff2385"/>
+  </g>
+</svg>

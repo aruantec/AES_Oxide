@@ -1,45 +1,85 @@
-# AES Oxide
+<h1 align="center"><a href="https://www.aruantec.com/"><img src="screenshots/aes-oxide.svg" width="300" alt="AES Oxide"></a></h1>
 
-**AES Oxide is a Rust/egui port of [AES_Lacrima](https://github.com/aruantec/AES_Lacrima).**
+<p align="center">
+  <strong>Multi-system emulator and music player for Windows and Linux</strong><br>
+  <a href="https://www.aruantec.com/">www.aruantec.com</a> ·
+  <a href="https://github.com/aruantec/AES_Oxide/releases/latest">Download AES Oxide</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#controls">Controls</a> ·
+  <a href="#build">Build from source</a>
+</p>
 
-AES stands for **"Aruan's Entertainment Software"**, formerly known as **@ES** in a small emulation
-community. AES_Lacrima is a personal research project created with the Avalonia UI framework — this
-port brings it to Rust with [egui](https://github.com/emilk/egui). It's by no means the perfect
-project, but it helps me learn.
+AES Oxide brings console games, arcade games and music into one desktop library. Browse by
+system, launch a game from its box art and pick up where you left off with a save state.
+Switch to the music player to play an album or watch a visualizer react to the sound.
 
-AES Oxide is a **multi-system emulator and multimedia player** in one app:
+## Supported systems
 
-- **Built-in emulation** — its own emulator cores run inside the app, written from public hardware
-  documentation: PlayStation (AruanPSX), Capcom CPS-1/2/3 arcade boards (AruanCPSX), NES,
-  Super Nintendo with its cartridge coprocessors, Nintendo 64, Game Boy Advance and Nintendo 3DS
-  (AruanNEX), and Mega Drive / Genesis, Sega 32X, Sega Saturn and Dreamcast (AruanGEN). Games run in-process
-  with save states, battery saves and debug tools; the 3DS, Nintendo 64, Saturn and Dreamcast draw on your
-  graphics card at up to 4x resolution. No console BIOS dumps or system files are needed: the
-  PlayStation boots with **AES-PSX**, our own BIOS written from public hardware documentation
-  (AruanBX), the GBA core brings its own BIOS functions, the 32X, the Saturn and the Dreamcast start up with
-  their own boot code, and the 3DS core runs the console's system services itself.
-- **More systems through external emulators** — Xbox and Xbox 360, Dreamcast (Flycast), PS2, PS3, PS4,
-  GameCube, Wii, Wii U and Switch, plus RetroArch for PSP and MAME arcade (and as the
-  fallback for games a built-in core can't run): each launches in its emulator and is captured
-  into the same view, with managed downloads and per-game settings. The Sega 32X section takes
-  `.32x` files (plain, zipped or 7z, and `.bin` files with a 32X header); its RetroArch fallback
-  card's "Download all cores" installs PicoDrive (the default, no BIOS needed) and BlastEm.
-- **A game library** — section strips and cover grids, metadata and box-art lookup, per-game
-  configuration.
-- **A music and media player** — a cover carousel and card grids for the music library, local
-  folder scanning, online media playback (YouTube and friends via yt-dlp), playlist import/export,
-  a metadata editor, an equalizer, and spectrum-driven shader backgrounds.
+The current `main` branch includes four built-in Rust cores. Each runs inside AES.
 
-Some of the included shaders react to the music by using the player's spectrum data (`iChannel0`
-is fed a 512-wide spectrum texture every frame).
+| Core | Systems | Features |
+|---|---|---|
+| [AruanGEN](https://github.com/aruantec/AES_GEN) | Mega Drive / Genesis, 32X, Sega CD, Saturn, Dreamcast, NAOMI, Atomiswave | Boot Sega CD games without a BIOS. Add supported arcade sets to the Dreamcast library and AES detects the board. |
+| [AruanNEX](https://github.com/aruantec/AES_NEX) | NES, Super Nintendo, Nintendo 64, Game Boy Advance, Nintendo 3DS | Use automatic resolution scaling on N64 and 3DS. Choose how to arrange the two 3DS screens. |
+| [AruanPSX](https://github.com/aruantec/AES_PSX) | PlayStation | Start with the built-in AES-PSX BIOS or select your own dump. Choose automatic or fixed rendering resolution. |
+| [AruanCPSX](https://github.com/aruantec/AES_CPS-X) | Capcom CPS-1, CPS-2, CPS-3 | Play arcade sets with QSound support and insert credits with Select. |
+
+**Which build should I use?** [Version 0.1.2](https://github.com/aruantec/AES_Oxide/releases/tag/v0.1.2)
+includes AruanNEX, AruanPSX and AruanCPSX. For AruanGEN,
+[build the current branch](#build). Bring your own games and check the
+[system requirements and file formats](#built-in-emulation-cores) before importing them.
 
 ## Screenshots
 
-![Music view — cover carousel, spectrum analyzer and album strip](screenshots/music-view.png)
+Select a screenshot to see the full AES window.
 
-![Audio settings — spectrum, ReplayGain and playback options](screenshots/settings.png)
+<table>
+  <tr>
+    <td width="50%" align="center"><a href="screenshots/dolphin-blue.webp"><img src="screenshots/dolphin-blue.webp" alt="Dolphin Blue running on Atomiswave in AES Oxide" width="100%"></a><br><strong>Dolphin Blue</strong><br>Atomiswave</td>
+    <td width="50%" align="center"><a href="screenshots/soulcalibur.webp"><img src="screenshots/soulcalibur.webp" alt="Soulcalibur running on Dreamcast in AES Oxide" width="100%"></a><br><strong>Soulcalibur</strong><br>Dreamcast</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="screenshots/panzer-dragoon.webp"><img src="screenshots/panzer-dragoon.webp" alt="Panzer Dragoon Zwei running on Sega Saturn in AES Oxide" width="100%"></a><br><strong>Panzer Dragoon Zwei</strong><br>Sega Saturn</td>
+    <td width="50%" align="center"><a href="screenshots/zero-gunner-2.webp"><img src="screenshots/zero-gunner-2.webp" alt="Zero Gunner 2 running on NAOMI in AES Oxide" width="100%"></a><br><strong>Zero Gunner 2</strong><br>NAOMI</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="screenshots/n64-majora.webp"><img src="screenshots/n64-majora.webp" alt="The Legend of Zelda: Majora’s Mask running on Nintendo 64 in AES Oxide" width="100%"></a><br><strong>The Legend of Zelda: Majora’s Mask</strong><br>Nintendo 64</td>
+    <td width="50%" align="center"><a href="screenshots/3ds-kirby.webp"><img src="screenshots/3ds-kirby.webp" alt="Kirby: Planet Robobot running on Nintendo 3DS in AES Oxide" width="100%"></a><br><strong>Kirby: Planet Robobot</strong><br>Nintendo 3DS</td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><a href="screenshots/psx-crash.webp"><img src="screenshots/psx-crash.webp" alt="Crash Bandicoot: Warped running on PlayStation in AES Oxide" width="100%"></a><br><strong>Crash Bandicoot: Warped</strong><br>PlayStation</td>
+    <td width="50%" align="center"><a href="screenshots/cps2-mvsf.webp"><img src="screenshots/cps2-mvsf.webp" alt="Marvel Super Heroes vs. Street Fighter running on Capcom CPS-2 in AES Oxide" width="100%"></a><br><strong>Marvel Super Heroes vs. Street Fighter</strong><br>Capcom CPS-2</td>
+  </tr>
+</table>
 
-![Shader view — spectrum-reactive background with the clock widget](screenshots/shader-view.png)
+## Playing in AES
+
+- **Game library** — Look up artwork and metadata, choose an emulator for each system in
+  **Settings → Emulation**, and right-click a game to adjust its options.
+- **Save states** — Press `F5` to save, `F6` to change slots and `F7` to load.
+- **Graphics** — Saturn, Dreamcast and Nintendo 64 can send frames directly to the display
+  through the GPU. On Saturn and Dreamcast, choose a smoothing filter for 2D artwork or
+  keep the game's original look.
+- **External emulators** — Launch Xbox, Xbox 360, PS2, PS3, PS4, PSP, GameCube, Wii, Wii U,
+  Switch and MAME games from the same library. AES also supports Flycast for Dreamcast
+  and RetroArch for a range of systems.
+
+## Music and media
+
+Scan local folders, edit track metadata, import or export playlists and adjust playback
+with ReplayGain and the equalizer. For online playback, install yt-dlp from **Settings → Libraries**. The visualizer feeds the current audio spectrum to shaders through a
+512-pixel texture on `iChannel0`.
+
+![Music library with album artwork, playback controls and spectrum analyzer](screenshots/music-view.png)
+
+<details>
+<summary>Audio settings and music visualizer</summary>
+
+![Audio settings with ReplayGain and playback options](screenshots/settings.png)
+
+![Spectrum-reactive shader background with clock widget](screenshots/shader-view.png)
+
+</details>
 
 ## Controls
 
@@ -132,7 +172,9 @@ Flycast.
 | 3DS | AruanNEX | Decrypted games (`.3ds`/`.cci`, `.cxi`, `.cia`, `.3dsx`) — no system files, firmware or console keys. Saves live in `Emulators\3DS\AruanNEX\saves` |
 | GBA | AruanNEX | Nothing — no BIOS dump is needed. Saves (SRAM, Flash, EEPROM) live in `Emulators\GBA\AruanNEX\saves` and are detected automatically; a `.sav` file next to the ROM under the same name is imported on the first launch. The cartridge clock (e.g. Pokémon Ruby / Sapphire) follows your PC's local time |
 | GENESIS | AruanGEN | Nothing — Mega Drive / Genesis cartridges (`.md`, `.gen`, `.bin`, `.smd`, plain or zipped) run as-is. Battery saves (SRAM, EEPROM) live in `Emulators\GENESIS\AruanGEN\saves`; a `.srm` (or `.sav`) file next to the ROM under the same name is imported on the first launch. 32X games belong in the Sega 32X section; SG-1000 games and `.7z` archives launch through RetroArch |
-| DC | AruanGEN | Nothing — no BIOS or flash dump. Optionally, the console's own BIOS (`dc_boot.bin`, 2 MiB, and `dc_flash.bin`, 128 KiB, any case) dropped in `Emulators\DC\AruanGEN\bios` makes **Real BIOS** available in the BIOS selector on the AruanGEN row (experimental: it shows the console's start-up and menu, keeps its date and settings between runs and checks the disc — discs of any region are accepted (region-free) — but games started from it don't reach play yet; Built-in stays the default, and missing or invalid files fall back to it with a note). The console's clock follows your PC's local time. **Language**: the selector next to the BIOS picks the system language games use (Default = English with the built-in start-up, the BIOS's own setting with Real BIOS; or Japanese, English, German, French, Spanish, Italian); it applies at the next launch. The BIOS's settings are written to a copy (`Emulators\DC\AruanGEN\saves\dc_flash.bin`), never to your file. Discs as GDI sets (launch the `.gdi` file; its track files sit next to it) or DiscJuggler `.cdi` images. `.chd`, `.cue` and `.iso` discs launch through Flycast. Drawn on the graphics card (software renderer as the fallback). The Visual Memory in port A is saved per game in `Emulators\DC\AruanGEN\saves` (`<product number>.vmu`, shared by every disc of a multi-disc game). The SH-4 runs through a recompiler, and higher internal resolutions (up to 4x) cost about the same as 1x. Known gaps: Legacy of Kain: Soul Reaver doesn't run (pin Flycast for it); no disc swap yet (multi-disc games: launch the next disc, the VMU carries over); the sound chip's effect DSP (reverb) and filter envelope are not emulated |
+| SEGACD | AruanGEN | Open a `.chd`, `.cue` or `.iso` in the Sega CD section. Keep track files beside their cue sheet. No BIOS dump is required. Backup RAM is stored in `Emulators\SEGACD\AruanGEN\saves` as `.brm` files. |
+| DC (arcade) | AruanGEN | Add supported NAOMI and Atomiswave `.zip` sets to Dreamcast. AES detects the board. Use Select to insert a credit and the left stick or D-pad to move. |
+| DC | AruanGEN | Open a `.gdi` with its track files or a DiscJuggler `.cdi`. Use Flycast for `.chd`, `.cue` or `.iso`. The built-in boot option needs no BIOS. See [Dreamcast settings](#dreamcast-settings) for the optional console BIOS and VMU saves. |
 | 32X | AruanGEN | Nothing — 32X cartridges (`.32x`, `.bin` with a 32X header, plain or zipped) boot with AruanGEN's own start-up code; no BIOS is needed. Optionally, Sega's three boot ROMs (`32X_G_BIOS.BIN`, `32X_M_BIOS.BIN`, `32X_S_BIOS.BIN`, any case) dropped in `Emulators\32X\AruanGEN\bios` make **Real BIOS** available in the BIOS selector on the AruanGEN row (Built-in stays the default; if the files go missing the built-in start-up is used). Battery saves live in `Emulators\32X\AruanGEN\saves`; a `.srm` (or `.sav`) file next to the ROM under the same name is imported on the first launch. `.7z` archives launch through RetroArch |
 | SATURN | AruanGEN | Nothing — discs boot with AruanGEN's own start-up code, no BIOS needed (region-free). Discs as `.cue` (BIN / ISO data, BIN / WAV / MP3 / FLAC audio tracks), `.ccd` + `.img`, `.mds` + `.mdf`, plain `.iso` / `.bin`, or packed in `.7z` / `.zip` (extracted once to a temp folder); `.rar` and `.chd` launch through RetroArch. Optionally, a 512 KiB boot ROM (`saturn_bios.bin`, `sega_101.bin` or `mpr-17933.bin`, any case) dropped in `Emulators\SATURN\AruanGEN\bios` makes **Real BIOS** available in the BIOS selector on the AruanGEN row (untested; Built-in stays the default). Backup RAM is saved per game in `Emulators\SATURN\AruanGEN\saves` (`<product number>.bkr`). Drawn on the graphics card at up to 4x (software renderer as the fallback). Early: not every game boots yet — pin RetroArch on the card for one that doesn't |
 
@@ -219,6 +261,24 @@ shaders it needs are compiled in the background and remembered per game
 (`Emulators\3DS\AruanNEX\gpu_cache`), so a game doesn't stutter on effects it has shown before.
 The first start of a game after a graphics-driver update can take a few seconds longer while
 they're prepared.
+
+### Dreamcast settings
+
+**Built-in** is the default. To enable **Real BIOS**, put your own `dc_boot.bin` (2 MiB)
+and `dc_flash.bin` (128 KiB) in `Emulators\DC\AruanGEN\bios`, then select it on the
+AruanGEN row. AES writes settings to a copy of the flash file in the saves folder.
+Choose the system language next to the BIOS selector and relaunch the game to apply it.
+
+The VMU in port A is stored in `Emulators\DC\AruanGEN\saves` under the game's product
+number. Use the **Disc** menu to change discs during play. Discs with the same product
+number share the same VMU.
+
+## About AES
+
+AES stands for **Aruan's Entertainment Software**. I originally called it **@ES** in a small
+emulation community. AES Oxide is my Rust and [egui](https://github.com/emilk/egui) port of
+[AES_Lacrima](https://github.com/aruantec/AES_Lacrima), a personal research project I built
+with Avalonia UI.
 
 ## Build
 
