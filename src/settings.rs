@@ -514,6 +514,11 @@ pub struct Emulation {
     /// fall back at launch. The BIOS's flash writes go to a copy in the
     /// saves folder, never to the user's dump.
     pub dc_real_bios: bool,
+    /// The built-in Saturn core boots through the console's boot ROM (a
+    /// 512 KiB `saturn_bios.bin` / `sega_101.bin` / `mpr-17933.bin` in
+    /// `Emulators/SATURN/AruanGEN/bios`) instead of its built-in start-up.
+    /// Off by default; a missing file falls back at launch.
+    pub saturn_real_bios: bool,
     /// The Dreamcast's system language (what games read from the
     /// console's settings): 0 = Default (English with the built-in
     /// start-up, the BIOS's own setting with the real BIOS), 1-6 =
@@ -690,6 +695,10 @@ pub struct RenderOpts {
     /// fixed (the Rendering panel and the DC "Internal Resolution"
     /// context menu).
     pub dc_upscale: u8,
+    /// Saturn internal resolution (embedded AruanGEN, GPU renderer): 0 =
+    /// Auto (the default), 1..=4 fixed (the Rendering panel and the Saturn
+    /// "Internal Resolution" context menu).
+    pub saturn_upscale: u8,
     /// N64 port 1 accessory, the section default (`n64::ACC_*`: 0 Auto
     /// = Rumble Pak unless the game saves on the Controller Pak, 1
     /// Controller Pak, 2 Rumble Pak, 3 None); a game's own choice in its
@@ -727,6 +736,7 @@ impl Default for RenderOpts {
             n64_upscale: 0,
             n3ds_upscale: 0,
             dc_upscale: 0,
+            saturn_upscale: 0,
             n64_accessory: 0,
             n64_rumble: true,
             n64_rumble_strength: 1.0,
@@ -761,6 +771,7 @@ impl Default for Emulation {
             selected_32x_core: String::new(),
             sega32x_real_bios: false,
             dc_real_bios: false,
+            saturn_real_bios: false,
             dc_language: 0,
             selected_snes_core: String::new(),
             selected_gba_core: String::new(),
@@ -1046,6 +1057,22 @@ mod tests {
         let back: RenderOpts = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back.n3ds_upscale, 2);
         assert!(serde_json::to_string(&r).unwrap().contains("\"N3dsUpscale\":2"));
+    }
+
+    /// Saturn internal resolution: Auto by default and for files written
+    /// before the option existed; persisted on its own key. The real-BIOS
+    /// choice defaults to off, also for older files.
+    #[test]
+    fn saturn_upscale_defaults_to_auto() {
+        assert_eq!(RenderOpts::default().saturn_upscale, 0);
+        let old: RenderOpts = serde_json::from_str(r#"{"DcUpscale": 3}"#).unwrap();
+        assert_eq!((old.saturn_upscale, old.dc_upscale), (0, 3));
+        let mut r = RenderOpts::default();
+        r.saturn_upscale = 4;
+        let back: RenderOpts = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.saturn_upscale, 4);
+        let e: Emulation = serde_json::from_str("{}").unwrap();
+        assert!(!e.saturn_real_bios);
     }
 
     /// Dreamcast internal resolution: Auto by default and for files

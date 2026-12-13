@@ -25,6 +25,7 @@ pub mod retro_layout;
 pub mod rom_editor;
 pub mod rpcs3_overlay;
 pub mod rpcs3_patch;
+pub mod saturn;
 pub mod shadps4;
 pub mod shadps4_overlay;
 pub mod wgc;
@@ -392,7 +393,7 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
         FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
         NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION | THREE_DS_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
-        GENESIS_SECTION | SEGA32X_SECTION | DC_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
+        GENESIS_SECTION | SEGA32X_SECTION | DC_SECTION | SATURN_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
         _ => None,
     }
 }
@@ -476,6 +477,7 @@ state_slots!(genesis::Session);
 state_slots!(n64::Session);
 state_slots!(n3ds::Session);
 state_slots!(dc::Session);
+state_slots!(saturn::Session);
 
 /// A running session — an external emulator process captured via
 /// WGC (Windows) or the nested compositor, or the embedded AruanPSX
@@ -492,6 +494,7 @@ pub enum Session {
     N3ds(n3ds::Session),
     N64(n64::Session),
     Dc(dc::Session),
+    Sat(saturn::Session),
 }
 
 impl Session {
@@ -507,6 +510,7 @@ impl Session {
             Self::Md(s) => &s.game,
             Self::N3ds(s) => &s.game,
             Self::Dc(s) => &s.game,
+            Self::Sat(s) => &s.game,
         }
     }
 
@@ -522,6 +526,7 @@ impl Session {
             Self::Md(s) => s.status(),
             Self::N3ds(s) => s.status(),
             Self::Dc(s) => s.status(),
+            Self::Sat(s) => s.status(),
         }
     }
 
@@ -537,6 +542,7 @@ impl Session {
             Self::Md(s) => s.frames(),
             Self::N3ds(s) => s.frames(),
             Self::Dc(s) => s.frames(),
+            Self::Sat(s) => s.frames(),
         }
     }
 
@@ -552,6 +558,7 @@ impl Session {
             Self::Md(s) => s.gpu_state(),
             Self::N3ds(s) => s.gpu_state(),
             Self::Dc(s) => s.gpu_state(),
+            Self::Sat(s) => s.gpu_state(),
         }
     }
 
@@ -567,6 +574,7 @@ impl Session {
             Self::Md(s) => s.render(),
             Self::N3ds(s) => s.render(),
             Self::Dc(s) => s.render(),
+            Self::Sat(s) => s.render(),
         }
     }
 
@@ -582,6 +590,7 @@ impl Session {
             Self::Md(s) => s.stop(),
             Self::N3ds(s) => s.stop(),
             Self::Dc(s) => s.stop(),
+            Self::Sat(s) => s.stop(),
         }
     }
 
@@ -597,6 +606,7 @@ impl Session {
             Self::Md(s) => s.set_paused(on),
             Self::N3ds(s) => s.set_paused(on),
             Self::Dc(s) => s.set_paused(on),
+            Self::Sat(s) => s.set_paused(on),
         }
     }
 
@@ -612,6 +622,7 @@ impl Session {
             Self::Md(s) => s.is_paused(),
             Self::N3ds(s) => s.is_paused(),
             Self::Dc(s) => s.is_paused(),
+            Self::Sat(s) => s.is_paused(),
         }
     }
 
@@ -631,13 +642,14 @@ impl Session {
             Self::Nes(_) | Self::Snes(_) | Self::Gba(_) => Some(("AruanNEX", false)),
             Self::Md(_) => Some(("AruanGEN", false)),
             Self::Dc(s) => Some(("AruanGEN", s.gpu_active())),
+            Self::Sat(s) => Some(("AruanGEN", s.gpu_active())),
         }
     }
 
     pub fn embedded(&self) -> bool {
         match self {
             Self::External(s) => s.embedded(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) => true,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => true,
         }
     }
 
@@ -648,6 +660,7 @@ impl Session {
             Self::N64(s) => s.load_error(),
             Self::N3ds(s) => s.load_error(),
             Self::Dc(s) => s.load_error(),
+            Self::Sat(s) => s.load_error(),
             _ => None,
         }
     }
@@ -660,6 +673,7 @@ impl Session {
             Self::N64(s) => s.loaded(),
             Self::N3ds(s) => s.loaded(),
             Self::Dc(s) => s.loaded(),
+            Self::Sat(s) => s.loaded(),
             _ => true,
         }
     }
@@ -676,6 +690,7 @@ impl Session {
             Self::Md(s) => s.finished(),
             Self::N3ds(s) => s.finished(),
             Self::Dc(s) => s.finished(),
+            Self::Sat(s) => s.finished(),
         }
     }
 
@@ -684,7 +699,7 @@ impl Session {
     pub fn external(&self) -> Option<&xenia::Session> {
         match self {
             Self::External(s) => Some(s),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) => None,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => None,
         }
     }
 
@@ -701,6 +716,7 @@ impl Session {
             Self::Md(s) => Some(s),
             Self::N3ds(s) => Some(s),
             Self::Dc(s) => Some(s),
+            Self::Sat(s) => Some(s),
             Self::External(_) => None,
         }
     }
@@ -718,6 +734,14 @@ impl Session {
     pub fn md(&self) -> Option<&genesis::Session> {
         match self {
             Self::Md(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The embedded Saturn session — its internal-resolution menu.
+    pub fn sat(&self) -> Option<&saturn::Session> {
+        match self {
+            Self::Sat(s) => Some(s),
             _ => None,
         }
     }
@@ -753,7 +777,7 @@ impl Session {
     pub fn send_activation(&self) -> usize {
         match self {
             Self::External(s) => s.send_activation(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) => 0,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => 0,
         }
     }
 }
@@ -1240,6 +1264,8 @@ pub struct EmuView {
     mars_bios_hint: Option<(std::time::Instant, bool)>,
     /// Same for the Dreamcast BIOS files (`dc::bios_present`).
     dc_bios_hint: Option<(std::time::Instant, bool)>,
+    /// Same for the Saturn boot ROM.
+    sat_bios_hint: Option<(std::time::Instant, bool)>,
     /// The ROM metadata editor overlay (EmulationMetadataOverlay).
     pub editor: rom_editor::RomEditor,
     /// Xenia per-game Patches overlay (XeniaPatchesOverlay).
@@ -1483,6 +1509,7 @@ impl EmuView {
             bios_hint: None,
             mars_bios_hint: None,
             dc_bios_hint: None,
+            sat_bios_hint: None,
             editor: rom_editor::RomEditor::new(),
             patches: xenia_overlay::PatchesOverlay::new(),
             cfg_ov: xenia_overlay::ConfigOverlay::new(),
@@ -1657,7 +1684,7 @@ impl EmuView {
     /// has no window to tunnel into (its pad reads egui key state
     /// directly), so the flag only ever clears there.
     pub fn toggle_input_tunnel(&mut self) {
-        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::Md(_) | Session::N3ds(_) | Session::N64(_) | Session::Dc(_))) {
+        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::Md(_) | Session::N3ds(_) | Session::N64(_) | Session::Dc(_) | Session::Sat(_))) {
             self.input_tun = false;
             return;
         }
@@ -2027,6 +2054,10 @@ impl EmuView {
             let n3ds = nes && self.loaded_key.as_deref() == Some(THREE_DS_SECTION);
             // AruanGEN: the DC section runs the Dreamcast.
             let dreamcast = md && self.loaded_key.as_deref() == Some(DC_SECTION);
+            // AruanGEN: the SATURN section runs the Saturn (its own BIOS
+            // gate is RetroArch's: the built-in start-up needs none).
+            let sega_saturn = md && self.loaded_key.as_deref() == Some(SATURN_SECTION);
+            let sat_bios = cfg.saturn_real_bios;
             let pinned = self
                 .loaded_key
                 .as_deref()
@@ -2039,7 +2070,9 @@ impl EmuView {
             let (tx, rx) = mpsc::channel();
             let g = game.to_path_buf();
             std::thread::spawn(move || {
-                let s = if dreamcast {
+                let s = if sega_saturn {
+                    saturn::Session::start_with(&g, sat_bios).map(Session::Sat)
+                } else if dreamcast {
                     dc::Session::start_lang(&g, dc_bios, dc_lang).map(Session::Dc)
                 } else if mars {
                     genesis::Session::start_32x(&g, mars_bios).map(Session::Md)
@@ -2064,7 +2097,7 @@ impl EmuView {
             // The N64 / 3DS / Dreamcast sessions return at once (their
             // workers load the game): no launch text flashing over the
             // carousel.
-            self.notice = (!n64 && !n3ds && !dreamcast).then(|| {
+            self.notice = (!n64 && !n3ds && !dreamcast && !sega_saturn).then(|| {
                 if md {
                     "Preparing AruanGEN…"
                 } else if nes {
@@ -2424,6 +2457,10 @@ pub fn view(
                 // Embedded Dreamcast: the DC section's internal resolution.
                 if let Session::Dc(ds) = &s {
                     ds.set_upscale(emu.render.dc_upscale as u32);
+                }
+                // Embedded Saturn: the SATURN section's internal resolution.
+                if let Session::Sat(ss) = &s {
+                    ss.set_upscale(emu.render.saturn_upscale as u32);
                 }
                 emu.session = Some(s);
                 emu.launch_rx = None;
@@ -2822,6 +2859,14 @@ pub fn view(
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
+    } else if let Some(Session::Sat(ss)) = emu.session.as_mut() {
+        sat_pad_input(
+            ui,
+            ss,
+            interactive && cap_a > 0.5,
+            &mut emu.tun_sent,
+            &mut emu.pad_note,
+        );
     } else {
         tunnel_input(
             ui,
@@ -2935,6 +2980,43 @@ pub fn view(
                             if let Some(Session::N3ds(ns)) = emu.session.as_ref() {
                                 ns.set_upscale(v as u32);
                             }
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            // Embedded Saturn — VDP1 / VDP2 on the GPU at k x the console's
+            // resolution (the frame buffers keep the native picture).
+            if let Some(ss) = emu.session.as_ref().and_then(Session::sat) {
+                let now = ss.active_upscale();
+                let auto_label = format!("Auto (now {now}x)");
+                let gpu = ss.gpu_active();
+                ui.menu_button("Internal Resolution", |ui| {
+                    if !gpu {
+                        ui.label(RichText::new("Software renderer: 1x").weak());
+                    }
+                    for (v, label) in dc_upscale_choices(&auto_label) {
+                        if ui
+                            .add_enabled(gpu || v <= 1, egui::Button::selectable(emu.render.saturn_upscale == v, label))
+                            .clicked()
+                        {
+                            if emu.render.saturn_upscale != v {
+                                emu.render.saturn_upscale = v;
+                                emu.render_dirty = true;
+                            }
+                            ss.set_upscale(v as u32);
+                            ui.close();
+                        }
+                    }
+                });
+                // What sits in the cartridge slot (extended RAM / backup
+                // RAM), kept per game; the console restarts with it.
+                let current = emu_meta::saturn_cartridge(&ss.game);
+                ui.menu_button("Cartridge", |ui| {
+                    for (v, label) in saturn::cartridge_choices() {
+                        if ui.add(egui::Button::selectable(current == v, label)).clicked() {
+                            ss.request_cartridge(v);
+                            emu.pad_note = Some(("Cartridge changed — restarting".to_string(), std::time::Instant::now()));
                             ui.close();
                         }
                     }
@@ -3819,13 +3901,14 @@ pub fn view(
         let item_area = Rect::from_min_max(content.min, Pos2::new(content.max.x, band.min.y));
         let n64_rows = matches!(emu.session, Some(Session::N64(_))) && emu.loaded_key.as_deref() == Some(N64_SECTION);
         let dc_rows = matches!(emu.session, Some(Session::Dc(_))) && emu.loaded_key.as_deref() == Some(DC_SECTION);
+        let sat_rows = matches!(emu.session, Some(Session::Sat(_))) && emu.loaded_key.as_deref() == Some(SATURN_SECTION);
         if render_panel(
             ui,
             &mut emu.render_open,
             &mut emu.render,
             emu.session.is_some(),
             emu.cap_shader.as_ref(),
-            PanelRows { n64: n64_rows, dc: dc_rows },
+            PanelRows { n64: n64_rows, dc: dc_rows, sat: sat_rows },
             item_area,
             alpha,
             interactive,
@@ -3839,6 +3922,10 @@ pub fn view(
             // The Dreamcast's internal resolution applies live.
             if let Some(ds) = emu.session.as_ref().and_then(Session::dc) {
                 ds.set_upscale(emu.render.dc_upscale as u32);
+            }
+            // So does the Saturn's.
+            if let Some(ss) = emu.session.as_ref().and_then(Session::sat) {
+                ss.set_upscale(emu.render.saturn_upscale as u32);
             }
         }
     } // !chrome_hidden
@@ -4857,6 +4944,42 @@ fn dc_pad_input(
     let (left, _) = session.gamepad.sticks();
     *sent += (keys | digital).count_ones();
     session.set_pad(dc::pad_from(keys, digital, left));
+    session.set_turbo(turbo);
+    consume_pad_keys(ui);
+}
+
+/// The embedded Saturn's pad (`saturn::pad_from`): A / Z / X = A / B / C,
+/// Q / S / W = X / Y / Z, E / R = L / R, Enter = Start, arrows = d-pad; on
+/// a gamepad Square / Cross / Circle, L1 / Triangle / R1, L2 / R2 by
+/// position. F9 = debug dump, Ctrl+R = reset.
+fn sat_pad_input(
+    ui: &egui::Ui,
+    session: &mut saturn::Session,
+    active: bool,
+    sent: &mut u32,
+    note: &mut Option<(String, std::time::Instant)>,
+) {
+    if let Some(n) = session.gamepad.pump() {
+        *note = Some((n, std::time::Instant::now()));
+    }
+    if !active {
+        session.set_pad(0);
+        session.set_turbo(false);
+        return;
+    }
+    let (keys, turbo) = pad_keys(ui);
+    if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+        session.request_dump();
+        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+    }
+    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
+        session.request_reset();
+        *note = Some(("Reset".to_string(), std::time::Instant::now()));
+    }
+    state_keys(ui, &*session, note);
+    let bits = keys | session.gamepad.bits();
+    *sent += bits.count_ones();
+    session.set_pad(saturn::pad_from(bits));
     session.set_turbo(turbo);
     consume_pad_keys(ui);
 }
@@ -7124,7 +7247,9 @@ pub fn settings_tab(
                     // The Dreamcast likewise: the console's BIOS is an
                     // optional choice on the same row.
                     let dc_bios = ehandler == ARUANGEN_HANDLER && key == DC_SECTION;
-                    if mars_bios || dc_bios {
+                    // And the Saturn: its boot ROM is optional too.
+                    let sat_bios = ehandler == ARUANGEN_HANDLER && key == SATURN_SECTION;
+                    if mars_bios || dc_bios || sat_bios {
                         // The Dreamcast row shares its box: BIOS on the
                         // left, the system language on the right.
                         let (bbox, lbox) = if dc_bios {
@@ -7136,10 +7261,18 @@ pub fn settings_tab(
                         } else {
                             (ebox, None)
                         };
-                        let hint = if dc_bios { &mut emu.dc_bios_hint } else { &mut emu.mars_bios_hint };
+                        let hint = if dc_bios {
+                            &mut emu.dc_bios_hint
+                        } else if sat_bios {
+                            &mut emu.sat_bios_hint
+                        } else {
+                            &mut emu.mars_bios_hint
+                        };
                         if hint.as_ref().map_or(true, |(at, _)| at.elapsed() > std::time::Duration::from_millis(1500)) {
                             let present = if dc_bios {
                                 dc::bios_dir().is_some_and(|d| dc::bios_present(&d))
+                            } else if sat_bios {
+                                saturn::bios_dir().is_some_and(|d| saturn::bios_present(&d))
                             } else {
                                 genesis::bios_32x_dir().is_some_and(|d| genesis::bios_32x_present(&d))
                             };
@@ -7148,15 +7281,35 @@ pub fn settings_tab(
                         let present = hint.as_ref().is_some_and(|(_, p)| *p);
                         let label = if dc_bios {
                             dc::bios_label(cfg.dc_real_bios, present)
+                        } else if sat_bios {
+                            saturn::bios_label(cfg.saturn_real_bios, present)
                         } else {
                             genesis::bios_32x_label(cfg.sega32x_real_bios, present)
                         };
-                        let choices = if dc_bios { dc::bios_choices(present) } else { genesis::bios_32x_choices(present) };
+                        let choices = if dc_bios {
+                            dc::bios_choices(present)
+                        } else if sat_bios {
+                            saturn::bios_choices(present)
+                        } else {
+                            genesis::bios_32x_choices(present)
+                        };
                         let mut bui = cui.new_child(UiBuilder::new().max_rect(bbox).layout(Layout::left_to_right(Align::Center)));
                         bui.set_opacity(t);
                         let response = bui
-                            .interact(bbox, bui.scope_id().with(if dc_bios { "dc-bios-select" } else { "32x-bios-select" }), Sense::click())
-                            .on_hover_text(if dc_bios {
+                            .interact(
+                                bbox,
+                                bui.scope_id().with(if dc_bios {
+                                    "dc-bios-select"
+                                } else if sat_bios {
+                                    "sat-bios-select"
+                                } else {
+                                    "32x-bios-select"
+                                }),
+                                Sense::click(),
+                            )
+                            .on_hover_text(if sat_bios {
+                                "Runs Saturn discs (cue / ccd / iso / mds, 7z / zip) in-process, no BIOS needed. Put a 512 KiB boot ROM (saturn_bios.bin, sega_101.bin or mpr-17933.bin) in the bios folder to offer the console's own start-up. As the unpinned default, discs it can't run launch through RetroArch."
+                            } else if dc_bios {
                                 "Runs Dreamcast games in-process, no BIOS needed. Put dc_boot.bin (2 MiB) and dc_flash.bin (128 KiB) in the bios folder to offer the console's own BIOS; its settings are kept in a copy of the flash, never in your file. As the unpinned default, games it can't run launch through Flycast."
                             } else {
                                 "Runs 32X games in-process, no BIOS needed. Put 32X_G_BIOS.BIN, 32X_M_BIOS.BIN and 32X_S_BIOS.BIN in the bios folder to offer Sega's boot ROMs. As the unpinned default, games it can't run launch through RetroArch."
@@ -7174,6 +7327,8 @@ pub fn settings_tab(
                                 {
                                     if dc_bios {
                                         cfg.dc_real_bios = real;
+                                    } else if sat_bios {
+                                        cfg.saturn_real_bios = real;
                                     } else {
                                         cfg.sega32x_real_bios = real;
                                     }
@@ -7403,7 +7558,7 @@ pub fn settings_tab(
                         }
                         bx -= 12.0 * s;
                     }
-                    if ehandler == ARUANPSX_HANDLER || mars_bios || dc_bios {
+                    if ehandler == ARUANPSX_HANDLER || mars_bios || dc_bios || sat_bios {
                         let w = measure(&painter, "Folder");
                         bx -= w;
                         let (fol, _) = crate::flat_button(
@@ -7419,6 +7574,8 @@ pub fn settings_tab(
                         if fol {
                             let dir = if dc_bios {
                                 dc::bios_dir()
+                            } else if sat_bios {
+                                saturn::bios_dir()
                             } else if mars_bios {
                                 genesis::bios_32x_dir()
                             } else {
@@ -8158,6 +8315,8 @@ pub(crate) struct PanelRows {
     pub n64: bool,
     /// Dreamcast: the internal resolution.
     pub dc: bool,
+    /// Saturn: the internal resolution.
+    pub sat: bool,
 }
 
 /// The Dreamcast's internal-resolution choices (`RenderOpts::dc_upscale`):
@@ -8170,9 +8329,31 @@ fn render_panel_rows(
     pui: &mut egui::Ui,
     render: &mut settings::RenderOpts,
     cap_shader: Option<&cap_shader::CaptureShader>,
-    PanelRows { n64, dc }: PanelRows,
+    PanelRows { n64, dc, sat }: PanelRows,
     ps: f32,
 ) {
+    // Saturn section: VDP1 / VDP2's internal resolution on the GPU (also
+    // in the capture menu).
+    if sat {
+        pui.horizontal(|ui| {
+            row_label(ui, "Internal Resolution", ps);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let choices = dc_upscale_choices("Auto");
+                let current = choices.iter().find(|c| c.0 == render.saturn_upscale).map_or("Auto", |c| c.1);
+                egui::ComboBox::from_id_salt("render-sat-upscale")
+                    .selected_text(current)
+                    .width(170.0 * ps)
+                    .show_ui(ui, |ui| {
+                        for (v, label) in choices {
+                            ui.selectable_value(&mut render.saturn_upscale, v, label);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Auto = the highest scale the load allows (GPU renderer only)");
+            });
+        });
+        pui.add_space(10.0 * ps);
+    }
     // Dreamcast section: the GPU renderer's internal resolution (also in
     // the capture menu).
     if dc {
@@ -9068,7 +9249,7 @@ mod tests {
     /// its games; a pinned external handler still wins.
     #[test]
     fn built_in_cores_are_the_default_until_an_external_is_picked() {
-        for key in [PSX_SECTION, FBN_SECTION, NES_SECTION, SNES_SECTION, N64_SECTION, GBA_SECTION, THREE_DS_SECTION, GENESIS_SECTION, SEGA32X_SECTION, DC_SECTION] {
+        for key in [PSX_SECTION, FBN_SECTION, NES_SECTION, SNES_SECTION, N64_SECTION, GBA_SECTION, THREE_DS_SECTION, GENESIS_SECTION, SEGA32X_SECTION, DC_SECTION, SATURN_SECTION] {
             let (h, _) = embedded_handler(key).expect("has a built-in core");
             assert_eq!(fallback_handler(key), Some(h), "{key}");
         }
@@ -9240,6 +9421,52 @@ mod tests {
         emu.launch(&cfg, &md);
         assert_eq!(emu.embedded_fallback, None);
         let _ = emu.launch_rx.take().expect("worker started").recv().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The SATURN section runs on AruanGEN unless an external is pinned;
+    /// unpinned, a disc the core can't open goes to RetroArch (whose
+    /// own Saturn path keeps its BIOS gate); pinned, the error shows.
+    #[test]
+    fn saturn_defaults_to_embedded_gen_with_retroarch_fallback() {
+        assert_eq!(fallback_handler(SATURN_SECTION), Some(ARUANGEN_HANDLER));
+        assert_eq!(embedded_handler(SATURN_SECTION), Some((ARUANGEN_HANDLER, "AruanGEN")));
+        assert_eq!(handler_spec(SATURN_SECTION).map(|s| s.handler), Some(RETROARCH_HANDLER));
+        assert_eq!(external_fallback(Some(SATURN_SECTION)), RETROARCH_HANDLER);
+        // Built-in row + the RetroArch row with its core selector.
+        assert_eq!(card_body_h(SATURN_SECTION), 228.0 + 104.0);
+        let dir = std::env::temp_dir().join(format!("aes_sat_launch_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let chd = dir.join("game.chd");
+        std::fs::write(&chd, b"not ours").unwrap();
+        let mut cfg = settings::Emulation::default();
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(SATURN_SECTION.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER));
+        assert_eq!(emu.setup_exe(&cfg), None, "a built-in core has no exe");
+        // Unpinned: a disc the core can't open goes to RetroArch.
+        emu.launch(&cfg, &chd);
+        assert_eq!(emu.embedded_fallback.as_deref(), Some(chd.as_path()));
+        assert_eq!(emu.embedded_fallback_to, RETROARCH_HANDLER);
+        assert_eq!(emu.notice, None, "no launch text over the carousel");
+        let e = emu.launch_rx.take().expect("worker started").recv().unwrap().err().expect(".chd refused");
+        assert!(e.contains("AruanGEN"), "{e}");
+        // Pinned to the built-in core: no fallback, the error is shown.
+        cfg.default_handlers.insert(SATURN_SECTION.to_string(), ARUANGEN_HANDLER.to_string());
+        emu.launch(&cfg, &chd);
+        assert_eq!(emu.embedded_fallback, None);
+        let e = emu.launch_rx.take().expect("worker started").recv().unwrap().err().unwrap();
+        emu.load_failed(&cfg, e.clone());
+        assert_eq!(emu.notice.as_deref(), Some(e.as_str()));
+        // Pinned to RetroArch: the RetroArch path (and its BIOS gate) runs.
+        cfg.default_handlers.insert(SATURN_SECTION.to_string(), RETROARCH_HANDLER.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(RETROARCH_HANDLER));
+        // In-process like the other embedded cores.
+        emu.session = Some(Session::Sat(saturn::Session::dummy(chd.clone())));
+        let s = emu.session.as_ref().unwrap();
+        assert!(s.embedded() && s.external().is_none() && s.states().is_some() && s.sat().is_some());
+        assert_eq!(s.builtin_core(), Some(("AruanGEN", true)));
+        emu.session = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -566,6 +566,7 @@ impl RomEditor {
             n64_accessory: prev.n64_accessory,
             md_six_button: prev.md_six_button,
             md_region: prev.md_region,
+            saturn_cartridge: prev.saturn_cartridge,
             cover_manual: cover_marked_manual(
                 cover.map(|c| c.data.as_slice()),
                 prev_cover.as_deref(),
@@ -1748,6 +1749,24 @@ mod tests {
         assert!(doc.user_edited);
         emu_meta::save_n64_accessory(&rom, None);
         assert_eq!(emu_meta::n64_accessory(&rom), None);
+    }
+
+    /// The Saturn cartridge chosen in the capture menu survives an editor
+    /// save (the editor rebuilds the whole doc).
+    #[test]
+    fn editor_save_keeps_the_saturn_cartridge() {
+        let rom = std::env::temp_dir().join(format!("aes_editor_keeps_sat_{}", std::process::id())).join("Game.cue");
+        assert_eq!(emu_meta::saturn_cartridge(&rom), None, "Auto by default");
+        emu_meta::save_saturn_cartridge(&rom, Some(crate::emulation::saturn::CART_RAM4M));
+        let mut ed = RomEditor::new();
+        ed.path = rom.clone();
+        ed.title = "Game".into();
+        ed.save().unwrap();
+        let doc = emu_meta::load_meta(&rom).unwrap();
+        assert_eq!(doc.saturn_cartridge, Some(crate::emulation::saturn::CART_RAM4M));
+        assert!(doc.user_edited);
+        emu_meta::save_saturn_cartridge(&rom, None);
+        assert_eq!(emu_meta::saturn_cartridge(&rom), None);
     }
 
     /// The Mega Drive pad type and region chosen in the capture menu

@@ -5312,6 +5312,9 @@ pub struct RomMetaDoc {
     /// Embedded Mega Drive core: console region (`genesis::REGION_*`,
     /// 0 = Auto from the header).
     pub md_region: u8,
+    /// Embedded Saturn core: what sits in the cartridge slot
+    /// (`saturn::CART_*`); `None` = Auto (by product number).
+    pub saturn_cartridge: Option<u8>,
     /// The cover sidecar was picked in the metadata editor — the auto
     /// fetch never replaces it.
     pub cover_manual: bool,
@@ -5440,6 +5443,20 @@ pub fn save_n64_accessory(rom: &Path, choice: Option<u8>) {
     let mut doc = load_meta(rom).unwrap_or_default();
     if doc.n64_accessory != choice {
         doc.n64_accessory = choice;
+        let _ = save_meta(rom, &doc);
+    }
+}
+
+/// The game's own Saturn cartridge choice (`saturn::CART_*`), `None` =
+/// Auto.
+pub fn saturn_cartridge(rom: &Path) -> Option<u8> {
+    load_meta(rom).and_then(|m| m.saturn_cartridge)
+}
+
+pub fn save_saturn_cartridge(rom: &Path, choice: Option<u8>) {
+    let mut doc = load_meta(rom).unwrap_or_default();
+    if doc.saturn_cartridge != choice {
+        doc.saturn_cartridge = choice;
         let _ = save_meta(rom, &doc);
     }
 }
