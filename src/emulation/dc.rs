@@ -44,8 +44,8 @@ const AUTO_TARGET: f64 = 0.75;
 /// yet (the first lines after the start-up).
 const NTSC_HZ: f64 = 59.94;
 
-/// Extensions the core opens: GDI sheets and DiscJuggler images.
-const OURS: &[&str] = &["gdi", "cdi"];
+/// Disc images and arcade cartridge sets.
+const OURS: &[&str] = &["gdi", "cdi", "zip"];
 
 /// Refuse what the core can't open by its name alone — `.chd`, `.cue`,
 /// `.iso` go to Flycast without a worker ever starting.
@@ -56,9 +56,9 @@ pub fn check_file(game: &Path) -> Result<(), String> {
         .unwrap_or_default();
     if !OURS.contains(&ext.as_str()) {
         return Err(if ext.is_empty() {
-            "AruanGEN runs .gdi and .cdi discs only".to_string()
+            "Choose a .gdi or .cdi disc or an arcade .zip".to_string()
         } else {
-            format!("AruanGEN can't run .{ext} discs (only .gdi and .cdi)")
+            format!("AruanGEN can't run .{ext} files (use .gdi, .cdi or arcade .zip)")
         });
     }
     Ok(())
@@ -70,10 +70,37 @@ pub fn load(game: &Path) -> Result<Dreamcast, String> {
     load_with(game, None)
 }
 
+fn cartridge(game: &Path) -> bool {
+    game.extension().is_some_and(|s| s.eq_ignore_ascii_case("zip"))
+}
+
+fn open_cart(game: &Path) -> Result<dc::arcade::Cart, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(game).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let names: Vec<_> = zip.file_names().flatten().map(|name| name.into_owned()).collect();
+    dc::arcade::Cart::open(&names, |i| {
+        let f = zip.by_name(&names[i]).map_err(|e| e.to_string())?;
+        let size = f.size();
+        if size > 16 << 20 {
+            return Err(format!("Oversized cartridge chip {}", names[i]));
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        f.take(size + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 != size {
+            return Err(format!("Incorrect size for {}", names[i]));
+        }
+        Ok(bytes)
+    })
+}
+
 /// Open the disc and start it through the real BIOS when one is given,
 /// else through the built-in start-up.
 pub fn load_with(game: &Path, bios: Option<dc::bios::Bios>) -> Result<Dreamcast, String> {
     check_file(game)?;
+    if cartridge(game) {
+        return Dreamcast::from_cart(open_cart(game)?);
+    }
     match bios {
         Some(b) => Dreamcast::load_with_bios(game, b),
         None => Dreamcast::load(game),
@@ -408,6 +435,13 @@ pub fn pad_from(keys: u16, digital: u16, stick: [f32; 2]) -> Pad {
     }
 }
 
+fn arcade_pad(bits: u16) -> Pad {
+    let mut pad = pad_from(0, bits, [0.0; 2]);
+    // Both cartridge boards read the coin switch on the left trigger line.
+    pad.lt = if bits & b::SELECT != 0 { 255 } else { 0 };
+    pad
+}
+
 /// A pad in one word for the worker: buttons, triggers, stick.
 fn pack_pad(p: Pad) -> u64 {
     p.buttons as u64
@@ -501,6 +535,7 @@ pub struct Session {
     audio_heard: Arc<AtomicU64>,
     quick_slot: AtomicU8,
     pub gamepad: psx::Gamepad,
+    panel: super::arcade_controls::Panel,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -540,7 +575,7 @@ impl Session {
     pub fn start_lang(game: &Path, real_bios: bool, language: u8) -> Result<Self, String> {
         check_file(game)?;
         let copy = flash_copy_path();
-        let (bios, bios_note) = resolve_bios(real_bios, bios_dir().as_deref(), copy.as_deref());
+        let (bios, bios_note) = resolve_bios(real_bios && !cartridge(game), bios_dir().as_deref(), copy.as_deref());
         if let Some(n) = &bios_note {
             note(n);
         }
@@ -632,6 +667,7 @@ impl Session {
             audio_heard,
             quick_slot: AtomicU8::new(1),
             gamepad: psx::Gamepad::new(),
+            panel: Default::default(),
             worker: Some(worker),
         })
     }
@@ -685,6 +721,24 @@ impl Session {
         self.paused.load(Ordering::Relaxed)
     }
 
+    pub(super) fn is_arcade(&self) -> bool {
+        cartridge(&self.game)
+    }
+
+    pub(super) fn controls(&mut self, keys: u16, digital: u16, stick: [f32; 2], raw_start: bool) {
+        if !self.is_arcade() {
+            self.set_pad(pad_from(keys, digital, stick));
+            return;
+        }
+        let bits = super::arcade_controls::directions(keys | digital, stick);
+        let paused = self.is_paused();
+        let (bits, toggle) = self.panel.route(bits, raw_start, paused);
+        self.set_pad(arcade_pad(bits));
+        if toggle {
+            self.set_paused(!paused);
+        }
+    }
+
     /// The controller in port A (`pad_from`).
     pub fn set_pad(&self, pad: Pad) {
         self.pad.store(pack_pad(pad), Ordering::Relaxed);
@@ -718,6 +772,9 @@ impl Session {
     }
 
     pub fn request_state(&self, req: StateReq) {
+        if matches!(req, StateReq::Load(_)) {
+            self.panel.clear_credit();
+        }
         *self.state_req.lock().unwrap_or_else(|p| p.into_inner()) = Some(req);
     }
 
@@ -729,6 +786,7 @@ impl Session {
 
     /// Reset: the program starts over from the disc (the VMU is kept).
     pub fn request_reset(&self) {
+        self.panel.clear_credit();
         self.reset_req.store(true, Ordering::Relaxed);
     }
 
@@ -798,6 +856,7 @@ impl Session {
             audio_heard: Arc::new(AtomicU64::new(0)),
             quick_slot: AtomicU8::new(1),
             gamepad: psx::Gamepad::new(),
+            panel: Default::default(),
             worker: None,
         }
     }
@@ -882,27 +941,24 @@ fn write_dump(emu: &mut Dreamcast, game: &Path) -> std::io::Result<PathBuf> {
 /// Savestates use the shared container (`AESSTATE` + PNG preview + the
 /// core's state) next to the game as `<game>.state<N>`. The core's state
 /// carries the picture on screen, so a load shows it at once.
-fn handle_state(emu: &mut Dreamcast, game: &Path, req: StateReq) -> String {
+fn handle_state(emu: &mut Dreamcast, game: &Path, req: StateReq, saves: &mut psx::StateWriter) -> Option<String> {
     match req {
         StateReq::Save(n) => {
-            let (px, w, h) = emu.framebuffer();
-            let (px, w, h) = native_preview(px, w, h, emu.active_scale() as usize);
-            let png = psx::encode_png(&px, w, h).unwrap_or_default();
-            let state = emu.save_state();
-            let bytes = psx::pack_state(&png, &state);
-            match psx::write_atomic(&psx::state_path(game, n), &bytes) {
-                Ok(()) => format!("State saved to slot {n}"),
-                Err(e) => format!("Save state failed: {e}"),
-            }
+            let scale = emu.active_scale() as usize;
+            let state = emu.capture_state();
+            saves.save(game, n, move || {
+                let (px, w, h) = state.framebuffer();
+                let (px, w, h) = native_preview(px, w, h, scale);
+                (px, w, h, state.finish())
+            }).err()
         }
-        // `load_state` rolls itself back when the blob is bad.
-        StateReq::Load(n) => match std::fs::read(psx::state_path(game, n)) {
+        StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
             Err(_) => format!("Slot {n} is empty"),
             Ok(bytes) => match emu.load_state(psx::unpack_state(&bytes).1) {
                 Ok(()) => format!("State loaded from slot {n}"),
                 Err(e) => format!("Load state failed: {e}"),
             },
-        },
+        }),
     }
 }
 
@@ -1099,7 +1155,11 @@ impl AqLog {
 /// The emulation worker — one `run_frame` (one field) per paced tick at
 /// the video mode's rate, audio ~100 ms ahead of the wall clock like the
 /// other cores.
-fn run(mut emu: Dreamcast, w: Worker) {
+fn run(mut emu: Dreamcast, mut w: Worker) {
+    if cartridge(&w.game) {
+        w.language = None;
+        w.flash_copy = save_root().map(|root| root.join(format!("{}.sram", emu.product)));
+    }
     emu.set_renderer_gpu(want_gpu());
     // The GPU draws while this thread sleeps out the frame: the picture
     // is taken after the sleep (`refresh_picture`), never waited for.
@@ -1126,14 +1186,16 @@ fn run(mut emu: Dreamcast, w: Worker) {
     };
     power_on(&mut emu);
     let mut aq = AqLog::new();
-    let save_file = save_path(&w.game, &emu.product);
+    let save_file = if cartridge(&w.game) { None } else { save_path(&w.game, &emu.product) };
     let mut saved: Option<Vec<u8>> = None;
     if let Some(bytes) = save_file.as_ref().and_then(|p| std::fs::read(p).ok()) {
         emu.set_nvram(&bytes);
         saved = emu.nvram().filter(|v| *v == bytes);
     }
     let audio: AudioQueue = Arc::new(Mutex::new(VecDeque::with_capacity(16384)));
-    let _stream = psx::start_audio(audio.clone(), dc::AUDIO_HZ as f64);
+    // Start the device once there is audio to consume, even when
+    // starting directly in a saved scene on a cold GPU.
+    let mut stream = None;
     // ~150 ms of stereo pairs at the AICA's rate.
     let max_q = dc::AUDIO_HZ as usize * 15 / 100;
     {
@@ -1148,17 +1210,41 @@ fn run(mut emu: Dreamcast, w: Worker) {
     // machine at 1x).
     let mut applied = 0u32;
     let mut was_gpu = false;
+    let mut saves = psx::StateWriter::default();
+    let state_game = &w.game;
+    #[cfg(test)]
+    let state_game = if std::env::var_os("AES_DC_REPLAY").is_some() {
+        &save_root().unwrap().join("replay")
+    } else {
+        state_game
+    };
     while !w.stop.load(Ordering::Relaxed) {
-        let req = w.state_req.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let req = saves.take(&w.state_req, &w.state_msg);
         if let Some(req) = req {
-            let msg = handle_state(&mut emu, &w.game, req);
+            let msg = handle_state(&mut emu, state_game, req, &mut saves);
             if matches!(req, StateReq::Load(_)) {
                 audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
-                pacer.restart();
-                // The state carries the picture: show it even while paused.
+                // Show the picture immediately. A load at launch can
+                // skip the entire boot sequence that normally hides GPU
+                // compilation. Avoid playing a heavy scene in software
+                // at a fraction of real time during those first seconds.
                 publisher.send(&emu);
+                if want_gpu() && dc::pvr::gpu::warming() {
+                    // A boot frame may already have started the device.
+                    // Reopen it with a fresh queue after the wait.
+                    stream = None;
+                }
+                while want_gpu() && dc::pvr::gpu::warming() {
+                    if w.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                pacer.restart();
             }
-            *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            if let Some(msg) = msg {
+                *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            }
         }
         // Works while paused too: the dump is of the frame on screen.
         if w.dump_req.swap(false, Ordering::Relaxed) {
@@ -1212,7 +1298,17 @@ fn run(mut emu: Dreamcast, w: Worker) {
         w.on_gpu.store(on_gpu, Ordering::Relaxed);
         // The software renderer draws at 1x whatever the setting.
         let k = if on_gpu {
-            scale.pick(w.upscale.load(Ordering::Relaxed), true)
+            let setting = w.upscale.load(Ordering::Relaxed);
+            let next = scale.pick(setting, true);
+            // Defer a more expensive render target until at least two
+            // thirds of the normal audio lead is available.
+            if setting == AUTO && applied > 0 && next > applied
+                && audio.lock().unwrap_or_else(|p| p.into_inner()).len() < dc::AUDIO_HZ as usize / 15
+            {
+                applied
+            } else {
+                next
+            }
         } else {
             1
         };
@@ -1231,6 +1327,13 @@ fn run(mut emu: Dreamcast, w: Worker) {
         emu.set_inputs(Inputs { pads });
         let work_start = std::time::Instant::now();
         emu.run_frame();
+        if let Some(reason) = emu.cartridge_error() {
+            note(&reason);
+            let mut sh = w.status.lock().unwrap_or_else(|p| p.into_inner());
+            sh.loaded = false;
+            sh.status = xenia::Status::Failed(reason);
+            return;
+        }
         let samples = emu.take_audio();
         let heard = samples.iter().filter(|&&s| s != 0).count() as u64;
         if heard > 0 {
@@ -1248,7 +1351,7 @@ fn run(mut emu: Dreamcast, w: Worker) {
         } else {
             {
                 let mut q = audio.lock().unwrap_or_else(|p| p.into_inner());
-                psx::keep_audio_lead(&mut q, dc::AUDIO_HZ);
+                pacer.prime_audio(&mut q, dc::AUDIO_HZ);
                 if aq.to.is_some() {
                     aq.qmin = aq.qmin.min(q.len());
                 }
@@ -1259,6 +1362,10 @@ fn run(mut emu: Dreamcast, w: Worker) {
                     q.pop_front();
                     aq.trimmed += 1;
                 }
+            }
+            if stream.is_none() {
+                stream = Some(psx::start_audio(audio.clone(), dc::AUDIO_HZ as f64));
+                pacer.restart();
             }
             let pace = pacer.next(rate);
             if !pace.wait.is_zero() {
@@ -1277,7 +1384,7 @@ fn run(mut emu: Dreamcast, w: Worker) {
         // Auto judges the pacing outcome; fast-forward has none.
         let work = work_start.elapsed().saturating_sub(slept);
         if !turbo && on_gpu {
-            scale.frame(work, budget, catching_up(show, lag, budget), lag);
+            scale.frame_paced(work, budget, catching_up(show, lag, budget), lag);
         }
         if aq.to.is_some() {
             aq.wmax = aq.wmax.max(work);
@@ -1312,6 +1419,48 @@ fn run(mut emu: Dreamcast, w: Worker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scale_hitch_keeps_the_audio_stream_contiguous() {
+        let mut q = std::collections::VecDeque::from([(123, 123); 900]);
+        psx::Pacer::new().prime_audio(&mut q, dc::AUDIO_HZ);
+        assert_eq!(q.len(), 900);
+        q.clear();
+        psx::Pacer::new().prime_audio(&mut q, dc::AUDIO_HZ);
+        assert_eq!(q.len(), dc::AUDIO_HZ as usize / 10);
+    }
+
+    #[test]
+    fn arcade_stick_and_pause_leave_disc_start_alone() {
+        let mut game = Session::dummy("game.ZIP".into());
+        game.controls(0, b::L1 | b::L2, [0.0; 2], false);
+        assert_eq!(unpack_pad(game.pad.load(Ordering::Relaxed)).lt, 0);
+        game.controls(0, b::SELECT, [0.0; 2], false);
+        assert_eq!(unpack_pad(game.pad.load(Ordering::Relaxed)).lt, 255);
+        game.controls(0, 0, [0.0; 2], false);
+        assert_eq!(unpack_pad(game.pad.load(Ordering::Relaxed)).lt, 0);
+        game.controls(0, b::START, [0.0; 2], false);
+        assert_ne!(unpack_pad(game.pad.load(Ordering::Relaxed)).buttons & button::START, 0);
+        assert!(!game.is_paused());
+        game.controls(0, 0, [-0.7, 0.7], false);
+        let pad = unpack_pad(game.pad.load(Ordering::Relaxed));
+        assert_eq!(pad.buttons, button::LEFT | button::UP);
+        game.controls(0, b::START, [0.0; 2], false);
+        assert!(game.is_paused());
+        assert_eq!(unpack_pad(game.pad.load(Ordering::Relaxed)).buttons, 0);
+        game.controls(0, b::START, [0.0; 2], false);
+        assert!(game.is_paused());
+        game.controls(0, 0, [0.0; 2], false);
+        game.controls(b::START, 0, [0.0; 2], false);
+        assert!(!game.is_paused());
+        assert_eq!(unpack_pad(game.pad.load(Ordering::Relaxed)).buttons, 0);
+
+        let mut disc = Session::dummy("game.gdi".into());
+        disc.controls(0, b::START, [1.0, 0.0], false);
+        let pad = unpack_pad(disc.pad.load(Ordering::Relaxed));
+        assert_eq!((pad.buttons, pad.x), (button::START, 255));
+        assert!(!disc.is_paused());
+    }
 
     /// Face buttons by position, both shoulders as full triggers, the
     /// keyboard's arrows on the d-pad and the stick, the gamepad's d-pad on
@@ -1462,7 +1611,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The loader opens .gdi sheets and .cdi images only; what else the
+    /// Local cartridge replay. The archives and user saves remain read-only.
+    #[test]
+    #[ignore]
+    fn arcade_zip_replay() {
+        let root = PathBuf::from(std::env::var_os("AES_CART_TEST").unwrap());
+        for (file, title) in [("dolphin.zip", "Dolphin Blue"), ("zerogu2.zip", "ZERO GUNNER 2")] {
+            let path = root.join(file);
+            assert_eq!(super::super::emu_meta::dc_title(&path).as_deref(), Some(title));
+            let bios = dc::bios::Bios {
+                boot: vec![0; dc::bios::ROM_SIZE],
+                flash: vec![0; dc::bios::FLASH_SIZE],
+            };
+            let mut emu = load_with(&path, Some(bios)).unwrap();
+            assert_eq!(emu.title(), title);
+            assert!(!emu.bios_mode());
+            if file == "zerogu2.zip" {
+                assert!(emu.product.starts_with("Naomi-"));
+                for _ in 0..150 {
+                    emu.run_frame();
+                    if emu.cartridge_error().is_some() { break; }
+                }
+                assert_eq!(emu.cartridge_error(), None);
+                let bytes = &emu.sys.ram[0x100000..0x1f8000];
+                assert_eq!(bytes.iter().fold(0u16, |n, &b| n.wrapping_add(b as u16)), 0x9eb5);
+                // One coin, Start, confirm helicopter, fire in Stage 1.
+                let mut heard = false;
+                for frame in 150..1750 {
+                    let mut pads = [Pad::default(); 4];
+                    if (1200..1205).contains(&frame) { pads[0] = arcade_pad(b::SELECT); }
+                    if (1250..1256).contains(&frame) || (1290..1296).contains(&frame) {
+                        pads[0].buttons = button::START;
+                    } else if frame > 1320 && frame % 10 < 5 {
+                        pads[0].buttons = button::A;
+                    }
+                    emu.set_inputs(Inputs { pads });
+                    emu.run_frame();
+                    let audio = emu.take_audio();
+                    if frame == 1230 { assert_eq!(emu.sys.ram_read32(0xc368a94), 1); }
+                    if frame == 1510 {
+                        assert_eq!(emu.sys.ram_read32(0xc368a94), 0);
+                        let state = emu.save_state();
+                        emu.load_state(&state).unwrap();
+                    }
+                    if frame > 1600 { heard |= audio.iter().any(|&v| v != 0); }
+                }
+                assert!(heard && emu.cartridge_error().is_none());
+                let (frame, _, _) = emu.framebuffer();
+                assert!(frame.iter().any(|&px| px != frame[0]));
+                continue;
+            }
+            assert!(emu.product.starts_with("Atomiswave-"));
+            let mut heard = false;
+            for i in 0..840 {
+                let mut pads = [Pad::default(); 4];
+                if (380..385).contains(&i) { pads[0] = arcade_pad(b::SELECT); }
+                if (420..426).contains(&i) { pads[0].buttons = button::START; }
+                if i > 620 && i % 10 < 5 { pads[0].buttons = button::A; }
+                emu.set_inputs(Inputs { pads });
+                emu.run_frame();
+                let audio = emu.take_audio();
+                if i > 700 { heard |= audio.iter().any(|&v| v != 0); }
+                if i == 661 {
+                    let state = emu.save_state();
+                    emu.load_state(&state).unwrap();
+                }
+            }
+            assert!(heard && emu.cartridge_error().is_none());
+            let (frame, _, _) = emu.framebuffer();
+            assert!(frame.iter().any(|&px| px != frame[0]));
+        }
+    }
+
+    /// The loader opens .gdi sheets, .cdi images and cartridge ZIPs; what else the
     /// section lists (.chd / .cue / .iso) is refused by name — the refusal
     /// that routes an unpinned launch to Flycast.
     #[test]
@@ -1481,7 +1702,7 @@ mod tests {
         }
         // A .gdi / .cdi passes the name check but a broken one fails to
         // load (on the worker: `load_error`).
-        for name in ["game.gdi", "GAME.CDI"] {
+        for name in ["game.gdi", "GAME.CDI", "board.ZIP"] {
             let p = dir.join(name);
             std::fs::write(&p, b"not a disc").unwrap();
             assert!(check_file(&p).is_ok(), "{name}");
@@ -1598,6 +1819,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn auto_keeps_four_when_an_intro_still_meets_every_deadline() {
+        let budget = Duration::from_micros(16_683);
+        let mut c = ScaleCtl::with_gpu_model(AUTO_START, AUTO_DRAW_SHARE, AUTO_TARGET);
+        for _ in 0..800 {
+            c.pick(AUTO, true);
+            c.frame_paced(Duration::from_millis(6), budget, false, Duration::ZERO);
+        }
+        assert_eq!(c.pick(AUTO, true), 4);
+        // A cut to a CPU-heavy scene can fill over 85% of the budget
+        // without ever losing a frame. Lower resolution cannot help.
+        for _ in 0..600 {
+            c.frame_paced(Duration::from_micros(15_500), budget, false, Duration::ZERO);
+        }
+        assert_eq!(c.pick(AUTO, true), 4);
+    }
+
     /// Auto with this core's GPU model: it starts at 2x and reaches 4x
     /// within a few seconds of frames at the load of a heavy fight (the
     /// 3DS's model, climbing from 1x under 58% only, kept the owner's
@@ -1612,12 +1850,12 @@ mod tests {
         // 7 ms of 16.7 ms: Soul Calibur's fights after this pass.
         let mut frames = 0;
         while c.pick(AUTO, true) < 4 {
-            c.frame(Duration::from_micros(7_000), budget, false, Duration::ZERO);
+            c.frame_paced(Duration::from_micros(7_000), budget, false, Duration::ZERO);
             frames += 1;
             assert!(frames < 600, "4x within 10 s");
         }
         for _ in 0..3600 {
-            c.frame(Duration::from_micros(7_000), budget, false, Duration::ZERO);
+            c.frame_paced(Duration::from_micros(7_000), budget, false, Duration::ZERO);
         }
         assert_eq!(c.pick(AUTO, true), 4, "and it stays");
         // Falling behind (frames over budget, the pacer skipping, the lag
@@ -1625,7 +1863,7 @@ mod tests {
         let mut lag = Duration::ZERO;
         for i in 0..600 {
             lag += Duration::from_micros(3_000);
-            c.frame(Duration::from_micros(19_000), budget, i % 3 == 0, lag);
+            c.frame_paced(Duration::from_micros(19_000), budget, i % 3 == 0, lag);
         }
         assert!(c.pick(AUTO, true) < 4);
         // Fixed settings are taken as they are; the software renderer
@@ -1763,7 +2001,9 @@ mod tests {
     /// `.gdi` / `.cdi` / GDI folder, read in place: nothing is written
     /// next to it), `AES_DC_SECS` (default 110), `AES_DC_KEYS` =
     /// `start@12,a@20-21,...` (seconds; default two Start presses: Soul
-    /// Calibur then reaches its demo fight at ~85 s). Prints the scale and
+    /// Calibur then reaches its demo fight at ~85 s). AES_DC_REPLAY
+    /// starts from a copy of a slot and saves to a temporary slot
+    /// during play. Prints the scale and
     /// the frames shown every second and the worker's `AES_DC_AQLOG` lines
     /// (every 300 frames: emulated fps, Auto's load, skipped frames,
     /// underruns, where the time went) to stderr.
@@ -1832,14 +2072,31 @@ mod tests {
         // SAFETY: set before the worker thread exists; this test runs
         // alone (`--ignored` with its name).
         unsafe { std::env::set_var("AES_DC_AQLOG", &log) };
+        let replay = std::env::var_os("AES_DC_REPLAY");
+        if let Some(path) = &replay {
+            let root = save_root().unwrap();
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::copy(path, psx::state_path(&root.join("replay"), 1)).unwrap();
+        }
         let s = Session::start(&game).unwrap();
         s.set_upscale(setting);
+        if replay.is_some() {
+            s.request_state(StateReq::Load(1));
+        }
+        let mut saves_done = 0;
         let t = std::time::Instant::now();
         let (mut next, mut seq, mut printed) = (1.0f64, 0u64, 0usize);
         let mut top = 0u32;
         while t.elapsed().as_secs() < secs {
             std::thread::sleep(Duration::from_millis(5));
             let now = t.elapsed().as_secs_f64();
+            if let Some(msg) = s.take_state_msg() {
+                eprintln!("{now:.3}s {msg}");
+                if msg.contains("State saved") {
+                    saves_done += 1;
+                }
+                assert!(!msg.contains("failed") && !msg.contains("empty"), "{msg}");
+            }
             let held = keys
                 .iter()
                 .filter(|(_, a, z)| now >= *a && now < *z)
@@ -1853,6 +2110,9 @@ mod tests {
             });
             if now >= next {
                 let f = s.frames().lock().unwrap().seq;
+                if replay.is_some() && matches!(next as u64, 5 | 12 | 17) {
+                    s.request_state(StateReq::Save(2));
+                }
                 top = top.max(s.active_upscale());
                 eprintln!(
                     "t={next:>3.0}s scale {}x {} shown {}",
@@ -1871,6 +2131,12 @@ mod tests {
         }
         assert!(s.loaded() && s.load_error().is_none());
         assert!(seq > 0, "frames were shown");
+        if replay.is_some() && secs >= 20 {
+            assert_eq!(saves_done, 3);
+            let path = psx::state_path(&save_root().unwrap().join("replay"), 2);
+            let bytes = std::fs::read(path).unwrap();
+            assert!(psx::unpack_state(&bytes).0.is_some());
+        }
         eprintln!("highest scale {top}x");
         drop(s);
         let _ = std::fs::remove_file(&log);

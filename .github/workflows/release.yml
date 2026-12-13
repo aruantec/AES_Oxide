@@ -114,7 +114,7 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          Compress-Archive -Path target/release/AES-Oxide.exe -DestinationPath AES-Oxide-windows-x64.zip
+          Compress-Archive -Path target/release/AES-Oxide.exe,THIRD_PARTY_NOTICES.md -DestinationPath AES-Oxide-windows-x64.zip
 
       - name: Package Linux AppImage
         if: matrix.os == 'ubuntu-24.04'
@@ -126,6 +126,7 @@ jobs:
           # linuxdeploy deploys the icon under its own basename — it
           # must match the desktop file's Icon= entry.
           cp assets/AES.png aes-oxide.png
+          install -Dm644 THIRD_PARTY_NOTICES.md AppDir/usr/share/doc/aes-oxide/THIRD_PARTY_NOTICES.md
           ./linuxdeploy.AppImage \
             --appdir AppDir \
             --executable target/release/AES-Oxide \

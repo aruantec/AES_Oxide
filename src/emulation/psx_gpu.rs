@@ -24,6 +24,8 @@ use eframe::epaint::PaintCallbackInfo;
 /// (shared, only re-taken when an Upload/Resolve op appears) and the
 /// display crop in native VRAM coords.
 pub struct HwFrame {
+    /// Target scale paired with this batch and its VRAM seed.
+    pub scale: u32,
     pub ops: Vec<HwOp>,
     pub vram: Arc<Vec<u16>>,
     /// `(x0, y0, x1, y1)` display window, native VRAM coords.
@@ -42,7 +44,7 @@ pub struct HwFrame {
 /// timing makes late ops still correct for the newest crop/vram).
 pub fn merge_frame(slot: &mut Option<HwFrame>, frame: HwFrame) {
     match slot {
-        Some(old) => {
+        Some(old) if old.scale == frame.scale => {
             old.ops.extend(frame.ops);
             old.vram = frame.vram;
             old.crop = frame.crop;
@@ -1697,6 +1699,7 @@ mod tests {
 
     fn frame(ops: usize, seq: u64) -> HwFrame {
         HwFrame {
+            scale: 2,
             ops: vec![
                 HwOp::Resolve {
                     x0: 0,
@@ -2642,11 +2645,11 @@ mod tests {
         let (device, queue) =
             block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .expect("no wgpu device");
-        let scale = 2u32;
+        let mut scale = 2u32;
         let mut r = HwRenderer::new(&device, &queue, scale, wgpu::TextureFormat::Bgra8UnormSrgb);
         let s = Session::start(&crate::emulation::psx::Bios::File(std::path::PathBuf::from(&bios)), std::path::Path::new(&game))
             .expect("session start");
-        s.set_hw_scale(scale);
+        s.set_hw_scale(if std::env::var_os("PSX_LIVE_AUTO").is_some() { 0 } else { scale });
         let t0 = std::time::Instant::now();
         let mut loaded = slot.is_none();
         let mut load_t = 0.0f64;
@@ -2666,6 +2669,11 @@ mod tests {
             let press = start_at.is_some_and(|a| loaded && t - load_t >= a && t - load_t < a + 0.15);
             s.set_pad_bits(if press { aruanpsx::buttons::START } else { 0 });
             if let Some(f) = s.take_hw_frame() {
+                if f.scale != scale {
+                    scale = f.scale;
+                    println!("[{t:6.2}] renderer at {scale}x");
+                    r = HwRenderer::new(&device, &queue, scale, wgpu::TextureFormat::Bgra8UnormSrgb);
+                }
                 frames += 1;
                 ops_total += f.ops.len();
                 max_ops = max_ops.max(f.ops.len());

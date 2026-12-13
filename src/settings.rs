@@ -660,7 +660,7 @@ pub struct RenderOpts {
     /// aspect) or an explicit ratio ("4:3", "16:9", "21:9", "32:9",
     /// "1:1") that resizes the captured emulator window.
     pub aspect_key: String,
-    /// Embedded-core internal resolution multiplier: 1 = the native
+    /// Embedded-core internal resolution multiplier: 0 = Auto, 1 = native
     /// CPU path, 2/4/6/8 = the host-GPU backend renders primitives at
     /// that scale (PSX "Internal Resolution" context menu).
     pub internal_scale: u8,
@@ -695,10 +695,14 @@ pub struct RenderOpts {
     /// fixed (the Rendering panel and the DC "Internal Resolution"
     /// context menu).
     pub dc_upscale: u8,
+    /// Edge-aware presentation filter for embedded Dreamcast games.
+    pub dc_smooth: bool,
     /// Saturn internal resolution (embedded AruanGEN, GPU renderer): 0 =
     /// Auto (the default), 1..=4 fixed (the Rendering panel and the Saturn
     /// "Internal Resolution" context menu).
     pub saturn_upscale: u8,
+    /// Reconstruct low-resolution Saturn edges at presentation time.
+    pub saturn_smooth: bool,
     /// N64 port 1 accessory, the section default (`n64::ACC_*`: 0 Auto
     /// = Rumble Pak unless the game saves on the Controller Pak, 1
     /// Controller Pak, 2 Rumble Pak, 3 None); a game's own choice in its
@@ -726,7 +730,7 @@ impl Default for RenderOpts {
             tint: [255, 255, 255],
             shader: String::new(),
             aspect_key: "handler".into(),
-            internal_scale: 1,
+            internal_scale: 0,
             tex_filter: DEFAULT_TEX_FILTER,
             // 24-bit output is the sane default — the 5-bit
             // quantization only exists for native fidelity.
@@ -736,7 +740,9 @@ impl Default for RenderOpts {
             n64_upscale: 0,
             n3ds_upscale: 0,
             dc_upscale: 0,
+            dc_smooth: false,
             saturn_upscale: 0,
+            saturn_smooth: false,
             n64_accessory: 0,
             n64_rumble: true,
             n64_rumble_strength: 1.0,
@@ -1023,7 +1029,7 @@ mod tests {
     fn n64_upscale_defaults_to_auto() {
         let d = RenderOpts::default();
         assert_eq!(d.n64_upscale, 0);
-        assert_eq!(d.internal_scale, 1);
+        assert_eq!(d.internal_scale, 0);
         let old: RenderOpts = serde_json::from_str(r#"{"InternalScale": 4}"#).unwrap();
         assert_eq!(old.n64_upscale, 0);
         assert_eq!(old.internal_scale, 4);
@@ -1077,6 +1083,25 @@ mod tests {
 
     /// Dreamcast internal resolution: Auto by default and for files
     /// written before the option existed; persisted on its own key.
+    #[test]
+    fn saturn_filter_is_independent_and_persists() {
+        let mut r: RenderOpts = serde_json::from_str("{}").unwrap();
+        assert!(!r.saturn_smooth);
+        r.saturn_smooth = true;
+        let json = serde_json::to_string(&r).unwrap();
+        let back: RenderOpts = serde_json::from_str(&json).unwrap();
+        assert!(back.saturn_smooth && !back.dc_smooth);
+    }
+
+    #[test]
+    fn dreamcast_filter_is_opt_in_and_persists() {
+        let mut r: RenderOpts = serde_json::from_str("{}").unwrap();
+        assert!(!r.dc_smooth);
+        r.dc_smooth = true;
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(serde_json::from_str::<RenderOpts>(&json).unwrap().dc_smooth);
+    }
+
     #[test]
     fn dc_upscale_defaults_to_auto() {
         assert_eq!(RenderOpts::default().dc_upscale, 0);

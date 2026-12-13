@@ -174,6 +174,9 @@ fn write_dump(emu: &Machine, game: &Path) -> std::io::Result<PathBuf> {
 /// `<data>/Emulators/FBN/AruanCPSX/<kind>/<crc32 of data>.<ext>` —
 /// per-ROM files (Kabuki key cache, EEPROM contents).
 fn core_file(kind: &str, data: &[u8], ext: &str) -> Option<PathBuf> {
+    if cfg!(test) && kind == "nvram" {
+        return None;
+    }
     let dir = crate::settings::data_root()?.join("Emulators").join("FBN").join("AruanCPSX").join(kind);
     Some(dir.join(format!("{:08x}.{ext}", crc32fast::hash(data))))
 }
@@ -243,6 +246,7 @@ pub struct Session {
     rotation: Arc<AtomicU8>,
     detected: Arc<AtomicU8>,
     pub gamepad: psx::Gamepad,
+    panel: super::arcade_controls::Panel,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -307,6 +311,7 @@ impl Session {
             rotation,
             detected,
             gamepad: psx::Gamepad::new(),
+            panel: Default::default(),
             worker: Some(worker),
         })
     }
@@ -362,6 +367,16 @@ impl Session {
         self.paused.load(Ordering::Relaxed)
     }
 
+    pub(super) fn controls(&mut self, bits: u16, stick: [f32; 2], raw_start: bool) {
+        let bits = super::arcade_controls::directions(bits, stick);
+        let paused = self.is_paused();
+        let (bits, toggle) = self.panel.route(bits, raw_start, paused);
+        self.set_pad_bits(bits);
+        if toggle {
+            self.set_paused(!paused);
+        }
+    }
+
     /// PSX-pad bitmask (active-high) — remapped by `panel_inputs`.
     pub fn set_pad_bits(&self, bits: u16) {
         self.pad.store(bits as u32, Ordering::Relaxed);
@@ -372,6 +387,9 @@ impl Session {
     }
 
     pub fn request_state(&self, req: StateReq) {
+        if matches!(req, StateReq::Load(_)) {
+            self.panel.clear_credit();
+        }
         *self.state_req.lock().unwrap_or_else(|p| p.into_inner()) = Some(req);
     }
 
@@ -455,6 +473,7 @@ impl Session {
             rotation: Arc::new(AtomicU8::new(ROTATION_AUTO)),
             detected: Arc::new(AtomicU8::new(ROTATION_AUTO)),
             gamepad: psx::Gamepad::new(),
+            panel: Default::default(),
             worker: None,
         }
     }
@@ -564,18 +583,14 @@ impl Worker {
 /// Run a save/load request against the machine. States use the PSX
 /// container (`AESSTATE` + PNG screenshot + core blob) and live next
 /// to the romset as `<set>.zip.state<N>`.
-fn handle_state(emu: &mut Machine, game: &Path, req: StateReq) -> String {
+fn handle_state(emu: &mut Machine, game: &Path, req: StateReq, saves: &mut psx::StateWriter) -> Option<String> {
     match req {
         StateReq::Save(n) => {
-            let png = psx::encode_png(emu.framebuffer(), cps1::video::WIDTH, cps1::video::HEIGHT)
-                .unwrap_or_default();
-            let bytes = psx::pack_state(&png, &emu.save_state());
-            match psx::write_atomic(&psx::state_path(game, n), &bytes) {
-                Ok(()) => format!("State saved to slot {n}"),
-                Err(e) => format!("Save state failed: {e}"),
-            }
+            let px = emu.framebuffer().to_vec();
+            let state = emu.save_state();
+            saves.save(game, n, move || (px, cps1::video::WIDTH, cps1::video::HEIGHT, state)).err()
         }
-        StateReq::Load(n) => match std::fs::read(psx::state_path(game, n)) {
+        StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
             Err(_) => format!("Slot {n} is empty"),
             Ok(bytes) => {
                 // A failed load can leave the machine half-written —
@@ -589,7 +604,7 @@ fn handle_state(emu: &mut Machine, game: &Path, req: StateReq) -> String {
                     }
                 }
             }
-        },
+        }),
     }
 }
 
@@ -654,17 +669,20 @@ fn run(roms: Roms, w: Worker) {
     let mut scratch = Vec::new();
     let mut rot = Rotated::default();
     let mut pacer = psx::Pacer::new();
+    let mut saves = psx::StateWriter::default();
     while !w.stop.load(Ordering::Relaxed) {
-        let req = w.state_req.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let req = saves.take(&w.state_req, &w.state_msg);
         if let Some(req) = req {
-            let msg = handle_state(&mut emu, &w.game, req);
+            let msg = handle_state(&mut emu, &w.game, req, &mut saves);
             if matches!(req, StateReq::Load(_)) {
                 audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
                 pacer.restart();
                 // Show the restored picture even while paused.
                 w.publish(&emu, &mut scratch, &mut rot);
             }
-            *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            if let Some(msg) = msg {
+                *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            }
         }
         if w.dump_req.swap(false, Ordering::Relaxed) {
             let msg = match write_dump(&emu, &w.game) {
@@ -692,7 +710,7 @@ fn run(roms: Roms, w: Worker) {
         } else {
             {
                 let mut q = audio.lock().unwrap_or_else(|p| p.into_inner());
-                psx::keep_audio_lead(&mut q, cps1::AUDIO_HZ);
+                pacer.prime_audio(&mut q, cps1::AUDIO_HZ);
                 for s in samples.chunks_exact(2) {
                     q.push_back((s[0], s[1]));
                 }
@@ -759,6 +777,23 @@ mod tests {
         assert!(!effective_vertical(ROTATION_AUTO, ROTATION_H));
         assert!(!effective_vertical(ROTATION_H, ROTATION_V));
         assert!(effective_vertical(ROTATION_V, ROTATION_H));
+    }
+
+    #[test]
+    fn arcade_cps_credit_and_pause() {
+        let mut game = Session::dummy("game.zip".into());
+        game.controls(b::SELECT, [0.0; 2], false);
+        game.controls(b::START, [0.0; 2], false);
+        assert_eq!(panel_inputs(game.pad.load(Ordering::Relaxed) as u16).system, 0x10);
+        game.controls(0, [0.0; 2], false);
+        game.controls(b::START, [0.0; 2], false);
+        assert!(game.is_paused());
+        assert_eq!(game.pad.load(Ordering::Relaxed), 0);
+        game.controls(0, [0.0; 2], false);
+        game.controls(b::START, [0.0; 2], false);
+        assert!(!game.is_paused());
+        game.controls(0, [0.8, -0.8], false);
+        assert_eq!(panel_inputs(game.pad.load(Ordering::Relaxed) as u16).p1, 0x05);
     }
 
     #[test]

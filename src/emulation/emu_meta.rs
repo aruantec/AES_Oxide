@@ -568,13 +568,23 @@ fn gdi_track_files(path: &Path) -> Vec<PathBuf> {
 /// Dreamcast title — IP.BIN out of the data track for gdi/cue/
 /// cdi/iso/bin/img. CHD is compressed (unsupported here, like
 /// Lacrima) → stem fallback covers it.
-fn dc_title(path: &Path) -> Option<String> {
+pub(super) fn dc_title(path: &Path) -> Option<String> {
     const SCAN: u64 = 8 * 1024 * 1024;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase())?;
     let targets: Vec<PathBuf> = match ext.as_str() {
+        "zip" => {
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
+            let name = archive.file_names().flatten().find(|name| {
+                let n = name.to_ascii_lowercase();
+                n.ends_with(".ic18") || n.ends_with(".ic22")
+            })?.into_owned();
+            let mut header = [0; 80];
+            archive.by_name(&name).ok()?.read_exact(&mut header).ok()?;
+            return aruangen::dc::arcade::header_title(&mut header);
+        }
         "gdi" => gdi_track_files(path),
         "cue" => cue_track_files(path),
         "cdi" | "iso" | "bin" | "img" => vec![path.to_path_buf()],

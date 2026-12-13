@@ -45,11 +45,34 @@ const SRC_RATE: f64 = 44_100.0;
 pub(crate) const PSX_DISPLAY_ASPECT: f32 = 4.0 / 3.0;
 
 /// Clamp an arbitrary scale request to what the core accepts — the
-/// CPU path serves anything outside the hw set (1 = native).
+/// 0 selects Auto, 1 selects native, unknown settings fall back to native.
 fn norm_scale(v: u32) -> u32 {
     match v {
-        2 | 4 | 6 | 8 => v,
+        0 | 2 | 4 | 6 | 8 => v,
         _ => 1,
+    }
+}
+
+// The four GPU levels are 2x, 4x, 6x and 8x. Their pixel-cost
+// ratios match the 1..4 controller exactly. Native is a separate CPU
+// renderer and is kept as a manual choice.
+#[derive(Default)]
+struct Resolution(Option<super::n64::AutoScale>);
+
+impl Resolution {
+    fn pick(&mut self, setting: u32) -> u32 {
+        if setting != 0 {
+            self.0 = None;
+            return norm_scale(setting);
+        }
+        let auto = self.0.get_or_insert_with(|| super::n64::AutoScale::with_cost(2, 0.1, 0.80));
+        2 * auto.scale()
+    }
+
+    fn frame(&mut self, work: Duration, budget: Duration, pending: bool, lag: Duration) {
+        if let Some(auto) = &mut self.0 {
+            auto.frame_with_limit(work, budget, pending, lag, 1.0);
+        }
     }
 }
 
@@ -176,6 +199,29 @@ impl Pacer {
         *self = Self::new();
     }
 
+    /// Prime a new stream with ~100 ms of silence. Leave any playable
+    /// queue intact, even when a save or a render stalls a frame.
+    pub(crate) fn prime_audio(&self, q: &mut VecDeque<(i16, i16)>, hz: u32) {
+        if q.is_empty() {
+            self.prime_audio_at(q, hz, self.t0.elapsed());
+        }
+    }
+
+    fn prime_audio_at(&self, q: &mut VecDeque<(i16, i16)>, hz: u32, elapsed: Duration) {
+        // After a true underrun the worker runs late frames without
+        // sleeping. Padding a full second lead on top of that audio
+        // would overflow the queue and discard real samples.
+        let late = elapsed.as_secs_f64() - self.due;
+        let catch_up = if self.due > 0.0 && (0.0..=MAX_BEHIND).contains(&late) {
+            (late * hz as f64) as usize
+        } else {
+            0
+        };
+        let lead = (hz as usize / 10).saturating_sub(catch_up);
+        AUDIO_PADDED.fetch_add(lead as u64, Ordering::Relaxed);
+        q.resize(lead, (0, 0));
+    }
+
     /// Count the frame just emulated at `rate`: how long to wait before
     /// going on, and whether to present it.
     pub fn next(&mut self, rate: f64) -> Pace {
@@ -213,19 +259,6 @@ pub(crate) struct Pace {
     pub lag: Duration,
 }
 
-/// The audio backlog every core keeps (~100 ms) so a late frame or a
-/// sleep overshoot never starves the output callback. The emulation runs
-/// locked to the wall clock, so the backlog can't be built by running
-/// frames ahead: when the queue falls under a third of it (start, after
-/// a hitch or a state load) it is topped up with silence instead.
-pub(crate) fn keep_audio_lead(q: &mut VecDeque<(i16, i16)>, hz: u32) {
-    let lead = hz as usize / 10;
-    if q.len() < lead / 3 {
-        AUDIO_PADDED.fetch_add((lead - q.len()) as u64, Ordering::Relaxed);
-        q.resize(lead, (0, 0));
-    }
-}
-
 /// A running embedded AruanPSX core. Mirrors the `xenia::Session`
 /// surface the capture view drives; `gpu_state()` always reports no
 /// shared ring so the draw stays on the CPU-mirror path (the frames
@@ -251,7 +284,7 @@ pub struct Session {
     /// Last published frame kind: 0 = CPU pixels in `frames`,
     /// 1 = GPU ops in `hw`. Stored AFTER the mailbox write.
     kind: Arc<AtomicU8>,
-    /// Desired internal scale (1 = native CPU path, 2/4/6/8 = the
+    /// Desired internal scale (0 = Auto, 1 = native CPU path, 2/4/6/8 = the
     /// host-GPU backend) — the worker applies changes between frames.
     hw_scale: Arc<AtomicU32>,
     /// Texture filter mode (0 nearest, 1 bilinear, 2 jinc2) —
@@ -431,7 +464,7 @@ impl Session {
         self.turbo.store(on, Ordering::Relaxed);
     }
 
-    /// Requested internal scale (1 = native CPU, 2/4/6/8 = host GPU).
+    /// Requested internal scale (0 = Auto, 1 = native CPU, 2/4/6/8 = host GPU).
     /// The worker applies it between emulated frames — live switching.
     pub fn set_hw_scale(&self, scale: u32) {
         self.hw_scale.store(norm_scale(scale), Ordering::Relaxed);
@@ -463,10 +496,6 @@ impl Session {
 
     pub fn set_quick_slot(&self, n: u8) {
         self.quick_slot.store(n.clamp(1, STATE_SLOTS), Ordering::Relaxed);
-    }
-
-    pub fn hw_scale(&self) -> u32 {
-        self.hw_scale.load(Ordering::Relaxed)
     }
 
     /// Texture filter mode for the hw backend's textured prims
@@ -913,6 +942,7 @@ fn run(
     // the core; `last_vram` is the shared CPU-mirror snapshot the
     // Upload/Resolve ops need (re-taken only when one appears).
     let mut cur_scale = 1u32;
+    let mut resolution = Resolution::default();
     let mut last_vram: Option<Arc<Vec<u16>>> = None;
     let mut hw_seq = 0u64;
     // Non-zero: the next hw frame re-seeds the renderer (`resync_op`).
@@ -923,22 +953,17 @@ fn run(
     let aq_log = std::env::var_os("AES_PSX_AQLOG").is_some();
     let mut aq_min = usize::MAX;
     let mut rf_max = Duration::ZERO;
+    let mut saves = StateWriter::default();
     while !stop.load(Ordering::Relaxed) {
-        let req = state_req.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(req) = req {
+        if let Some(req) = saves.take(&state_req, &state_msg) {
             let msg = match req {
                 StateReq::Save(n) => {
-                    // Screenshot of the current display, embedded for
-                    // the state manager (native res, both render paths).
                     let (w, h) = emu.framebuffer(&mut fb);
-                    let png = encode_png(&fb[..w * h], w, h).unwrap_or_default();
-                    let bytes = pack_state(&png, &emu.save_state());
-                    match write_atomic(&state_path(&game, n), &bytes) {
-                        Ok(()) => format!("State saved to slot {n}"),
-                        Err(e) => format!("Save state failed: {e}"),
-                    }
+                    let px = fb[..w * h].to_vec();
+                    let state = emu.save_state();
+                    saves.save(&game, n, move || (px, w, h, state)).err()
                 }
-                StateReq::Load(n) => match std::fs::read(state_path(&game, n)) {
+                StateReq::Load(n) => Some(match std::fs::read(state_path(&game, n)) {
                     Err(_) => format!("Slot {n} is empty"),
                     Ok(bytes) => match emu.load_state(unpack_state(&bytes).1) {
                         Err(e) => format!("Load state failed: {e}"),
@@ -960,9 +985,11 @@ fn run(
                             format!("State loaded from slot {n}")
                         }
                     },
-                },
+                }),
             };
-            *state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            if let Some(msg) = msg {
+                *state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            }
         }
         if paused.load(Ordering::Relaxed) {
             // Keep the pacing baseline current so resume doesn't
@@ -974,12 +1001,15 @@ fn run(
         }
         // Live resolution switching — the context menu writes the
         // atomic; attach/detach the hw backend between frames.
-        let want = norm_scale(hw_scale.load(Ordering::Relaxed));
+        let want = resolution.pick(hw_scale.load(Ordering::Relaxed));
         if want != cur_scale {
+            // Seed a new target from the exact native image immediately
+            // before its first op, including draws the view has yet to take.
+            emu.bus.gpu.sync_native_vram();
             emu.set_hw_render(want > 1);
             let _ = emu.set_internal_resolution_scale(want as u8);
             cur_scale = want;
-            last_vram = None;
+            last_vram = if want > 1 { Some(Arc::new(emu.bus.gpu.vram.clone())) } else { None };
             hw.lock().unwrap_or_else(|p| p.into_inner()).take();
         }
         // PGXP is a data-flow flag — no surface rebuild, safe to
@@ -988,8 +1018,10 @@ fn run(
         emu.set_pad(PadInput(!(pad.load(Ordering::Relaxed) as u16)));
         let rf_t = Instant::now();
         emu.run_frame();
+        let work = rf_t.elapsed();
+        let mut timing = None;
         if aq_log {
-            rf_max = rf_max.max(rf_t.elapsed());
+            rf_max = rf_max.max(work);
         }
         emulated += 1;
         if turbo.load(Ordering::Relaxed) {
@@ -998,7 +1030,7 @@ fn run(
         } else {
             {
                 let mut q = audio.lock().unwrap_or_else(|p| p.into_inner());
-                keep_audio_lead(&mut q, SRC_RATE as u32);
+                pacer.prime_audio(&mut q, SRC_RATE as u32);
                 for s in emu.take_audio().chunks_exact(2) {
                     q.push_back((s[0], s[1]));
                 }
@@ -1023,7 +1055,9 @@ fn run(
             // Present on the frame's deadline. The hw path can't skip a
             // frame (its op stream must be replayed in full), so frames
             // run to catch up are shown at once.
-            let pace = pacer.next(emu.refresh_rate());
+            let rate = emu.refresh_rate();
+            let pace = pacer.next(rate);
+            timing = Some((Duration::from_secs_f64(1.0 / rate), pace.lag));
             if !pace.wait.is_zero() {
                 std::thread::sleep(pace.wait);
             }
@@ -1053,16 +1087,20 @@ fn run(
             }
             hw_seq += 1;
             let frame = HwFrame {
+                scale: cur_scale,
                 ops,
                 vram: last_vram.clone().unwrap(),
                 crop: emu.gpu_display_crop(),
                 seq: hw_seq,
                 display_on: emu.bus.gpu.display_enabled(),
             };
-            psx_gpu::merge_frame(
-                &mut hw.lock().unwrap_or_else(|p| p.into_inner()),
-                frame,
-            );
+            let mut slot = hw.lock().unwrap_or_else(|p| p.into_inner());
+            // Emulation runs separately from GPU replay. An unconsumed
+            // frame is a missed presentation even if run_frame was fast.
+            if let Some((budget, lag)) = timing && frame.display_on {
+                resolution.frame(work, budget, slot.is_some(), lag);
+            }
+            psx_gpu::merge_frame(&mut slot, frame);
             kind.store(1, Ordering::Release);
         } else {
             // 24bpp frame — the ops exist but are unpresentable;
@@ -1105,6 +1143,62 @@ fn run(
 pub enum StateReq {
     Save(u8),
     Load(u8),
+}
+
+/// One write in flight per session. Keep the next request queued until
+/// the rename completes so a quick load cannot read the previous slot.
+#[derive(Default)]
+pub(crate) struct StateWriter {
+    pending: Option<std::thread::JoinHandle<String>>,
+}
+
+impl StateWriter {
+    pub(crate) fn take(
+        &mut self,
+        req: &Mutex<Option<StateReq>>,
+        msg: &Mutex<Option<String>>,
+    ) -> Option<StateReq> {
+        if self.pending.as_ref().is_some_and(|job| !job.is_finished()) {
+            return None;
+        }
+        if let Some(result) = self.finish() {
+            *msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
+        }
+        req.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        self.pending.take().map(|job| {
+            job.join().unwrap_or_else(|_| "Save state failed: writer stopped".into())
+        })
+    }
+
+    pub(crate) fn save(
+        &mut self,
+        game: &Path,
+        n: u8,
+        capture: impl FnOnce() -> (Vec<u32>, usize, usize, Vec<u8>) + Send + 'static,
+    ) -> Result<(), String> {
+        debug_assert!(self.pending.is_none());
+        let path = state_path(game, n);
+        let job = std::thread::Builder::new().name("aes-state".into()).spawn(move || {
+            let (px, w, h, core) = capture();
+            let png = encode_png(&px, w, h).unwrap_or_default();
+            let header = pack_state(&png, &[]);
+            match write_atomic_parts(&path, &header, &core) {
+                Ok(()) => format!("State saved to slot {n}"),
+                Err(e) => format!("Save state failed: {e}"),
+            }
+        }).map_err(|e| format!("Save state failed: {e}"))?;
+        self.pending = Some(job);
+        Ok(())
+    }
+}
+
+impl Drop for StateWriter {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
 }
 
 /// Number of savestate slots offered by the menu.
@@ -1180,10 +1274,18 @@ pub(crate) fn encode_png(fb: &[u32], w: usize, h: usize) -> Option<Vec<u8>> {
 
 /// Write via a temp file + rename so a crash never leaves half a state.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_parts(path, &[], bytes)
+}
+
+fn write_atomic_parts(path: &Path, header: &[u8], bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes)?;
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(header)?;
+    file.write_all(bytes)?;
+    drop(file);
     std::fs::rename(&tmp, path)
 }
 
@@ -1342,7 +1444,7 @@ fn convert_pixels(dst: &mut [u32], fb: &[u32], adjust: bool, bright: f32, sat: f
 
 /// Samples dropped by the callback hitting an empty queue (diag).
 pub(crate) static AUDIO_UNDERRUNS: AtomicU64 = AtomicU64::new(0);
-/// Silence samples `keep_audio_lead` inserted (a gap the listener hears
+/// Silence samples `Pacer::prime_audio` inserted (a gap the listener hears
 /// just like an underrun) — diagnostics.
 pub(crate) static AUDIO_PADDED: AtomicU64 = AtomicU64::new(0);
 
@@ -1467,6 +1569,44 @@ mod tests {
     }
 
     #[test]
+    fn auto_resolution_tracks_gpu_backlog_and_respects_fixed_choices() {
+        let mut ctl = Resolution::default();
+        let budget = Duration::from_micros(16667);
+        assert_eq!(norm_scale(0), 0);
+        assert_eq!(ctl.pick(0), 4);
+        for _ in 0..1000 {
+            ctl.frame(budget / 3, budget, false, Duration::ZERO);
+        }
+        assert_eq!(ctl.pick(0), 8);
+        for i in 1..=90 {
+            ctl.frame(budget / 3, budget, true, budget * i);
+        }
+        assert!(ctl.pick(0) < 8);
+        for k in [1, 2, 4, 6, 8] {
+            assert_eq!(ctl.pick(k), k);
+            ctl.frame(budget * 2, budget, true, budget * 10);
+            assert_eq!(ctl.pick(k), k);
+        }
+        assert_eq!(ctl.pick(0), 4);
+    }
+
+    #[test]
+    fn audio_recovery_does_not_duplicate_the_pacers_catch_up() {
+        let mut pacer = Pacer::new();
+        let mut q = VecDeque::new();
+        pacer.prime_audio_at(&mut q, 44100, Duration::ZERO);
+        assert_eq!(q.len(), 4410);
+        pacer.next_at(Duration::ZERO, 60.0);
+        q.clear();
+        // 120 ms elapsed after the previous deadline. The pacer will
+        // supply those frames without sleeping, enough for a full lead.
+        pacer.prime_audio_at(&mut q, 44100, Duration::from_millis(137));
+        assert!(q.is_empty());
+        pacer.prime_audio_at(&mut q, 44100, Duration::from_millis(350));
+        assert_eq!(q.len(), 4410);
+    }
+
+    #[test]
     fn pacer_never_bursts_after_a_hitch() {
         let period = Duration::from_secs_f64(1.0 / 60.0);
         let mut works = vec![Duration::from_millis(2); 120];
@@ -1547,20 +1687,21 @@ mod tests {
     }
 
     #[test]
-    fn audio_lead_is_seeded_with_silence_only_when_low() {
+    fn audio_lead_is_seeded_with_silence_only_when_empty() {
         let mut q = VecDeque::new();
-        keep_audio_lead(&mut q, 48_000);
+        Pacer::new().prime_audio(&mut q, 48_000);
         assert_eq!(q.len(), 4_800);
         assert!(q.iter().all(|s| *s == (0, 0)));
         // A healthy backlog is left alone.
         q.truncate(2_000);
-        keep_audio_lead(&mut q, 48_000);
+        Pacer::new().prime_audio(&mut q, 48_000);
         assert_eq!(q.len(), 2_000);
-        // Under a third of the lead (a hitch drained it): topped up.
+        // A save or renderer change may briefly eat into the lead.
+        // Inserting silence here would interrupt the next frame.
         q.truncate(1_000);
         q[0] = (7, 7);
-        keep_audio_lead(&mut q, 48_000);
-        assert_eq!(q.len(), 4_800);
+        Pacer::new().prime_audio(&mut q, 48_000);
+        assert_eq!(q.len(), 1_000);
         assert_eq!(q[0], (7, 7), "queued samples keep playing first");
     }
 
@@ -1665,6 +1806,32 @@ mod tests {
     /// well as a pad-free desktop.
     /// Slots live next to the disc image, one file per slot, and the
     /// atomic writer leaves no temp file behind.
+    #[test]
+    fn save_writer_keeps_gameplay_running_and_orders_a_following_load() {
+        let game = std::env::temp_dir().join(format!("aes-save-{}", std::process::id()));
+        let mut writer = StateWriter::default();
+        let req = Mutex::new(Some(StateReq::Load(1)));
+        let msg = Mutex::new(None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        writer.save(&game, 1, move || {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            (vec![0xffffff], 1, 1, vec![1, 2, 3])
+        }).unwrap();
+        assert!(writer.take(&req, &msg).is_none());
+        assert!(msg.lock().unwrap().is_none());
+        tx.send(()).unwrap();
+        let start = std::time::Instant::now();
+        while writer.take(&req, &msg).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        assert!(msg.lock().unwrap().as_ref().unwrap().contains("saved"));
+        let path = state_path(&game, 1);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(unpack_state(&bytes).1, &[1, 2, 3]);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn state_slots_are_per_game_files_written_atomically() {
         let dir = std::env::temp_dir().join(format!("aes_state_{}", std::process::id()));

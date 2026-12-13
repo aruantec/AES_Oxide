@@ -293,11 +293,11 @@ mod tests {
             events,
             ..Default::default()
         };
-        let o = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             let r = ui.max_rect();
             out = p.ui(ui, r, 1.0);
         });
-        drop(o);
+        output.textures_delta.clear();
         out
     }
 
@@ -369,7 +369,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let o = ctx.run_ui(input, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
                 let r = ui.max_rect();
                 // Two different parents → two different auto ids, like
                 // the mini scope and the main overlay tail.
@@ -382,7 +382,7 @@ mod tests {
                     });
                 });
             });
-            drop(o);
+            output.textures_delta.clear();
         };
         for _ in 0..3 {
             run(&mut p, vec![]);

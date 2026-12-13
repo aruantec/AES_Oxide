@@ -341,24 +341,20 @@ impl Worker {
 /// Run a save/load request against the machine. States use the PSX
 /// container (`AESSTATE` + PNG screenshot + core blob) and live next
 /// to the game as `<game>.nes.state<N>`.
-fn handle_state(emu: &mut Nes, game: &Path, req: StateReq) -> String {
+fn handle_state(emu: &mut Nes, game: &Path, req: StateReq, saves: &mut psx::StateWriter) -> Option<String> {
     match req {
         StateReq::Save(n) => {
-            let png = psx::encode_png(visible(emu.framebuffer()), nes::SCREEN_WIDTH, VIS_H).unwrap_or_default();
-            let bytes = psx::pack_state(&png, &emu.save_state());
-            match psx::write_atomic(&psx::state_path(game, n), &bytes) {
-                Ok(()) => format!("State saved to slot {n}"),
-                Err(e) => format!("Save state failed: {e}"),
-            }
+            let px = visible(emu.framebuffer()).to_vec();
+            let state = emu.save_state();
+            saves.save(game, n, move || (px, nes::SCREEN_WIDTH, VIS_H, state)).err()
         }
-        // `Nes::load_state` rolls itself back when the blob is bad.
-        StateReq::Load(n) => match std::fs::read(psx::state_path(game, n)) {
+        StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
             Err(_) => format!("Slot {n} is empty"),
             Ok(bytes) => match emu.load_state(psx::unpack_state(&bytes).1) {
                 Ok(()) => format!("State loaded from slot {n}"),
                 Err(e) => format!("Load state failed: {e}"),
             },
-        },
+        }),
     }
 }
 
@@ -395,17 +391,20 @@ fn run(mut emu: Nes, w: Worker) {
     let max_q = nes::AUDIO_HZ as usize * 15 / 100;
     let mut scratch = Vec::new();
     let mut pacer = psx::Pacer::new();
+    let mut saves = psx::StateWriter::default();
     while !w.stop.load(Ordering::Relaxed) {
-        let req = w.state_req.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let req = saves.take(&w.state_req, &w.state_msg);
         if let Some(req) = req {
-            let msg = handle_state(&mut emu, &w.game, req);
+            let msg = handle_state(&mut emu, &w.game, req, &mut saves);
             if matches!(req, StateReq::Load(_)) {
                 audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
                 pacer.restart();
                 // Show the restored picture even while paused.
                 w.publish(&emu, &mut scratch);
             }
-            *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            if let Some(msg) = msg {
+                *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            }
         }
         if w.dump_req.swap(false, Ordering::Relaxed) {
             let msg = match write_dump(&mut emu, &w.game) {
@@ -433,7 +432,7 @@ fn run(mut emu: Nes, w: Worker) {
         } else {
             {
                 let mut q = audio.lock().unwrap_or_else(|p| p.into_inner());
-                psx::keep_audio_lead(&mut q, nes::AUDIO_HZ);
+                pacer.prime_audio(&mut q, nes::AUDIO_HZ);
                 for s in samples.chunks_exact(2) {
                     q.push_back((s[0], s[1]));
                 }

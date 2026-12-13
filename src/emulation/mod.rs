@@ -2,6 +2,7 @@
 //! handlers, config/profile/patch helpers, overlays, and the capture
 //! plumbing (WGC on Windows, the nested Wayland compositor elsewhere).
 
+mod arcade_controls;
 pub mod cap_shader;
 pub mod catalog;
 pub mod cemu_gpack;
@@ -790,7 +791,7 @@ fn section_patterns(key: &str) -> &'static [&'static str] {
         "SNES" => &["sfc", "smc", "fig", "swc"],
         "NES" => &["nes", "fds", "unf", "unif"],
         "N64" => &["n64", "z64", "v64"],
-        "DC" => &["cdi", "gdi", "chd", "cue", "iso"],
+        "DC" => &["cdi", "gdi", "chd", "cue", "iso", "zip"],
         "GCN" => &[
             "iso", "gcm", "ciso", "gcz", "rvz", "wia", "dol", "elf", "tgc",
         ],
@@ -2461,6 +2462,7 @@ pub fn view(
                 // Embedded Saturn: the SATURN section's internal resolution.
                 if let Session::Sat(ss) = &s {
                     ss.set_upscale(emu.render.saturn_upscale as u32);
+                    ss.set_texture_smoothing(emu.render.saturn_smooth);
                 }
                 emu.session = Some(s);
                 emu.launch_rx = None;
@@ -2934,6 +2936,12 @@ pub fn view(
             // The capture shader, switchable while playing (the same
             // choice as the Rendering panel's Shader list, per section).
             if shader_menu(ui, emu.cap_shader.as_ref(), &mut emu.render.shader) {
+                if emu.session.as_ref().and_then(Session::dc).is_some() {
+                    emu.render.dc_smooth = false;
+                } else if let Some(ss) = emu.session.as_ref().and_then(Session::sat) {
+                    emu.render.saturn_smooth = false;
+                    ss.set_texture_smoothing(false);
+                }
                 emu.render_dirty = true;
             }
             // Embedded 3DS: the screen layout switches live.
@@ -3009,6 +3017,20 @@ pub fn view(
                         }
                     }
                 });
+                ui.menu_button("2D Filter", |ui| {
+                    for (enabled, label) in [(false, "Game Default"), (true, "Smooth Edges")] {
+                        if ui.add_enabled(
+                            !enabled || emu.cap_shader.is_some(),
+                            egui::Button::selectable(emu.render.saturn_smooth == enabled, label),
+                        ).clicked() {
+                            emu.render.saturn_smooth = enabled;
+                            ss.set_texture_smoothing(enabled);
+                            emu.render_dirty = true;
+                            ui.close();
+                        }
+                    }
+                    ui.label(RichText::new("Smooth Edges replaces the display shader while active.").weak());
+                });
                 // What sits in the cartridge slot (extended RAM / backup
                 // RAM), kept per game; the console restarts with it.
                 let current = emu_meta::saturn_cartridge(&ss.game);
@@ -3045,6 +3067,19 @@ pub fn view(
                             ui.close();
                         }
                     }
+                });
+                ui.menu_button("2D Filter", |ui| {
+                    for (enabled, label) in [(false, "Game Default"), (true, "Smooth Edges")] {
+                        if ui.add_enabled(
+                            !enabled || emu.cap_shader.is_some(),
+                            egui::Button::selectable(emu.render.dc_smooth == enabled, label),
+                        ).clicked() {
+                            emu.render.dc_smooth = enabled;
+                            emu.render_dirty = true;
+                            ui.close();
+                        }
+                    }
+                    ui.label(RichText::new("Smooth Edges replaces the display shader while active.").weak());
                 });
                 // The other discs of a multi-disc game (found next to this
                 // one by name): the drive's lid opens and closes on the
@@ -3253,9 +3288,13 @@ pub fn view(
                 .is_some()
                 && emu.cap_shader.is_some()
             {
+                let auto = emu.psx_frame.as_ref().map_or_else(
+                    || "Auto".to_owned(), |f| format!("Auto ({}x)", f.scale),
+                );
                 ui.menu_button("Internal Resolution", |ui| {
                     for (v, label) in [
-                        (1u8, "1x — Native"),
+                        (0u8, auto.as_str()),
+                        (1, "1x — Native"),
                         (2, "2x"),
                         (4, "4x"),
                         (6, "6x"),
@@ -3926,6 +3965,7 @@ pub fn view(
             // So does the Saturn's.
             if let Some(ss) = emu.session.as_ref().and_then(Session::sat) {
                 ss.set_upscale(emu.render.saturn_upscale as u32);
+                ss.set_texture_smoothing(emu.render.saturn_smooth);
             }
         }
     } // !chrome_hidden
@@ -4600,10 +4640,10 @@ fn state_keys(
     }
 }
 
-/// The embedded CPS-1 core's input — same keys/pads as the PSX core
+/// The embedded CPS-1/2/3 core's input — same keys/pads as the PSX core
 /// (Z/X/A = buttons 1-3, Enter = start, Backspace = coin) plus the
-/// MAME/FBNeo coin/start keys 5/1; gamepad Select = coin, Start =
-/// start; same savestate keys.
+/// coin/start keys 5/1. Select inserts a coin. Start plays a credit
+/// or toggles host pause. The left stick also drives the panel.
 fn cps_pad_input(
     ui: &egui::Ui,
     session: &mut cps::Session,
@@ -4614,7 +4654,8 @@ fn cps_pad_input(
     if let Some(n) = session.gamepad.pump() {
         *note = Some((n, std::time::Instant::now()));
     }
-    let pad_bits = session.gamepad.bits();
+    let pad_bits = session.gamepad.digital();
+    let (left, _) = session.gamepad.sticks();
     if !active {
         session.set_pad_bits(0);
         session.set_turbo(false);
@@ -4627,9 +4668,6 @@ fn cps_pad_input(
         if i.keys_down.contains(&egui::Key::Num5) {
             bits |= aruanpsx::buttons::SELECT;
         }
-        if i.keys_down.contains(&egui::Key::Num1) {
-            bits |= aruanpsx::buttons::START;
-        }
     });
     // F9: debug dump of the current frame (state + layers + report)
     // to %TEMP%/aes_cps_dumps — the path follows as a note.
@@ -4640,7 +4678,8 @@ fn cps_pad_input(
     state_keys(ui, &*session, note);
     let bits = bits | pad_bits;
     *sent += bits.count_ones();
-    session.set_pad_bits(bits);
+    let direct = ui.input(|i| i.keys_down.contains(&egui::Key::Num1));
+    session.controls(bits, left, direct);
     session.set_turbo(turbo);
     consume_pad_keys(ui);
     ui.ctx().input_mut(|i| {
@@ -4943,7 +4982,16 @@ fn dc_pad_input(
     let digital = session.gamepad.digital();
     let (left, _) = session.gamepad.sticks();
     *sent += (keys | digital).count_ones();
-    session.set_pad(dc::pad_from(keys, digital, left));
+    let direct = session.is_arcade() && ui.input(|i| i.keys_down.contains(&egui::Key::Num1));
+    let coin = session.is_arcade() && ui.input(|i| i.keys_down.contains(&egui::Key::Num5));
+    let keys = if coin { keys | aruanpsx::buttons::SELECT } else { keys };
+    session.controls(keys, digital, left, direct);
+    if direct || coin {
+        ui.ctx().input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Num5);
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Num1);
+        });
+    }
     session.set_turbo(turbo);
     consume_pad_keys(ui);
 }
@@ -6187,7 +6235,7 @@ fn draw_session(
                 // Recreate the renderer when the requested internal
                 // scale changed — the scaled target's size is fixed
                 // at construction.
-                let want = px.hw_scale();
+                let want = frame.scale;
                 let stale = emu.psx_hw.as_ref().is_none_or(|r| {
                     r.lock().unwrap_or_else(|p| p.into_inner()).scale() != want
                 });
@@ -6273,8 +6321,17 @@ fn draw_session(
             })
         } _ => {
             emu.cap_shader.as_mut().and_then(|cs| {
+                let sat_filter = session.sat().is_some() && emu.render.saturn_smooth;
+                let shader = if sat_filter || (session.dc().is_some() && emu.render.dc_smooth) {
+                    // Also upload on a paused toggle. Unchanged sequences
+                    // are cheap and do not transfer the picture again.
+                    cs.upload_frame(seq, &emu.frame_buf, fw as u32, fh as u32);
+                    if sat_filter { cap_shader::SAT_SMOOTH } else { cap_shader::DC_SMOOTH }
+                } else {
+                    &emu.render.shader
+                };
                 cs.callback(
-                    &emu.render.shader,
+                    shader,
                     dest,
                     uv,
                     alpha,
@@ -6301,6 +6358,12 @@ fn draw_session(
                 }
             }
         }
+        }
+        if session.is_paused()
+            && (session.cps().is_some() || session.dc().is_some_and(dc::Session::is_arcade))
+            && matches!(status, xenia::Status::Capturing)
+        {
+            arcade_controls::draw_pause(painter, dest.intersect(rect), alpha);
         }
         if let (Some(f), Some((want, dt))) = (&mut emu.motion_log, dbg_want_dt) {
             use std::io::Write as _;
@@ -7483,13 +7546,13 @@ pub fn settings_tab(
                             } else if ehandler == ARUANNEX_HANDLER && key == SNES_SECTION {
                                 "Runs SNES games in-process. As the unpinned default, coprocessor carts it can't run yet launch through RetroArch."
                             } else if ehandler == ARUANGEN_HANDLER && key == DC_SECTION {
-                                "Runs Dreamcast GDI / CDI discs in-process, no BIOS needed. As the unpinned default, discs it can't run launch through Flycast."
+                                "Runs Dreamcast GDI / CDI discs and supported Atomiswave / NAOMI cartridge ZIPs in-process. Hardware is detected automatically. Arcade games use the D-pad or left stick. Insert a coin with Select (Backspace or 5 on the keyboard), then press Start. Start pauses and resumes during play. Keyboard 1 always sends Start to the game. No BIOS needed. As the unpinned default, discs it can't run launch through Flycast."
                             } else if ehandler == ARUANGEN_HANDLER {
                                 "Runs Mega Drive / Genesis games in-process. As the unpinned default, 32X / SG-1000 games launch through RetroArch."
                             } else if ehandler == ARUANNEX_HANDLER {
                                 "Runs NES games in-process. As the unpinned default, games it can't run launch through RetroArch."
                             } else {
-                                "Runs CPS-1/2/3 sets in-process. As the unpinned default, other sets launch through RetroArch."
+                                "Runs CPS-1/2/3 sets in-process. Use the D-pad or left stick. Insert a coin with Select, then press Start. Start pauses and resumes during play. Keyboard 1 always sends Start to the game. As the unpinned default, other sets launch through RetroArch."
                             },
                             font14.clone(),
                             darkgray.gamma_multiply(t),
@@ -9768,6 +9831,7 @@ mod tests {
         emu.frame_buf = vec![0xFF; 16];
         emu.frame_seq = 42;
         emu.psx_frame = Some(Arc::new(psx_gpu::HwFrame {
+            scale: 2,
             ops: Vec::new(),
             vram: Arc::new(vec![0; 1024 * 512]),
             crop: (0, 0, 320, 240),

@@ -693,6 +693,14 @@ impl ScaleCtl {
         self.auto.as_ref().map(|a| a.load())
     }
 
+    /// Paced GPU renderers can use the entire frame period while the GPU
+    /// draws concurrently. Retain the normal headroom for climbing.
+    pub(crate) fn frame_paced(&mut self, work: Duration, budget: Duration, skipped: bool, lag: Duration) {
+        if let Some(a) = self.auto.as_mut() {
+            a.frame_with_limit(work, budget, skipped, lag, 1.0);
+        }
+    }
+
     /// One frame's outcome (Auto only).
     pub(crate) fn frame(&mut self, work: Duration, budget: Duration, skipped: bool, lag: Duration) {
         if let Some(a) = self.auto.as_mut() {
@@ -738,28 +746,24 @@ internal resolution: {k}x
 
 /// Savestates use the shared container (`AESSTATE` + PNG of the composed
 /// screens + the core's state) next to the game as `<game>.state<N>`.
-fn handle_state(emu: &mut N3ds, game: &Path, req: StateReq, layout: (Layout, bool)) -> String {
+fn handle_state(emu: &mut N3ds, game: &Path, req: StateReq, layout: (Layout, bool), saves: &mut psx::StateWriter) -> Option<String> {
     match req {
         StateReq::Save(n) => {
-            // The preview at native size, whatever the internal scale.
             let s = emu.screens();
-            let (top, bottom) = native_screens(&s.top, &s.bottom, s.scale as usize);
-            let (px, w, h) = compose(&top, &bottom, 1, layout.0, layout.1);
-            let png = psx::encode_png(&px, w, h).unwrap_or_default();
-            let bytes = psx::pack_state(&png, &emu.save_state());
-            match psx::write_atomic(&psx::state_path(game, n), &bytes) {
-                Ok(()) => format!("State saved to slot {n}"),
-                Err(e) => format!("Save state failed: {e}"),
-            }
+            let state = emu.save_state();
+            saves.save(game, n, move || {
+                let (top, bottom) = native_screens(&s.top, &s.bottom, s.scale as usize);
+                let (px, w, h) = compose(&top, &bottom, 1, layout.0, layout.1);
+                (px, w, h, state)
+            }).err()
         }
-        // `N3ds::load_state` checks everything before applying it.
-        StateReq::Load(n) => match std::fs::read(psx::state_path(game, n)) {
+        StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
             Err(_) => format!("Slot {n} is empty"),
             Ok(bytes) => match emu.load_state(psx::unpack_state(&bytes).1) {
                 Ok(()) => format!("State loaded from slot {n}"),
                 Err(e) => format!("Load state failed: {e}"),
             },
-        },
+        }),
     }
 }
 
@@ -935,18 +939,21 @@ fn run(mut emu: N3ds, w: Worker) {
     let budget = Duration::from_secs_f64(1.0 / REFRESH_HZ);
     let mut aq = AqLog::new();
     let mut frame_no = 0u64;
+    let mut saves = psx::StateWriter::default();
     while !w.stop.load(Ordering::Relaxed) {
-        let req = w.state_req.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let req = saves.take(&w.state_req, &w.state_msg);
         if let Some(req) = req {
             let layout = unpack_layout(w.layout.load(Ordering::Relaxed));
-            let msg = handle_state(&mut emu, &w.game, req, layout);
+            let msg = handle_state(&mut emu, &w.game, req, layout, &mut saves);
             if matches!(req, StateReq::Load(_)) {
                 audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
                 pacer.restart();
                 // The state carries the picture: show it even while paused.
                 publisher.send(emu.screens());
             }
-            *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            if let Some(msg) = msg {
+                *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            }
         }
         // Works while paused too: the dump is of the frame on screen.
         if w.dump_req.swap(false, Ordering::Relaxed) {
@@ -995,7 +1002,7 @@ fn run(mut emu: N3ds, w: Worker) {
         } else {
             {
                 let mut q = audio.lock().unwrap_or_else(|p| p.into_inner());
-                psx::keep_audio_lead(&mut q, aruannex::n3ds::console::AUDIO_HZ);
+                pacer.prime_audio(&mut q, aruannex::n3ds::console::AUDIO_HZ);
                 aq.qmin = aq.qmin.min(q.len());
                 for s in samples.chunks_exact(2) {
                     q.push_back((s[0], s[1]));
@@ -1333,17 +1340,19 @@ mod tests {
         }
         let shown = emu.screens();
         let layout = (Layout::Default, false);
-        let msg = handle_state(&mut emu, &stand_in, StateReq::Save(9), layout);
+        let mut saves = psx::StateWriter::default();
+        assert!(handle_state(&mut emu, &stand_in, StateReq::Save(9), layout, &mut saves).is_none());
+        let msg = saves.finish().unwrap();
         assert!(msg.contains("saved"), "{msg}");
         let bytes = std::fs::read(psx::state_path(&stand_in, 9)).unwrap();
         let (png, _) = psx::unpack_state(&bytes);
         assert!(png.is_some_and(|p| !p.is_empty()), "the slot carries a preview picture");
         let mut fresh = load(&game).unwrap();
-        let msg = handle_state(&mut fresh, &stand_in, StateReq::Load(9), layout);
+        let msg = handle_state(&mut fresh, &stand_in, StateReq::Load(9), layout, &mut saves).unwrap();
         assert!(msg.contains("loaded"), "{msg}");
         let back = fresh.screens();
         assert!(back.top == shown.top && back.bottom == shown.bottom, "the saved picture is back at once");
-        assert!(handle_state(&mut fresh, &stand_in, StateReq::Load(8), layout).contains("empty"));
+        assert!(handle_state(&mut fresh, &stand_in, StateReq::Load(8), layout, &mut saves).unwrap().contains("empty"));
         // F9's dump: state, pictures and report next to each other; its
         // state loads back into a console.
         let dump = write_dump(&fresh, &stand_in, (Layout::Large, false)).unwrap();

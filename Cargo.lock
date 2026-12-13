@@ -315,7 +315,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -391,7 +391,7 @@ dependencies = [
 [[package]]
 name = "aruangen"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#94e3fc2a207fc37c6f62f43bbfe7b420455cbbe0"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#06e63a4e25dca4cd175ef54dd26f65845614ff70"
 dependencies = [
  "aruan-m68k",
  "aruan-sh2",
@@ -409,7 +409,7 @@ dependencies = [
 [[package]]
 name = "aruangen-arm7"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#94e3fc2a207fc37c6f62f43bbfe7b420455cbbe0"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#06e63a4e25dca4cd175ef54dd26f65845614ff70"
 dependencies = [
  "aruan-snap",
 ]
@@ -417,7 +417,7 @@ dependencies = [
 [[package]]
 name = "aruangen-sh2"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#94e3fc2a207fc37c6f62f43bbfe7b420455cbbe0"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#06e63a4e25dca4cd175ef54dd26f65845614ff70"
 dependencies = [
  "aruan-snap",
 ]
@@ -425,7 +425,7 @@ dependencies = [
 [[package]]
 name = "aruangen-sh4"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#94e3fc2a207fc37c6f62f43bbfe7b420455cbbe0"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#06e63a4e25dca4cd175ef54dd26f65845614ff70"
 dependencies = [
  "aruan-snap",
 ]
@@ -503,7 +503,7 @@ dependencies = [
 [[package]]
 name = "aruanpsx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PSX?branch=main#c659b901850aedef3cc2f654b574207bf1d22bdc"
+source = "git+https://github.com/aruantec/AES_PSX?branch=main#a05992d7761c42c8c4648f3e41091575e03b89f4"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1859,7 +1859,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3638,7 +3638,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4434,7 +4434,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5179,10 +5179,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.5",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6149,7 +6149,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

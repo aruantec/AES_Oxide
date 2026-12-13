@@ -72,11 +72,11 @@ pub fn cart_save_path() -> Option<PathBuf> {
 
 /// Auto's model of this core on the GPU (`AutoScale::with_cost`): the
 /// emulation thread's work does not grow with the scale (the GPU draws
-/// while the worker sleeps out the frame), so Auto starts at 2x and climbs
-/// while the next scale's predicted load stays under 75%.
-const AUTO_START: u32 = 2;
+/// while the worker sleeps out the frame), so leave 10% for variation when
+/// stepping up and judge sustained overload against the paced deadline.
+const AUTO_START: u32 = 3;
 const AUTO_DRAW_SHARE: f64 = 0.05;
-const AUTO_TARGET: f64 = 0.75;
+const AUTO_TARGET: f64 = 0.90;
 
 /// Refuse what the core can't open by its name alone (`.chd`, `.rar`,
 /// unknown types) — those go to RetroArch without a worker ever starting.
@@ -173,6 +173,31 @@ pub fn gpu_cache_dir() -> PathBuf {
     data_dir("gpu_cache").unwrap_or_else(|| std::env::temp_dir().join("aes-sat-gpu-cache"))
 }
 
+// GS-9108 stops refilling SCSP slots 30/31 on pause but leaves their
+// 8192-sample loops keyed on. Follow the sound driver's pause word in
+// high work RAM, including on state load. Ramp the host mix only.
+fn filter_harrier_pause(id: &str, ram: &[u8], samples: &mut [i16], muted: &mut bool) {
+    if id != "GS-9108" {
+        return;
+    }
+    let paused = ram[0x633c..0x6340] == [0xff; 4];
+    if paused == *muted {
+        if paused {
+            samples.fill(0);
+        }
+        return;
+    }
+    let span = (samples.len() / 2).min(220).saturating_sub(1).max(1) as i32;
+    for (i, pair) in samples.chunks_exact_mut(2).enumerate() {
+        let t = (i as i32).min(span);
+        let gain = if paused { span - t } else { t };
+        for s in pair {
+            *s = (*s as i32 * gain / span) as i16;
+        }
+    }
+    *muted = paused;
+}
+
 fn clean_product(p: &str) -> String {
     p.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect()
 }
@@ -228,6 +253,12 @@ pub fn local_clock() -> u64 {
     (t - base).num_seconds().max(0) as u64
 }
 
+// Only the initial silent black frames of an expansion RAM check
+// may run unpaced. Once ended this never resumes during gameplay.
+fn silent_boot_frame(pixels: &[u32], heard: u64, keys: u16) -> bool {
+    heard == 0 && keys == 0 && pixels.iter().all(|px| px & 0x00ff_ffff == 0)
+}
+
 /// The refresh rate to pace at.
 fn pace_rate(r: f64) -> f64 {
     if r.is_finite() && (45.0..=75.0).contains(&r) { r } else { 59.94 }
@@ -256,6 +287,7 @@ pub struct Session {
     /// A cartridge choice to apply (the console restarts with it).
     cart_req: Arc<Mutex<Option<Option<u8>>>>,
     upscale: Arc<AtomicU32>,
+    smooth_rgb: Arc<AtomicBool>,
     active: Arc<AtomicU32>,
     on_gpu: Arc<AtomicBool>,
     #[cfg(test)]
@@ -309,6 +341,7 @@ impl Session {
         let reset_req = Arc::new(AtomicBool::new(false));
         let cart_req: Arc<Mutex<Option<Option<u8>>>> = Arc::new(Mutex::new(None));
         let upscale = Arc::new(AtomicU32::new(AUTO));
+        let smooth_rgb = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicU32::new(1));
         let on_gpu = Arc::new(AtomicBool::new(false));
         let audio_heard = Arc::new(AtomicU64::new(0));
@@ -338,6 +371,7 @@ impl Session {
             cart_req: cart_req.clone(),
             cart_choice: emu_meta::saturn_cartridge(game),
             upscale: upscale.clone(),
+            smooth_rgb: smooth_rgb.clone(),
             active: active.clone(),
             on_gpu: on_gpu.clone(),
             audio_heard: audio_heard.clone(),
@@ -365,6 +399,7 @@ impl Session {
             reset_req,
             cart_req,
             upscale,
+            smooth_rgb,
             active,
             on_gpu,
             #[cfg(test)]
@@ -433,6 +468,10 @@ impl Session {
     pub fn set_upscale(&self, n: u32) {
         let n = if n == AUTO { AUTO } else { n.min(MAX_UPSCALE) };
         self.upscale.store(n, Ordering::Relaxed);
+    }
+
+    pub fn set_texture_smoothing(&self, on: bool) {
+        self.smooth_rgb.store(on, Ordering::Relaxed);
     }
 
     pub fn active_upscale(&self) -> u32 {
@@ -513,6 +552,7 @@ impl Session {
             reset_req: Arc::new(AtomicBool::new(false)),
             cart_req: Arc::new(Mutex::new(None)),
             upscale: Arc::new(AtomicU32::new(AUTO)),
+            smooth_rgb: Arc::new(AtomicBool::new(false)),
             active: Arc::new(AtomicU32::new(1)),
             on_gpu: Arc::new(AtomicBool::new(true)),
             audio_heard: Arc::new(AtomicU64::new(0)),
@@ -550,6 +590,7 @@ struct Worker {
     /// The game's cartridge choice at launch (`None` = Auto).
     cart_choice: Option<u8>,
     upscale: Arc<AtomicU32>,
+    smooth_rgb: Arc<AtomicBool>,
     active: Arc<AtomicU32>,
     on_gpu: Arc<AtomicBool>,
     audio_heard: Arc<AtomicU64>,
@@ -592,20 +633,19 @@ fn write_dump(emu: &mut Saturn, game: &Path) -> std::io::Result<PathBuf> {
 /// Savestates use the shared container (`AESSTATE` + PNG preview + the
 /// core's state) next to the game as `<game>.state<N>`. The core's state
 /// carries the picture on screen, so a load shows it at once.
-fn handle_state(emu: &mut Saturn, game: &Path, req: StateReq) -> String {
+fn handle_state(emu: &mut Saturn, game: &Path, req: StateReq, saves: &mut psx::StateWriter) -> Option<String> {
     match req {
         StateReq::Save(n) => {
             let (px, w, h) = emu.framebuffer();
-            let (px, w, h) = saturn::native_picture(px, w, h, emu.active_scale() as usize);
-            let png = psx::encode_png(&px, w, h).unwrap_or_default();
+            let px = px.to_vec();
             let state = emu.save_state();
-            let bytes = psx::pack_state(&png, &state);
-            match psx::write_atomic(&psx::state_path(game, n), &bytes) {
-                Ok(()) => format!("State saved to slot {n}"),
-                Err(e) => format!("Save state failed: {e}"),
-            }
+            let scale = emu.active_scale() as usize;
+            saves.save(game, n, move || {
+                let (px, w, h) = saturn::native_picture(&px, w, h, scale);
+                (px, w, h, state)
+            }).err()
         }
-        StateReq::Load(n) => match std::fs::read(psx::state_path(game, n)) {
+        StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
             Err(_) => format!("Slot {n} is empty"),
             Ok(bytes) => {
                 let backup = emu.save_state();
@@ -617,7 +657,7 @@ fn handle_state(emu: &mut Saturn, game: &Path, req: StateReq) -> String {
                     }
                 }
             }
-        },
+        }),
     }
 }
 
@@ -833,6 +873,7 @@ fn run(mut emu: Saturn, w: Worker) {
     if aq.to.is_some() {
         emu.set_profile(true);
     }
+    let mut stream_muted = false;
     let save_file = save_path(&w.game, emu.product());
     let mut saved: Option<Vec<u8>> = None;
     if let Some(bytes) = save_file.as_ref().and_then(|p| std::fs::read(p).ok()) {
@@ -853,16 +894,23 @@ fn run(mut emu: Saturn, w: Worker) {
     let mut scale = ScaleCtl::with_gpu_model(AUTO_START, AUTO_DRAW_SHARE, AUTO_TARGET);
     let mut applied = 0u32;
     let mut was_gpu = false;
+    #[cfg(test)]
+    let started = std::time::Instant::now();
+    let mut booting = emu.cartridge() == Cartridge::Ram4M;
+    let mut saves = psx::StateWriter::default();
     while !w.stop.load(Ordering::Relaxed) {
-        let req = w.state_req.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let req = saves.take(&w.state_req, &w.state_msg);
         if let Some(req) = req {
-            let msg = handle_state(&mut emu, &w.game, req);
+            let msg = handle_state(&mut emu, &w.game, req, &mut saves);
             if matches!(req, StateReq::Load(_)) {
+                booting = false;
                 audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
                 pacer.restart();
                 publisher.send(&emu);
             }
-            *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            if let Some(msg) = msg {
+                *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            }
         }
         if w.dump_req.swap(false, Ordering::Relaxed) {
             let msg = match write_dump(&mut emu, &w.game) {
@@ -885,9 +933,11 @@ fn run(mut emu: Saturn, w: Worker) {
             gpu_on(&mut emu);
             emu.set_clock_secs(local_clock());
             applied = 0;
+            booting = emu.cartridge() == Cartridge::Ram4M;
             audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
             pacer.restart();
         }
+        emu.set_texture_smoothing(w.smooth_rgb.load(Ordering::Relaxed));
         let on_gpu = emu.gpu_active();
         if on_gpu != was_gpu {
             note(&format!(
@@ -913,7 +963,8 @@ fn run(mut emu: Saturn, w: Worker) {
         emu.set_inputs(Inputs { pads: [keys, 0] });
         let work_start = std::time::Instant::now();
         emu.run_frame();
-        let samples = emu.take_audio();
+        let mut samples = emu.take_audio();
+        filter_harrier_pause(emu.product(), &emu.bus.wram_h, &mut samples, &mut stream_muted);
         let heard = samples.iter().filter(|&&s| s != 0).count() as u64;
         if heard > 0 {
             w.audio_heard.fetch_add(heard, Ordering::Relaxed);
@@ -923,14 +974,22 @@ fn run(mut emu: Saturn, w: Worker) {
         let mut show = true;
         let mut lag = Duration::ZERO;
         let mut slept = Duration::ZERO;
-        let turbo = w.turbo.load(Ordering::Relaxed);
+        if booting {
+            emu.refresh_picture();
+            booting = emu.frame_count() < 600 && silent_boot_frame(emu.framebuffer().0, heard, keys);
+            #[cfg(test)]
+            if !booting {
+                eprintln!("Saturn boot pacing resumed at frame {} after {:?}", emu.frame_count(), started.elapsed());
+            }
+        }
+        let turbo = booting || w.turbo.load(Ordering::Relaxed);
         if turbo {
             audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
             pacer.restart();
         } else {
             {
                 let mut q = audio.lock().unwrap_or_else(|p| p.into_inner());
-                psx::keep_audio_lead(&mut q, saturn::AUDIO_HZ);
+                pacer.prime_audio(&mut q, saturn::AUDIO_HZ);
                 if aq.to.is_some() {
                     aq.qmin = aq.qmin.min(q.len());
                 }
@@ -957,7 +1016,7 @@ fn run(mut emu: Saturn, w: Worker) {
         }
         let work = work_start.elapsed().saturating_sub(slept);
         if !turbo && on_gpu {
-            scale.frame(work, budget, catching_up(show, lag, budget), lag);
+            scale.frame_paced(work, budget, catching_up(show, lag, budget), lag);
         }
         if aq.to.is_some() {
             aq.wmax = aq.wmax.max(work);
@@ -984,6 +1043,27 @@ fn run(mut emu: Saturn, w: Worker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harrier_pause_fades_stale_stereo_and_resumes() {
+        let mut ram = vec![0; 0x6400];
+        let mut muted = false;
+        let mut pcm = [1000; 1470];
+        ram[0x633c..0x6340].fill(0xff);
+        filter_harrier_pause("other", &ram, &mut pcm, &mut muted);
+        assert_eq!(pcm, [1000; 1470]);
+        filter_harrier_pause("GS-9108", &ram, &mut pcm, &mut muted);
+        assert_eq!(pcm[0], pcm[1]);
+        assert!(pcm[0] > pcm[200] && pcm[200] > 0);
+        assert_eq!(pcm[1469], 0);
+        pcm.fill(-1000);
+        filter_harrier_pause("GS-9108", &ram, &mut pcm, &mut muted);
+        assert_eq!(pcm, [0; 1470]);
+        ram[0x633c..0x6340].fill(0);
+        pcm.fill(-1000);
+        filter_harrier_pause("GS-9108", &ram, &mut pcm, &mut muted);
+        assert_eq!((pcm[0], pcm[1469]), (0, -1000));
+    }
 
     /// Face buttons by position like the Mega Drive's six: Square / Cross
     /// / Circle = A / B / C, L1 / Triangle / R1 = X / Y / Z, L2 / R2 = the
@@ -1085,6 +1165,31 @@ mod tests {
         assert!((45..=60).contains(&years), "{years}");
     }
 
+    #[test]
+    fn silent_cartridge_boot_ends_at_first_picture_sound_or_input() {
+        let black = [0xff00_0000, 0];
+        assert!(silent_boot_frame(&black, 0, 0));
+        assert!(!silent_boot_frame(&[0, 0xff00_0100], 0, 0));
+        assert!(!silent_boot_frame(&black, 1, 0));
+        assert!(!silent_boot_frame(&black, 0, 1));
+    }
+
+    #[test]
+    fn gpu_auto_climbs_with_cpu_work_and_backs_off_on_lag() {
+        let mut ctl = ScaleCtl::with_gpu_model(AUTO_START, AUTO_DRAW_SHARE, AUTO_TARGET);
+        let budget = Duration::from_micros(16667);
+        for i in 0..900 {
+            ctl.pick(AUTO, true);
+            let work = Duration::from_micros(if i % 45 == 0 { 16100 } else { 13200 });
+            ctl.frame_paced(work, budget, false, Duration::ZERO);
+        }
+        assert_eq!(ctl.pick(AUTO, true), 4);
+        for i in 1..100 {
+            ctl.frame_paced(Duration::from_millis(22), budget, true, budget * i);
+        }
+        assert!(ctl.pick(AUTO, true) < 4);
+    }
+
     fn real_game() -> Option<PathBuf> {
         let src = std::env::var_os("AES_SAT_GAME")
             .map(PathBuf::from)
@@ -1160,6 +1265,7 @@ mod tests {
     /// The real worker paced like the app (`AES_SAT_SECS`, default 30):
     /// per second the scale, renderer and frames shown, plus the
     /// `AES_SAT_AQLOG` lines; asserts the game runs at full speed.
+    /// AES_SAT_REPLAY loads the copied first slot at launch.
     #[test]
     #[ignore]
     fn auto_scale_and_pacing_on_a_real_game() {
@@ -1167,11 +1273,31 @@ mod tests {
         let secs: u64 = std::env::var("AES_SAT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
         let s = Session::start(&game).unwrap();
         s.set_upscale(AUTO);
+        s.set_texture_smoothing(std::env::var_os("AES_SAT_SMOOTH").is_some());
+        // Optionally replay slot one on the temporary copy of the game.
+        let replay = std::env::var_os("AES_SAT_REPLAY").is_some();
+        if replay {
+            assert!(psx::state_path(&game, 1).exists());
+            s.request_state(StateReq::Load(1));
+        }
         let mut last = 0;
         let mut shown = Vec::new();
+        // Exercise sustained fire on a copied replay (Saturn A/B/C).
+        if let Ok(key) = std::env::var("AES_SAT_HOLD") {
+            s.set_pad(match key.as_str() {
+                "A" => button::A,
+                "B" => button::B,
+                "C" => button::C,
+                _ => panic!("expected A, B or C"),
+            });
+        }
         for i in 0..secs {
             std::thread::sleep(Duration::from_secs(1));
             let seq = s.frames().lock().unwrap().seq;
+            if replay && let Some(msg) = s.take_state_msg() {
+                eprintln!("{msg}");
+                assert!(msg.contains("loaded"), "{msg}");
+            }
             eprintln!(
                 "{:3} s: {} frames shown, {} at {}x",
                 i + 1,

@@ -267,7 +267,7 @@ impl AutoScale {
             futile: 0,
             tolerant: 0,
             share: share.clamp(0.0, 1.0),
-            target: target.clamp(0.1, Self::HIGH),
+            target: target.clamp(0.1, 0.95),
         }
     }
 
@@ -320,6 +320,19 @@ impl AutoScale {
     /// presenting it, and how far emulation is behind the wall clock;
     /// returns the scale to use.
     pub fn frame(&mut self, work: Duration, budget: Duration, skipped: bool, lag: Duration) -> u32 {
+        self.frame_with_limit(work, budget, skipped, lag, Self::HIGH)
+    }
+
+    /// The work threshold for a preventive downshift can differ by
+    /// renderer. Skipped frames and accumulating lag always take priority.
+    pub(crate) fn frame_with_limit(
+        &mut self,
+        work: Duration,
+        budget: Duration,
+        skipped: bool,
+        lag: Duration,
+        limit: f64,
+    ) -> u32 {
         let f = work.as_secs_f64() / budget.as_secs_f64().max(1e-6);
         // A frame over HITCH budgets is the game's own work, not the
         // drawing: Auto never climbs into that much load, and a scale
@@ -390,7 +403,7 @@ impl AutoScale {
             self.settle -= 1;
             return self.scale;
         }
-        self.hot = if self.load > Self::HIGH { self.hot + 1 } else { 0 };
+        self.hot = if self.load > limit { self.hot + 1 } else { 0 };
         // Remembered only while running smoothly: a heavy scene's load
         // kept Conker from ever climbing back once it had passed.
         if self.skip < Self::SKIP_MAX / 2.0 && self.probe.is_none() && f <= 1.0 {
@@ -410,7 +423,7 @@ impl AutoScale {
         }
         // A stray catch-up now and then (a game loading data) doesn't
         // block climbing; only skipping near the step-down share does.
-        let calm = predicted < self.target && self.skip < Self::SKIP_MAX / 2.0;
+        let calm = predicted < self.target.min(limit) && self.skip < Self::SKIP_MAX / 2.0;
         self.cool = if calm { self.cool + 1 } else { 0 };
         if self.hot >= Self::HOT_FRAMES && self.scale > 1 && self.tolerant == 0 && self.probe.is_none() {
             self.step_down();
@@ -1012,24 +1025,21 @@ impl Worker {
 /// Run a save/load request against the machine. States use the PSX
 /// container (`AESSTATE` + PNG screenshot + core blob) and live next to
 /// the game as `<game>.state<N>`.
-fn handle_state(emu: &mut N64, game: &Path, req: StateReq) -> String {
+fn handle_state(emu: &mut N64, game: &Path, req: StateReq, saves: &mut psx::StateWriter) -> Option<String> {
     match req {
         StateReq::Save(n) => {
             let (px, w, h) = emu.framebuffer();
-            let png = psx::encode_png(px, w, h).unwrap_or_default();
-            let bytes = psx::pack_state(&png, &emu.save_state());
-            match psx::write_atomic(&psx::state_path(game, n), &bytes) {
-                Ok(()) => format!("State saved to slot {n}"),
-                Err(e) => format!("Save state failed: {e}"),
-            }
+            let px = px.to_vec();
+            let state = emu.save_state();
+            saves.save(game, n, move || (px, w, h, state)).err()
         }
-        StateReq::Load(n) => match std::fs::read(psx::state_path(game, n)) {
+        StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
             Err(_) => format!("Slot {n} is empty"),
             Ok(bytes) => match emu.load_state(psx::unpack_state(&bytes).1) {
                 Ok(()) => format!("State loaded from slot {n}"),
                 Err(e) => format!("Load state failed: {e}"),
             },
-        },
+        }),
     }
 }
 
@@ -1097,10 +1107,11 @@ fn run(mut emu: N64, w: Worker) {
     // frames skipped while catching up, every 300 frames to session.log.
     let aq_log = std::env::var_os("AES_N64_AQLOG").is_some();
     let (mut aq_min, mut skipped, mut pushed, mut wmax) = (usize::MAX, 0u32, 0usize, Duration::ZERO);
+    let mut saves = psx::StateWriter::default();
     while !w.stop.load(Ordering::Relaxed) {
-        let req = w.state_req.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let req = saves.take(&w.state_req, &w.state_msg);
         if let Some(req) = req {
-            let msg = handle_state(&mut emu, &w.game, req);
+            let msg = handle_state(&mut emu, &w.game, req, &mut saves);
             if matches!(req, StateReq::Load(_)) {
                 // The state's motor counts from its next frame on.
                 meter.clear();
@@ -1110,7 +1121,9 @@ fn run(mut emu: N64, w: Worker) {
                 // Show the restored picture even while paused.
                 w.publish(&emu, &mut scratch);
             }
-            *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            if let Some(msg) = msg {
+                *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
+            }
         }
         if w.dump_req.swap(false, Ordering::Relaxed) {
             let msg = match write_dump(&mut emu, &w.game) {
@@ -1175,7 +1188,7 @@ fn run(mut emu: N64, w: Worker) {
         } else {
             {
                 let mut q = audio.lock().unwrap_or_else(|p| p.into_inner());
-                psx::keep_audio_lead(&mut q, n64::AUDIO_HZ);
+                pacer.prime_audio(&mut q, n64::AUDIO_HZ);
                 for s in samples.chunks_exact(2) {
                     q.push_back((s[0], s[1]));
                 }
@@ -1423,7 +1436,7 @@ mod tests {
                 let budget = Duration::from_secs_f64(1.0 / rate);
                 {
                     let mut q = audio.lock().unwrap();
-                    psx::keep_audio_lead(&mut q, n64::AUDIO_HZ);
+                    pacer.prime_audio(&mut q, n64::AUDIO_HZ);
                     for s in samples.chunks_exact(2) {
                         q.push_back((s[0], s[1]));
                     }

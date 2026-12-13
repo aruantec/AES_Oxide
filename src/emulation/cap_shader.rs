@@ -238,6 +238,12 @@ const STRIPPED_UNIFORMS: &[&str] = &[
     "MVPMatrix",
 ];
 
+// Private pipeline key, independent of user shaders on disk.
+pub(super) const SAT_SMOOTH: &str = "saturn/smooth";
+const SAT_SMOOTH_FS: &str = include_str!("../../shaders/capture/Saturn_Smooth.glsl");
+pub(super) const DC_SMOOTH: &str = "dc/smooth";
+const DC_SMOOTH_FS: &str = include_str!("../../shaders/capture/DC_Smooth.glsl");
+
 /// GPU resources + pipeline cache for the capture shaders.
 pub struct CaptureShader {
     device: wgpu::Device,
@@ -818,6 +824,12 @@ impl CaptureShader {
     }
 
     fn source(&self, name: &str) -> Option<String> {
+        if name == SAT_SMOOTH {
+            return Some(SAT_SMOOTH_FS.to_owned());
+        }
+        if name == DC_SMOOTH {
+            return Some(DC_SMOOTH_FS.to_owned());
+        }
         if let Some(p) = self.disk.get(name) {
             if let Ok(s) = std::fs::read_to_string(p) {
                 return Some(s);
@@ -1058,6 +1070,16 @@ mod tests {
     /// a failure here would silently fall back to the plain image at
     /// runtime, so catch it at build time instead.
     #[test]
+    fn saturn_smoothing_translates() {
+        assert!(super::translate(super::SAT_SMOOTH_FS).is_some());
+    }
+
+    #[test]
+    fn dreamcast_smoothing_translates() {
+        assert!(super::translate(super::DC_SMOOTH_FS).is_some());
+    }
+
+    #[test]
     fn all_embedded_shaders_translate() {
         let mut failed = Vec::new();
         for (name, src) in super::EMBEDDED {
@@ -1256,7 +1278,9 @@ mod tests {
         });
 
         let mut failed = Vec::new();
-        for (name, src) in super::EMBEDDED {
+        let dc = (super::DC_SMOOTH, super::DC_SMOOTH_FS);
+        let sat = (super::SAT_SMOOTH, super::SAT_SMOOTH_FS);
+        for (name, src) in super::EMBEDDED.iter().chain([&dc, &sat]) {
             let Some(wgsl) = super::translate(src) else {
                 failed.push(format!("{name}: translate"));
                 continue;

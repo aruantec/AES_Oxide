@@ -10712,7 +10712,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
                 let painter = ui.painter().clone();
                 let r = settings_text_box(
                     ui,
@@ -10729,6 +10729,7 @@ mod tests {
                 r.request_focus();
                 field = r.rect;
             });
+            output.textures_delta.clear();
         }
         assert!(boxr.contains_rect(field), "field {field:?} escapes box {boxr:?}");
         assert_eq!(text, "C:/x.exe");
