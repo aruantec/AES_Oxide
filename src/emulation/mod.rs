@@ -12,6 +12,7 @@ pub mod emu_meta;
 pub mod libretro;
 pub mod pillarbox;
 pub mod cps;
+pub mod dc;
 pub mod n64;
 pub mod nes;
 pub mod gba;
@@ -391,8 +392,18 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
         FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
         NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION | THREE_DS_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
-        GENESIS_SECTION | SEGA32X_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
+        GENESIS_SECTION | SEGA32X_SECTION | DC_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
         _ => None,
+    }
+}
+
+/// The external handler an unpinned built-in core hands a game it can't
+/// run to: the DC section's own emulator (Flycast), RetroArch everywhere
+/// else.
+fn external_fallback(key: Option<&str>) -> &'static str {
+    match key {
+        Some(DC_SECTION) => FLYCAST_HANDLER,
+        _ => RETROARCH_HANDLER,
     }
 }
 
@@ -464,6 +475,7 @@ state_slots!(gba::Session);
 state_slots!(genesis::Session);
 state_slots!(n64::Session);
 state_slots!(n3ds::Session);
+state_slots!(dc::Session);
 
 /// A running session — an external emulator process captured via
 /// WGC (Windows) or the nested compositor, or the embedded AruanPSX
@@ -479,6 +491,7 @@ pub enum Session {
     Md(genesis::Session),
     N3ds(n3ds::Session),
     N64(n64::Session),
+    Dc(dc::Session),
 }
 
 impl Session {
@@ -493,6 +506,7 @@ impl Session {
             Self::Gba(s) => &s.game,
             Self::Md(s) => &s.game,
             Self::N3ds(s) => &s.game,
+            Self::Dc(s) => &s.game,
         }
     }
 
@@ -507,6 +521,7 @@ impl Session {
             Self::Gba(s) => s.status(),
             Self::Md(s) => s.status(),
             Self::N3ds(s) => s.status(),
+            Self::Dc(s) => s.status(),
         }
     }
 
@@ -521,6 +536,7 @@ impl Session {
             Self::Gba(s) => s.frames(),
             Self::Md(s) => s.frames(),
             Self::N3ds(s) => s.frames(),
+            Self::Dc(s) => s.frames(),
         }
     }
 
@@ -535,6 +551,7 @@ impl Session {
             Self::Gba(s) => s.gpu_state(),
             Self::Md(s) => s.gpu_state(),
             Self::N3ds(s) => s.gpu_state(),
+            Self::Dc(s) => s.gpu_state(),
         }
     }
 
@@ -549,6 +566,7 @@ impl Session {
             Self::Gba(s) => s.render(),
             Self::Md(s) => s.render(),
             Self::N3ds(s) => s.render(),
+            Self::Dc(s) => s.render(),
         }
     }
 
@@ -563,6 +581,7 @@ impl Session {
             Self::Gba(s) => s.stop(),
             Self::Md(s) => s.stop(),
             Self::N3ds(s) => s.stop(),
+            Self::Dc(s) => s.stop(),
         }
     }
 
@@ -577,6 +596,7 @@ impl Session {
             Self::Gba(s) => s.set_paused(on),
             Self::Md(s) => s.set_paused(on),
             Self::N3ds(s) => s.set_paused(on),
+            Self::Dc(s) => s.set_paused(on),
         }
     }
 
@@ -591,6 +611,7 @@ impl Session {
             Self::Gba(s) => s.is_paused(),
             Self::Md(s) => s.is_paused(),
             Self::N3ds(s) => s.is_paused(),
+            Self::Dc(s) => s.is_paused(),
         }
     }
 
@@ -609,13 +630,14 @@ impl Session {
             Self::N64(s) => Some(("AruanNEX", s.gpu_active())),
             Self::Nes(_) | Self::Snes(_) | Self::Gba(_) => Some(("AruanNEX", false)),
             Self::Md(_) => Some(("AruanGEN", false)),
+            Self::Dc(s) => Some(("AruanGEN", s.gpu_active())),
         }
     }
 
     pub fn embedded(&self) -> bool {
         match self {
             Self::External(s) => s.embedded(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) => true,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) => true,
         }
     }
 
@@ -625,6 +647,7 @@ impl Session {
         match self {
             Self::N64(s) => s.load_error(),
             Self::N3ds(s) => s.load_error(),
+            Self::Dc(s) => s.load_error(),
             _ => None,
         }
     }
@@ -636,6 +659,7 @@ impl Session {
         match self {
             Self::N64(s) => s.loaded(),
             Self::N3ds(s) => s.loaded(),
+            Self::Dc(s) => s.loaded(),
             _ => true,
         }
     }
@@ -651,6 +675,7 @@ impl Session {
             Self::Gba(s) => s.finished(),
             Self::Md(s) => s.finished(),
             Self::N3ds(s) => s.finished(),
+            Self::Dc(s) => s.finished(),
         }
     }
 
@@ -659,7 +684,7 @@ impl Session {
     pub fn external(&self) -> Option<&xenia::Session> {
         match self {
             Self::External(s) => Some(s),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) => None,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) => None,
         }
     }
 
@@ -675,6 +700,7 @@ impl Session {
             Self::Gba(s) => Some(s),
             Self::Md(s) => Some(s),
             Self::N3ds(s) => Some(s),
+            Self::Dc(s) => Some(s),
             Self::External(_) => None,
         }
     }
@@ -692,6 +718,14 @@ impl Session {
     pub fn md(&self) -> Option<&genesis::Session> {
         match self {
             Self::Md(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The embedded Dreamcast session — its internal-resolution menu.
+    pub fn dc(&self) -> Option<&dc::Session> {
+        match self {
+            Self::Dc(s) => Some(s),
             _ => None,
         }
     }
@@ -719,7 +753,7 @@ impl Session {
     pub fn send_activation(&self) -> usize {
         match self {
             Self::External(s) => s.send_activation(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) => 0,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) => 0,
         }
     }
 }
@@ -1204,6 +1238,8 @@ pub struct EmuView {
     /// Whether the 32X boot ROMs are in their folder (the AruanGEN 32X
     /// row's "Real BIOS" choice), re-checked every ~1.5 s.
     mars_bios_hint: Option<(std::time::Instant, bool)>,
+    /// Same for the Dreamcast BIOS files (`dc::bios_present`).
+    dc_bios_hint: Option<(std::time::Instant, bool)>,
     /// The ROM metadata editor overlay (EmulationMetadataOverlay).
     pub editor: rom_editor::RomEditor,
     /// Xenia per-game Patches overlay (XeniaPatchesOverlay).
@@ -1327,6 +1363,9 @@ pub struct EmuView {
     /// implicit default — if the core refuses the set, the same game
     /// relaunches through RetroArch instead of showing the error.
     embedded_fallback: Option<PathBuf>,
+    /// The external handler that fallback launches through
+    /// (`external_fallback`: Flycast for DC, RetroArch elsewhere).
+    embedded_fallback_to: &'static str,
     /// Input tunnel — pointer/keys over the capture forward to the
     /// hidden emulator window via PostMessage so its own UI (Xenia's
     /// sign-in prompts etc.) is reachable. Session-only; Esc or the
@@ -1443,6 +1482,7 @@ impl EmuView {
             cores_hint: HashMap::new(),
             bios_hint: None,
             mars_bios_hint: None,
+            dc_bios_hint: None,
             editor: rom_editor::RomEditor::new(),
             patches: xenia_overlay::PatchesOverlay::new(),
             cfg_ov: xenia_overlay::ConfigOverlay::new(),
@@ -1486,6 +1526,7 @@ impl EmuView {
             close_req: false,
             pending_launch: None,
             embedded_fallback: None,
+            embedded_fallback_to: RETROARCH_HANDLER,
             input_tun: false,
             tun_map: None,
             client_uv: None,
@@ -1616,7 +1657,7 @@ impl EmuView {
     /// has no window to tunnel into (its pad reads egui key state
     /// directly), so the flag only ever clears there.
     pub fn toggle_input_tunnel(&mut self) {
-        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::Md(_) | Session::N3ds(_) | Session::N64(_))) {
+        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::Md(_) | Session::N3ds(_) | Session::N64(_) | Session::Dc(_))) {
             self.input_tun = false;
             return;
         }
@@ -1954,7 +1995,7 @@ impl EmuView {
     fn load_failed(&mut self, cfg: &settings::Emulation, e: String) {
         xenia::session_log(&format!("launch failed: {e}"));
         match self.embedded_fallback.take() {
-            Some(game) => self.launch_with(cfg, &game, Some(RETROARCH_HANDLER.to_string())),
+            Some(game) => self.launch_with(cfg, &game, Some(self.embedded_fallback_to.to_string())),
             None => self.notice = Some(e),
         }
     }
@@ -1977,23 +2018,30 @@ impl EmuView {
             // AruanGEN: the 32X section runs the Mega Drive + 32X.
             let mars = md && self.loaded_key.as_deref() == Some(SEGA32X_SECTION);
             let mars_bios = cfg.sega32x_real_bios;
+            let dc_bios = cfg.dc_real_bios;
+            let dc_lang = cfg.dc_language;
             // One handler, two consoles: the section picks the core.
             let snes = nes && self.loaded_key.as_deref() == Some(SNES_SECTION);
             let n64 = nes && self.loaded_key.as_deref() == Some(N64_SECTION);
             let gba = nes && self.loaded_key.as_deref() == Some(GBA_SECTION);
             let n3ds = nes && self.loaded_key.as_deref() == Some(THREE_DS_SECTION);
+            // AruanGEN: the DC section runs the Dreamcast.
+            let dreamcast = md && self.loaded_key.as_deref() == Some(DC_SECTION);
             let pinned = self
                 .loaded_key
                 .as_deref()
                 .is_some_and(|k| cfg.default_handlers.contains_key(k));
             if !pinned {
                 self.embedded_fallback = Some(game.to_path_buf());
+                self.embedded_fallback_to = external_fallback(self.loaded_key.as_deref());
             }
             let layout_3ds = cfg.three_ds_layout;
             let (tx, rx) = mpsc::channel();
             let g = game.to_path_buf();
             std::thread::spawn(move || {
-                let s = if mars {
+                let s = if dreamcast {
+                    dc::Session::start_lang(&g, dc_bios, dc_lang).map(Session::Dc)
+                } else if mars {
                     genesis::Session::start_32x(&g, mars_bios).map(Session::Md)
                 } else if md {
                     genesis::Session::start(&g).map(Session::Md)
@@ -2013,9 +2061,10 @@ impl EmuView {
                 let _ = tx.send(s);
             });
             self.launch_rx = Some(rx);
-            // The N64 / 3DS sessions return at once (their workers load
-            // the game): no launch text flashing over the carousel.
-            self.notice = (!n64 && !n3ds).then(|| {
+            // The N64 / 3DS / Dreamcast sessions return at once (their
+            // workers load the game): no launch text flashing over the
+            // carousel.
+            self.notice = (!n64 && !n3ds && !dreamcast).then(|| {
                 if md {
                     "Preparing AruanGEN…"
                 } else if nes {
@@ -2372,6 +2421,10 @@ pub fn view(
                 if let Session::N3ds(ns) = &s {
                     ns.set_upscale(emu.render.n3ds_upscale as u32);
                 }
+                // Embedded Dreamcast: the DC section's internal resolution.
+                if let Session::Dc(ds) = &s {
+                    ds.set_upscale(emu.render.dc_upscale as u32);
+                }
                 emu.session = Some(s);
                 emu.launch_rx = None;
                 emu.notice = None;
@@ -2386,9 +2439,11 @@ pub fn view(
                 xenia::session_log(&format!("launch failed: {e}"));
                 emu.launch_rx = None;
                 if let Some(game) = emu.embedded_fallback.take() {
-                    // Unpinned FBN / NES default: what the embedded core
-                    // can't run is RetroArch's.
-                    emu.launch_with(cfg, &game, Some(RETROARCH_HANDLER.to_string()));
+                    // Unpinned built-in default: what the embedded core
+                    // can't run is the section's external handler's
+                    // (RetroArch; Flycast for DC).
+                    let to = emu.embedded_fallback_to;
+                    emu.launch_with(cfg, &game, Some(to.to_string()));
                 } else {
                     emu.notice = Some(e);
                 }
@@ -2759,6 +2814,14 @@ pub fn view(
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
+    } else if let Some(Session::Dc(ds)) = emu.session.as_mut() {
+        dc_pad_input(
+            ui,
+            ds,
+            interactive && cap_a > 0.5,
+            &mut emu.tun_sent,
+            &mut emu.pad_note,
+        );
     } else {
         tunnel_input(
             ui,
@@ -2876,6 +2939,45 @@ pub fn view(
                         }
                     }
                 });
+            }
+            // Embedded Dreamcast — the GPU renderer draws at k x the
+            // console's resolution (video memory keeps the native picture).
+            if let Some(ds) = emu.session.as_ref().and_then(Session::dc) {
+                let now = ds.active_upscale();
+                let auto_label = format!("Auto (now {now}x)");
+                let gpu = ds.gpu_active();
+                ui.menu_button("Internal Resolution", |ui| {
+                    if !gpu {
+                        ui.label(RichText::new("Software renderer: 1x").weak());
+                    }
+                    for (v, label) in dc_upscale_choices(&auto_label) {
+                        if ui
+                            .add_enabled(gpu || v <= 1, egui::Button::selectable(emu.render.dc_upscale == v, label))
+                            .clicked()
+                        {
+                            if emu.render.dc_upscale != v {
+                                emu.render.dc_upscale = v;
+                                emu.render_dirty = true;
+                            }
+                            ds.set_upscale(v as u32);
+                            ui.close();
+                        }
+                    }
+                });
+                // The other discs of a multi-disc game (found next to this
+                // one by name): the drive's lid opens and closes on the
+                // chosen disc, as when it is changed on the console.
+                let set = dc::disc_set(&ds.game);
+                if !set.is_empty() {
+                    ui.menu_button("Disc", |ui| {
+                        for (n, path) in set {
+                            if ui.button(format!("Insert disc {n}")).clicked() {
+                                ds.request_disc(path);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
             }
             // 3DS through RetroArch: the core's screen layout, per game
             // (RetroArch's per-game options file; applies on restart).
@@ -3716,13 +3818,14 @@ pub fn view(
         // visible like the global settings overlay keeps its chrome.
         let item_area = Rect::from_min_max(content.min, Pos2::new(content.max.x, band.min.y));
         let n64_rows = matches!(emu.session, Some(Session::N64(_))) && emu.loaded_key.as_deref() == Some(N64_SECTION);
+        let dc_rows = matches!(emu.session, Some(Session::Dc(_))) && emu.loaded_key.as_deref() == Some(DC_SECTION);
         if render_panel(
             ui,
             &mut emu.render_open,
             &mut emu.render,
             emu.session.is_some(),
             emu.cap_shader.as_ref(),
-            n64_rows,
+            PanelRows { n64: n64_rows, dc: dc_rows },
             item_area,
             alpha,
             interactive,
@@ -3732,6 +3835,10 @@ pub fn view(
             // A new section default reaches a game without its own choice.
             if let Some(ns) = emu.session.as_ref().and_then(Session::n64) {
                 ns.set_accessory(n64::accessory_choice(emu_meta::n64_accessory(&ns.game), emu.render.n64_accessory));
+            }
+            // The Dreamcast's internal resolution applies live.
+            if let Some(ds) = emu.session.as_ref().and_then(Session::dc) {
+                ds.set_upscale(emu.render.dc_upscale as u32);
             }
         }
     } // !chrome_hidden
@@ -4712,6 +4819,44 @@ fn md_pad_input(
     let bits = bits | pad_bits;
     *sent += bits.count_ones();
     session.set_pad_bits(bits);
+    session.set_turbo(turbo);
+    consume_pad_keys(ui);
+}
+
+/// The embedded Dreamcast's controller (`dc::pad_from`): Z / X / A / S =
+/// A / B / X / Y, Q / W = the left / right trigger, Enter = Start, the
+/// arrows = d-pad and analog stick; on a gamepad the face buttons by
+/// position, L1 / L2 and R1 / R2 the triggers, the left stick the analog
+/// stick. F9 = debug dump, Ctrl+R = reset.
+fn dc_pad_input(
+    ui: &egui::Ui,
+    session: &mut dc::Session,
+    active: bool,
+    sent: &mut u32,
+    note: &mut Option<(String, std::time::Instant)>,
+) {
+    if let Some(n) = session.gamepad.pump() {
+        *note = Some((n, std::time::Instant::now()));
+    }
+    if !active {
+        session.set_pad(dc::pad_from(0, 0, [0.0, 0.0]));
+        session.set_turbo(false);
+        return;
+    }
+    let (keys, turbo) = pad_keys(ui);
+    if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+        session.request_dump();
+        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+    }
+    if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
+        session.request_reset();
+        *note = Some(("Reset".to_string(), std::time::Instant::now()));
+    }
+    state_keys(ui, &*session, note);
+    let digital = session.gamepad.digital();
+    let (left, _) = session.gamepad.sticks();
+    *sent += (keys | digital).count_ones();
+    session.set_pad(dc::pad_from(keys, digital, left));
     session.set_turbo(turbo);
     consume_pad_keys(ui);
 }
@@ -6976,59 +7121,139 @@ pub fn settings_tab(
                     // AruanGEN's 32X runs without a BIOS; Sega's boot
                     // ROMs are an optional choice on its row.
                     let mars_bios = ehandler == ARUANGEN_HANDLER && key == SEGA32X_SECTION;
-                    if mars_bios {
-                        if emu.mars_bios_hint.as_ref().map_or(true, |(at, _)| at.elapsed() > std::time::Duration::from_millis(1500)) {
-                            let present = genesis::bios_32x_dir().is_some_and(|d| genesis::bios_32x_present(&d));
-                            emu.mars_bios_hint = Some((std::time::Instant::now(), present));
+                    // The Dreamcast likewise: the console's BIOS is an
+                    // optional choice on the same row.
+                    let dc_bios = ehandler == ARUANGEN_HANDLER && key == DC_SECTION;
+                    if mars_bios || dc_bios {
+                        // The Dreamcast row shares its box: BIOS on the
+                        // left, the system language on the right.
+                        let (bbox, lbox) = if dc_bios {
+                            let split = ebox.min.x + ebox.width() * 0.6;
+                            (
+                                Rect::from_min_max(ebox.min, Pos2::new(split - 4.0 * s, ebox.max.y)),
+                                Some(Rect::from_min_max(Pos2::new(split + 4.0 * s, ebox.min.y), ebox.max)),
+                            )
+                        } else {
+                            (ebox, None)
+                        };
+                        let hint = if dc_bios { &mut emu.dc_bios_hint } else { &mut emu.mars_bios_hint };
+                        if hint.as_ref().map_or(true, |(at, _)| at.elapsed() > std::time::Duration::from_millis(1500)) {
+                            let present = if dc_bios {
+                                dc::bios_dir().is_some_and(|d| dc::bios_present(&d))
+                            } else {
+                                genesis::bios_32x_dir().is_some_and(|d| genesis::bios_32x_present(&d))
+                            };
+                            *hint = Some((std::time::Instant::now(), present));
                         }
-                        let present = emu.mars_bios_hint.as_ref().is_some_and(|(_, p)| *p);
-                        let label = genesis::bios_32x_label(cfg.sega32x_real_bios, present);
-                        let mut bui = cui.new_child(UiBuilder::new().max_rect(ebox).layout(Layout::left_to_right(Align::Center)));
+                        let present = hint.as_ref().is_some_and(|(_, p)| *p);
+                        let label = if dc_bios {
+                            dc::bios_label(cfg.dc_real_bios, present)
+                        } else {
+                            genesis::bios_32x_label(cfg.sega32x_real_bios, present)
+                        };
+                        let choices = if dc_bios { dc::bios_choices(present) } else { genesis::bios_32x_choices(present) };
+                        let mut bui = cui.new_child(UiBuilder::new().max_rect(bbox).layout(Layout::left_to_right(Align::Center)));
                         bui.set_opacity(t);
                         let response = bui
-                            .interact(ebox, bui.scope_id().with("32x-bios-select"), Sense::click())
-                            .on_hover_text(
-                                "Runs 32X games in-process, no BIOS needed. Put 32X_G_BIOS.BIN, 32X_M_BIOS.BIN and 32X_S_BIOS.BIN in the bios folder to offer Sega's boot ROMs. As the unpinned default, games it can't run launch through RetroArch.",
-                            );
+                            .interact(bbox, bui.scope_id().with(if dc_bios { "dc-bios-select" } else { "32x-bios-select" }), Sense::click())
+                            .on_hover_text(if dc_bios {
+                                "Runs Dreamcast games in-process, no BIOS needed. Put dc_boot.bin (2 MiB) and dc_flash.bin (128 KiB) in the bios folder to offer the console's own BIOS; its settings are kept in a copy of the flash, never in your file. As the unpinned default, games it can't run launch through Flycast."
+                            } else {
+                                "Runs 32X games in-process, no BIOS needed. Put 32X_G_BIOS.BIN, 32X_M_BIOS.BIN and 32X_S_BIOS.BIN in the bios folder to offer Sega's boot ROMs. As the unpinned default, games it can't run launch through RetroArch."
+                            });
                         let popup_id = egui::Popup::default_response_id(&response);
                         let open = egui::Popup::is_id_open(bui.ctx(), popup_id);
-                        egui::Popup::menu(&response).width(ebox.width()).show(|ui| {
+                        egui::Popup::menu(&response).width(bbox.width()).show(|ui| {
                             ui.set_min_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            for (l, real) in genesis::bios_32x_choices(present) {
+                            for (l, real) in choices {
                                 if ui
                                     .selectable_label(l == label, RichText::new(l).font(font14.clone()))
                                     .clicked()
                                 {
-                                    cfg.sega32x_real_bios = real;
+                                    if dc_bios {
+                                        cfg.dc_real_bios = real;
+                                    } else {
+                                        cfg.sega32x_real_bios = real;
+                                    }
                                     emu.settings_dirty = true;
                                 }
                             }
                         });
                         let fill = if response.hovered() || open { Color32::from_rgb(0x34, 0x34, 0x34) } else { Color32::from_rgb(0x2B, 0x2B, 0x2B) };
-                        painter.rect_filled(ebox, CornerRadius::same(4), fill.gamma_multiply(0.55 * t));
+                        painter.rect_filled(bbox, CornerRadius::same(4), fill.gamma_multiply(0.55 * t));
                         painter.rect_stroke(
-                            ebox,
+                            bbox,
                             CornerRadius::same(4),
                             Stroke::new(1.0, Color32::from_gray(if response.hovered() { 125 } else { 85 }).gamma_multiply(t)),
                             egui::StrokeKind::Inside,
                         );
-                        let text_rect = ebox.shrink2(Vec2::new(10.0 * s, 0.0));
+                        let text_rect = bbox.shrink2(Vec2::new(10.0 * s, 0.0));
                         painter.with_clip_rect(text_rect).text(
-                            Pos2::new(text_rect.min.x, ebox.center().y),
+                            Pos2::new(text_rect.min.x, bbox.center().y),
                             Align2::LEFT_CENTER,
                             format!("BIOS: {label}"),
                             font14.clone(),
                             Color32::from_gray(225).gamma_multiply(t),
                         );
                         painter.text(
-                            Pos2::new(ebox.max.x - 10.0 * s, ebox.center().y),
+                            Pos2::new(bbox.max.x - 10.0 * s, bbox.center().y),
                             Align2::RIGHT_CENTER,
                             "▾",
                             font14.clone(),
                             Color32::from_gray(170).gamma_multiply(t),
                         );
+                        if let Some(lbox) = lbox {
+                            let label = dc::language_choices()
+                                .iter()
+                                .find(|c| c.0 == cfg.dc_language)
+                                .map_or("Default", |c| c.1);
+                            let mut lui = cui.new_child(UiBuilder::new().max_rect(lbox).layout(Layout::left_to_right(Align::Center)));
+                            lui.set_opacity(t);
+                            let response = lui
+                                .interact(lbox, lui.scope_id().with("dc-language-select"), Sense::click())
+                                .on_hover_text("The console's system language, what games read at start (applied at the next launch). Default: English with the built-in start-up, the BIOS's own setting with the real BIOS.");
+                            let popup_id = egui::Popup::default_response_id(&response);
+                            let open = egui::Popup::is_id_open(lui.ctx(), popup_id);
+                            egui::Popup::menu(&response).width(lbox.width()).show(|ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                for (v, l) in dc::language_choices() {
+                                    if ui
+                                        .selectable_label(v == cfg.dc_language, RichText::new(l).font(font14.clone()))
+                                        .clicked()
+                                    {
+                                        cfg.dc_language = v;
+                                        emu.settings_dirty = true;
+                                    }
+                                }
+                            });
+                            let fill = if response.hovered() || open { Color32::from_rgb(0x34, 0x34, 0x34) } else { Color32::from_rgb(0x2B, 0x2B, 0x2B) };
+                            painter.rect_filled(lbox, CornerRadius::same(4), fill.gamma_multiply(0.55 * t));
+                            painter.rect_stroke(
+                                lbox,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, Color32::from_gray(if response.hovered() { 125 } else { 85 }).gamma_multiply(t)),
+                                egui::StrokeKind::Inside,
+                            );
+                            let text_rect = lbox.shrink2(Vec2::new(10.0 * s, 0.0));
+                            painter.with_clip_rect(Rect::from_min_max(text_rect.min, Pos2::new(text_rect.max.x - 14.0 * s, text_rect.max.y))).text(
+                                Pos2::new(text_rect.min.x, lbox.center().y),
+                                Align2::LEFT_CENTER,
+                                format!("Language: {label}"),
+                                font14.clone(),
+                                Color32::from_gray(225).gamma_multiply(t),
+                            );
+                            painter.text(
+                                Pos2::new(lbox.max.x - 10.0 * s, lbox.center().y),
+                                Align2::RIGHT_CENTER,
+                                "▾",
+                                font14.clone(),
+                                Color32::from_gray(170).gamma_multiply(t),
+                            );
+                        }
                     } else if firmware {
                         // BIOS selector: the built-in AES-PSX (default) and
                         // every dump found in the BIOS folders.
@@ -7102,6 +7327,8 @@ pub fn settings_tab(
                                 "Runs GBA games in-process, no BIOS needed. As the unpinned default, games it can't run launch through RetroArch."
                             } else if ehandler == ARUANNEX_HANDLER && key == SNES_SECTION {
                                 "Runs SNES games in-process. As the unpinned default, coprocessor carts it can't run yet launch through RetroArch."
+                            } else if ehandler == ARUANGEN_HANDLER && key == DC_SECTION {
+                                "Runs Dreamcast GDI / CDI discs in-process, no BIOS needed. As the unpinned default, discs it can't run launch through Flycast."
                             } else if ehandler == ARUANGEN_HANDLER {
                                 "Runs Mega Drive / Genesis games in-process. As the unpinned default, 32X / SG-1000 games launch through RetroArch."
                             } else if ehandler == ARUANNEX_HANDLER {
@@ -7176,7 +7403,7 @@ pub fn settings_tab(
                         }
                         bx -= 12.0 * s;
                     }
-                    if ehandler == ARUANPSX_HANDLER || mars_bios {
+                    if ehandler == ARUANPSX_HANDLER || mars_bios || dc_bios {
                         let w = measure(&painter, "Folder");
                         bx -= w;
                         let (fol, _) = crate::flat_button(
@@ -7190,7 +7417,13 @@ pub fn settings_tab(
                             t,
                         );
                         if fol {
-                            let dir = if mars_bios { genesis::bios_32x_dir() } else { psx::bios_dir() };
+                            let dir = if dc_bios {
+                                dc::bios_dir()
+                            } else if mars_bios {
+                                genesis::bios_32x_dir()
+                            } else {
+                                psx::bios_dir()
+                            };
                             if let Some(dir) = dir {
                                 let _ = std::fs::create_dir_all(&dir);
                                 let _ = if cfg!(windows) {
@@ -7786,7 +8019,7 @@ pub(crate) fn render_panel(
     render: &mut settings::RenderOpts,
     live: bool,
     cap_shader: Option<&cap_shader::CaptureShader>,
-    n64: bool,
+    rows: PanelRows,
     area: Rect,
     alpha: f32,
     interactive: bool,
@@ -7912,19 +8145,56 @@ pub(crate) fn render_panel(
     egui::ScrollArea::vertical()
         .auto_shrink([false; 2])
         .show(&mut pui, |pui| {
-            render_panel_rows(pui, render, cap_shader, n64, ps);
+            render_panel_rows(pui, render, cap_shader, rows, ps);
         });
 
     *render != before
+}
+
+/// The section-only rows of the Rendering panel.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PanelRows {
+    /// N64: port 1's accessory and the rumble.
+    pub n64: bool,
+    /// Dreamcast: the internal resolution.
+    pub dc: bool,
+}
+
+/// The Dreamcast's internal-resolution choices (`RenderOpts::dc_upscale`):
+/// Auto, then 1x-4x.
+fn dc_upscale_choices(auto_label: &str) -> [(u8, &str); 5] {
+    [(0, auto_label), (1, "1x — Native"), (2, "2x"), (3, "3x"), (4, "4x")]
 }
 
 fn render_panel_rows(
     pui: &mut egui::Ui,
     render: &mut settings::RenderOpts,
     cap_shader: Option<&cap_shader::CaptureShader>,
-    n64: bool,
+    PanelRows { n64, dc }: PanelRows,
     ps: f32,
 ) {
+    // Dreamcast section: the GPU renderer's internal resolution (also in
+    // the capture menu).
+    if dc {
+        pui.horizontal(|ui| {
+            row_label(ui, "Internal Resolution", ps);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let choices = dc_upscale_choices("Auto");
+                let current = choices.iter().find(|c| c.0 == render.dc_upscale).map_or("Auto", |c| c.1);
+                egui::ComboBox::from_id_salt("render-dc-upscale")
+                    .selected_text(current)
+                    .width(170.0 * ps)
+                    .show_ui(ui, |ui| {
+                        for (v, label) in choices {
+                            ui.selectable_value(&mut render.dc_upscale, v, label);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Auto = the highest scale the load allows (GPU renderer only)");
+            });
+        });
+        pui.add_space(10.0 * ps);
+    }
     // N64 section: controller port 1's accessory (the default for games
     // without their own choice in the capture menu) and the Rumble Pak's
     // gamepad vibration.
@@ -8798,7 +9068,7 @@ mod tests {
     /// its games; a pinned external handler still wins.
     #[test]
     fn built_in_cores_are_the_default_until_an_external_is_picked() {
-        for key in [PSX_SECTION, FBN_SECTION, NES_SECTION, SNES_SECTION, N64_SECTION, GBA_SECTION, THREE_DS_SECTION, GENESIS_SECTION, SEGA32X_SECTION] {
+        for key in [PSX_SECTION, FBN_SECTION, NES_SECTION, SNES_SECTION, N64_SECTION, GBA_SECTION, THREE_DS_SECTION, GENESIS_SECTION, SEGA32X_SECTION, DC_SECTION] {
             let (h, _) = embedded_handler(key).expect("has a built-in core");
             assert_eq!(fallback_handler(key), Some(h), "{key}");
         }
@@ -8817,6 +9087,10 @@ mod tests {
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER), "32X: AruanGEN");
         cfg.default_handlers.insert(SEGA32X_SECTION.to_string(), RETROARCH_HANDLER.to_string());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(RETROARCH_HANDLER));
+        emu.loaded_key = Some(DC_SECTION.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER), "DC: AruanGEN");
+        cfg.default_handlers.insert(DC_SECTION.to_string(), FLYCAST_HANDLER.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(FLYCAST_HANDLER));
         assert_eq!(fallback_handler(PSP_SECTION), Some(RETROARCH_HANDLER), "no built-in core");
     }
 
@@ -8969,6 +9243,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// DC defaults to AruanGEN's Dreamcast; the card carries the built-in
+    /// row above the Flycast one. Unpinned, a disc the core refuses goes
+    /// to Flycast — by name at once (.chd / .cue / .iso), or from the
+    /// worker after the viewport opened (a .gdi it can't boot); pinned,
+    /// the error shows. The other sections keep falling back to RetroArch.
+    #[test]
+    fn dc_defaults_to_embedded_gen_with_flycast_fallback() {
+        assert_eq!(fallback_handler(DC_SECTION), Some(ARUANGEN_HANDLER));
+        assert_eq!(embedded_handler(DC_SECTION), Some((ARUANGEN_HANDLER, "AruanGEN")));
+        assert_eq!(handler_spec(DC_SECTION).map(|s| s.handler), Some(FLYCAST_HANDLER));
+        assert_eq!(external_fallback(Some(DC_SECTION)), FLYCAST_HANDLER);
+        for key in [GENESIS_SECTION, SEGA32X_SECTION, NES_SECTION, THREE_DS_SECTION, FBN_SECTION] {
+            assert_eq!(external_fallback(Some(key)), RETROARCH_HANDLER, "{key}");
+        }
+        let dir = std::env::temp_dir().join(format!("aes_dc_launch_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let chd = dir.join("game.chd");
+        std::fs::write(&chd, b"not ours").unwrap();
+        let mut cfg = settings::Emulation::default();
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(DC_SECTION.to_string());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER));
+        assert_eq!(emu.setup_exe(&cfg), None, "a built-in core has no exe");
+        // Resolve "no Flycast installed" so a fallback can't spawn a real
+        // one on a machine that has it.
+        let no_flycast = |emu: &mut EmuView| {
+            emu.setup_exe_key = format!("{FLYCAST_HANDLER}|");
+            emu.setup_exe = None;
+        };
+        emu.launch(&cfg, &chd);
+        assert_eq!(emu.embedded_fallback.as_deref(), Some(chd.as_path()));
+        assert_eq!(emu.embedded_fallback_to, FLYCAST_HANDLER);
+        assert_eq!(emu.notice, None, "no launch text over the carousel");
+        let e = emu.launch_rx.take().expect("worker started").recv().unwrap().err().expect(".chd refused");
+        no_flycast(&mut emu);
+        emu.load_failed(&cfg, e);
+        assert_eq!(emu.embedded_fallback, None, "the fallback fired");
+        assert!(
+            emu.notice.as_deref().is_some_and(|n| n.contains("Flycast")),
+            "the launch went on to Flycast: {:?}",
+            emu.notice
+        );
+        // A .gdi the core can't boot: the session comes back at once and
+        // the refusal arrives from its worker.
+        let gdi = dir.join("broken.gdi");
+        std::fs::write(&gdi, b"1
+1 0 4 2048 track01.bin 0
+").unwrap();
+        emu.launch(&cfg, &gdi);
+        let mut s = emu
+            .launch_rx
+            .take()
+            .expect("worker started")
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .expect("the session starts before the disc is read");
+        let t = std::time::Instant::now();
+        while !s.finished() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!s.game_loaded());
+        let e = s.load_error().expect("a broken disc is refused (→ Flycast)");
+        drop(s);
+        no_flycast(&mut emu);
+        emu.load_failed(&cfg, e);
+        assert!(emu.notice.as_deref().is_some_and(|n| n.contains("Flycast")), "{:?}", emu.notice);
+        // Pinned to the built-in core: no fallback, the error is shown.
+        cfg.default_handlers.insert(DC_SECTION.to_string(), ARUANGEN_HANDLER.to_string());
+        emu.launch(&cfg, &chd);
+        assert_eq!(emu.embedded_fallback, None);
+        let e = emu.launch_rx.take().expect("worker started").recv().unwrap().err().unwrap();
+        emu.load_failed(&cfg, e.clone());
+        assert_eq!(emu.notice.as_deref(), Some(e.as_str()));
+        // In-process like the other embedded cores: savestate slots, no
+        // input tunnel, the stats overlay names the core and its renderer.
+        emu.session = Some(Session::Dc(dc::Session::dummy(gdi.clone())));
+        let s = emu.session.as_ref().unwrap();
+        assert!(s.embedded() && s.external().is_none() && s.states().is_some() && s.dc().is_some());
+        assert_eq!(s.builtin_core(), Some(("AruanGEN", true)));
+        emu.toggle_input_tunnel();
+        assert!(!emu.input_tun);
+        let (_, _, src) = StatsSource::Builtin { core: "AruanGEN", gpu: true }.labels();
+        assert_eq!(src, "AruanGEN (GPU Renderer)");
+        emu.session = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Rendering panel's Internal Resolution row offers Auto and 1x-4x
+    /// (the same values the capture menu writes into `dc_upscale`).
+    #[test]
+    fn dc_upscale_choices_cover_auto_and_fixed_scales() {
+        let c = dc_upscale_choices("Auto");
+        assert_eq!(c.map(|x| x.0), [0, 1, 2, 3, 4]);
+        assert_eq!(c[0].1, "Auto");
+        assert!(c.iter().all(|x| x.0 as u32 <= n3ds::MAX_UPSCALE));
+    }
+
     /// N64 defaults to AruanNEX too (the section picks the N64 core);
     /// unpinned, a ROM it refuses falls back to RetroArch. The session
     /// comes back at once — the viewport opens while the worker reads
@@ -9056,6 +9428,8 @@ mod tests {
         assert_eq!(card_body_h(THREE_DS_SECTION), 228.0 + 104.0);
         assert_eq!(card_body_h(FBN_SECTION), 228.0 + 104.0);
         assert_eq!(card_body_h(PSX_SECTION), 300.0);
+        // DC: the plain Flycast row + the AruanGEN row.
+        assert_eq!(card_body_h(DC_SECTION), 196.0 + 104.0);
         assert_eq!(card_body_h("NOPE"), 74.0);
     }
 

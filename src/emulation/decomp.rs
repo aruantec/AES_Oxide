@@ -2883,7 +2883,7 @@ pub fn view(
             &mut view.render,
             view.session.is_some(),
             view.cap_shader.as_ref(),
-            false,
+            crate::emulation::PanelRows::default(),
             item_area,
             alpha,
             interactive,

@@ -391,13 +391,32 @@ dependencies = [
 [[package]]
 name = "aruangen"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#51720df791062bae9eaa4cd66874ffa7f933314a"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#4746c3a2ec8162d057fdd708e339d3cec3ccffbd"
 dependencies = [
  "aruan-m68k",
  "aruan-sh2",
  "aruan-snap",
  "aruan-z80",
+ "aruangen-arm7",
+ "aruangen-sh4",
  "flate2",
+ "wgpu",
+]
+
+[[package]]
+name = "aruangen-arm7"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#4746c3a2ec8162d057fdd708e339d3cec3ccffbd"
+dependencies = [
+ "aruan-snap",
+]
+
+[[package]]
+name = "aruangen-sh4"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#4746c3a2ec8162d057fdd708e339d3cec3ccffbd"
+dependencies = [
+ "aruan-snap",
 ]
 
 [[package]]

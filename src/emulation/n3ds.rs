@@ -626,7 +626,7 @@ fn want_gpu() -> bool {
 /// (~3.5 ms) that lands too close to the heavy one to be shown — at any
 /// scale, with emulation on time and not a sample of audio lost. Counted
 /// as catching up, they stepped Auto from 4x down to 1x.
-fn catching_up(show: bool, lag: Duration, budget: Duration) -> bool {
+pub(crate) fn catching_up(show: bool, lag: Duration, budget: Duration) -> bool {
     !show && lag > budget / 2
 }
 
@@ -651,31 +651,50 @@ const GPU_TARGET: f64 = 0.75;
 /// what the host keeps up with would cost an audible gap before the
 /// first step down.
 #[derive(Default)]
-struct ScaleCtl {
+pub(crate) struct ScaleCtl {
     auto: Option<AutoScale>,
     /// The renderer Auto's cost model is for (true = GPU).
     gpu: bool,
+    /// Another core's GPU model (start scale, draw share, target)
+    /// instead of the 3DS's.
+    gpu_model: Option<(u32, f64, f64)>,
 }
 
 impl ScaleCtl {
+    /// Auto for a core whose GPU renderer costs differently from the
+    /// 3DS's (`AutoScale::with_cost`; the software side is unchanged).
+    pub(crate) fn with_gpu_model(start: u32, share: f64, target: f64) -> ScaleCtl {
+        ScaleCtl { auto: None, gpu: false, gpu_model: Some((start, share, target)) }
+    }
+
     /// The scale to draw the next frame at for `setting`, drawing on the
     /// GPU or not (a change of renderer starts Auto over).
-    fn pick(&mut self, setting: u32, gpu: bool) -> u32 {
+    pub(crate) fn pick(&mut self, setting: u32, gpu: bool) -> u32 {
         if gpu != self.gpu {
             self.gpu = gpu;
             self.auto = None;
         }
         if setting == AUTO {
-            let (share, target) = if gpu { (GPU_DRAW_SHARE, GPU_TARGET) } else { (SOFTWARE_DRAW_SHARE, SOFTWARE_TARGET) };
-            self.auto.get_or_insert_with(|| AutoScale::with_cost(1, share, target)).scale()
+            let (start, share, target) = match (gpu, self.gpu_model) {
+                (true, Some(m)) => m,
+                (true, None) => (1, GPU_DRAW_SHARE, GPU_TARGET),
+                (false, _) => (1, SOFTWARE_DRAW_SHARE, SOFTWARE_TARGET),
+            };
+            self.auto.get_or_insert_with(|| AutoScale::with_cost(start, share, target)).scale()
         } else {
             self.auto = None;
             setting.clamp(1, MAX_UPSCALE)
         }
     }
 
+    /// Auto's smoothed load (work time over the frame budget), if Auto
+    /// is on (diagnostics).
+    pub(crate) fn load(&self) -> Option<f64> {
+        self.auto.as_ref().map(|a| a.load())
+    }
+
     /// One frame's outcome (Auto only).
-    fn frame(&mut self, work: Duration, budget: Duration, skipped: bool, lag: Duration) {
+    pub(crate) fn frame(&mut self, work: Duration, budget: Duration, skipped: bool, lag: Duration) {
         if let Some(a) = self.auto.as_mut() {
             a.frame(work, budget, skipped, lag);
         }

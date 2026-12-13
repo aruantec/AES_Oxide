@@ -508,6 +508,18 @@ pub struct Emulation {
     /// `Emulators/32X/AruanGEN/bios` instead of its own start-up. Off by
     /// default — no BIOS is needed; missing files fall back at launch.
     pub sega32x_real_bios: bool,
+    /// The built-in Dreamcast core starts through the console's own BIOS
+    /// (`dc_boot.bin` + `dc_flash.bin` from `Emulators/DC/AruanGEN/bios`)
+    /// instead of its built-in start-up. Off by default; missing files
+    /// fall back at launch. The BIOS's flash writes go to a copy in the
+    /// saves folder, never to the user's dump.
+    pub dc_real_bios: bool,
+    /// The Dreamcast's system language (what games read from the
+    /// console's settings): 0 = Default (English with the built-in
+    /// start-up, the BIOS's own setting with the real BIOS), 1-6 =
+    /// Japanese, English, German, French, Spanish, Italian (overrides
+    /// both). Applied at launch.
+    pub dc_language: u8,
     /// Same for the SNES section — `Emulators/SNES/Libretro`.
     pub selected_snes_core: String,
     /// Same for the GBA section — `Emulators/GBA/Libretro`.
@@ -673,6 +685,11 @@ pub struct RenderOpts {
     /// (the default — the highest scale the load allows), 1..=4 fixed
     /// (the 3DS "Internal Resolution" context menu).
     pub n3ds_upscale: u8,
+    /// Dreamcast internal resolution (embedded AruanGEN, GPU renderer):
+    /// 0 = Auto (the default — the highest scale the load allows), 1..=4
+    /// fixed (the Rendering panel and the DC "Internal Resolution"
+    /// context menu).
+    pub dc_upscale: u8,
     /// N64 port 1 accessory, the section default (`n64::ACC_*`: 0 Auto
     /// = Rumble Pak unless the game saves on the Controller Pak, 1
     /// Controller Pak, 2 Rumble Pak, 3 None); a game's own choice in its
@@ -709,6 +726,7 @@ impl Default for RenderOpts {
             vi_filters: true,
             n64_upscale: 0,
             n3ds_upscale: 0,
+            dc_upscale: 0,
             n64_accessory: 0,
             n64_rumble: true,
             n64_rumble_strength: 1.0,
@@ -742,6 +760,8 @@ impl Default for Emulation {
             selected_genesis_core: String::new(),
             selected_32x_core: String::new(),
             sega32x_real_bios: false,
+            dc_real_bios: false,
+            dc_language: 0,
             selected_snes_core: String::new(),
             selected_gba_core: String::new(),
             selected_psp_core: String::new(),
@@ -1026,6 +1046,21 @@ mod tests {
         let back: RenderOpts = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back.n3ds_upscale, 2);
         assert!(serde_json::to_string(&r).unwrap().contains("\"N3dsUpscale\":2"));
+    }
+
+    /// Dreamcast internal resolution: Auto by default and for files
+    /// written before the option existed; persisted on its own key.
+    #[test]
+    fn dc_upscale_defaults_to_auto() {
+        assert_eq!(RenderOpts::default().dc_upscale, 0);
+        let old: RenderOpts = serde_json::from_str(r#"{"N3dsUpscale": 3}"#).unwrap();
+        assert_eq!((old.dc_upscale, old.n3ds_upscale), (0, 3));
+        let mut r = RenderOpts::default();
+        r.dc_upscale = 4;
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("\"DcUpscale\":4"), "{json}");
+        let back: RenderOpts = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.dc_upscale, 4);
     }
 
     /// Clean (JINC2 for 3D, sharp bilinear for text/sprites) is the

@@ -12,13 +12,13 @@ AES Oxide is a **multi-system emulator and multimedia player** in one app:
 - **Built-in emulation** — its own emulator cores run inside the app, written from public hardware
   documentation: PlayStation (AruanPSX), Capcom CPS-1/2/3 arcade boards (AruanCPSX), NES,
   Super Nintendo with its cartridge coprocessors, Nintendo 64, Game Boy Advance and Nintendo 3DS
-  (AruanNEX), and Mega Drive / Genesis and Sega 32X (AruanGEN). Games run in-process with save
-  states, battery saves and debug tools; the 3DS and Nintendo 64 draw on your graphics card at up
-  to 4x resolution. No console BIOS dumps or system files are needed: the PlayStation boots with
-  **AES-PSX**, our own BIOS written from public hardware documentation (AruanBX), the GBA core
-  brings its own BIOS functions, the 32X starts up with its own boot code, and the 3DS core runs
-  the console's system services itself.
-- **More systems through external emulators** — Xbox and Xbox 360, Dreamcast, PS2, PS3, PS4,
+  (AruanNEX), and Mega Drive / Genesis, Sega 32X and Dreamcast (AruanGEN). Games run in-process
+  with save states, battery saves and debug tools; the 3DS, Nintendo 64 and Dreamcast draw on your
+  graphics card at up to 4x resolution. No console BIOS dumps or system files are needed: the
+  PlayStation boots with **AES-PSX**, our own BIOS written from public hardware documentation
+  (AruanBX), the GBA core brings its own BIOS functions, the 32X and the Dreamcast start up with
+  their own boot code, and the 3DS core runs the console's system services itself.
+- **More systems through external emulators** — Xbox and Xbox 360, Dreamcast (Flycast), PS2, PS3, PS4,
   GameCube, Wii, Wii U and Switch, plus RetroArch for PSP, Saturn and MAME arcade (and as the
   fallback for games a built-in core can't run): each launches in its emulator and is captured
   into the same view, with managed downloads and per-game settings. The Sega 32X section takes
@@ -26,7 +26,7 @@ AES Oxide is a **multi-system emulator and multimedia player** in one app:
   card's "Download all cores" installs PicoDrive (the default, no BIOS needed) and BlastEm.
 - **A game library** — section strips and cover grids, metadata and box-art lookup, per-game
   configuration.
-- **A music and media player** — a cover-flow carousel and card grids for the music library, local
+- **A music and media player** — a cover carousel and card grids for the music library, local
   folder scanning, online media playback (YouTube and friends via yt-dlp), playlist import/export,
   a metadata editor, an equalizer, and spectrum-driven shader backgrounds.
 
@@ -35,7 +35,7 @@ is fed a 512-wide spectrum texture every frame).
 
 ## Screenshots
 
-![Music view — cover-flow carousel, spectrum analyzer and album strip](screenshots/music-view.png)
+![Music view — cover carousel, spectrum analyzer and album strip](screenshots/music-view.png)
 
 ![Audio settings — spectrum, ReplayGain and playback options](screenshots/settings.png)
 
@@ -119,7 +119,8 @@ Text fields capture their own keys while focused — no shortcuts fire while typ
 
 Some sections run their games inside AES itself instead of an external emulator. When a
 built-in core can't run a game and no other handler is pinned for the section, AES falls back
-to RetroArch (install the matching RetroArch core from the section card).
+to RetroArch (install the matching RetroArch core from the section card) — for Dreamcast, to
+Flycast.
 
 | Section | Core | What it needs |
 |---|---|---|
@@ -131,6 +132,7 @@ to RetroArch (install the matching RetroArch core from the section card).
 | 3DS | AruanNEX | Decrypted games (`.3ds`/`.cci`, `.cxi`, `.cia`, `.3dsx`) — no system files, firmware or console keys. Saves live in `Emulators\3DS\AruanNEX\saves` |
 | GBA | AruanNEX | Nothing — no BIOS dump is needed. Saves (SRAM, Flash, EEPROM) live in `Emulators\GBA\AruanNEX\saves` and are detected automatically; a `.sav` file next to the ROM under the same name is imported on the first launch. The cartridge clock (e.g. Pokémon Ruby / Sapphire) follows your PC's local time |
 | GENESIS | AruanGEN | Nothing — Mega Drive / Genesis cartridges (`.md`, `.gen`, `.bin`, `.smd`, plain or zipped) run as-is. Battery saves (SRAM, EEPROM) live in `Emulators\GENESIS\AruanGEN\saves`; a `.srm` (or `.sav`) file next to the ROM under the same name is imported on the first launch. 32X games belong in the Sega 32X section; SG-1000 games and `.7z` archives launch through RetroArch |
+| DC | AruanGEN | Nothing — no BIOS or flash dump. Optionally, the console's own BIOS (`dc_boot.bin`, 2 MiB, and `dc_flash.bin`, 128 KiB, any case) dropped in `Emulators\DC\AruanGEN\bios` makes **Real BIOS** available in the BIOS selector on the AruanGEN row (experimental: it shows the console's start-up and menu, keeps its date and settings between runs and checks the disc — discs of any region are accepted (region-free) — but games started from it don't reach play yet; Built-in stays the default, and missing or invalid files fall back to it with a note). The console's clock follows your PC's local time. **Language**: the selector next to the BIOS picks the system language games use (Default = English with the built-in start-up, the BIOS's own setting with Real BIOS; or Japanese, English, German, French, Spanish, Italian); it applies at the next launch. The BIOS's settings are written to a copy (`Emulators\DC\AruanGEN\saves\dc_flash.bin`), never to your file. Discs as GDI sets (launch the `.gdi` file; its track files sit next to it) or DiscJuggler `.cdi` images. `.chd`, `.cue` and `.iso` discs launch through Flycast. Drawn on the graphics card (software renderer as the fallback). The Visual Memory in port A is saved per game in `Emulators\DC\AruanGEN\saves` (`<product number>.vmu`, shared by every disc of a multi-disc game). The SH-4 runs through a recompiler, and higher internal resolutions (up to 4x) cost about the same as 1x. Known gaps: Legacy of Kain: Soul Reaver doesn't run (pin Flycast for it); no disc swap yet (multi-disc games: launch the next disc, the VMU carries over); the sound chip's effect DSP (reverb) and filter envelope are not emulated |
 | 32X | AruanGEN | Nothing — 32X cartridges (`.32x`, `.bin` with a 32X header, plain or zipped) boot with AruanGEN's own start-up code; no BIOS is needed. Optionally, Sega's three boot ROMs (`32X_G_BIOS.BIN`, `32X_M_BIOS.BIN`, `32X_S_BIOS.BIN`, any case) dropped in `Emulators\32X\AruanGEN\bios` make **Real BIOS** available in the BIOS selector on the AruanGEN row (Built-in stays the default; if the files go missing the built-in start-up is used). Battery saves live in `Emulators\32X\AruanGEN\saves`; a `.srm` (or `.sav`) file next to the ROM under the same name is imported on the first launch. `.7z` archives launch through RetroArch |
 
 **SNES coprocessor firmware.** A few SNES cartridge chips contain a program ROM of their own.
@@ -152,7 +154,8 @@ Cartridge dumps that already carry the firmware appended after the game data wor
 separate file. SuperFX, SA-1, S-DD1, SPC7110, OBC1 and S-RTC games need no firmware.
 
 In-game keys for the built-in cores: `F5` save state, `F7` load state, `F6` next slot,
-`F9` debug dump (written to `%TEMP%`), `Ctrl+R` reset (NES / SNES / N64 / GBA / Genesis / 32X).
+`F9` debug dump (written to `%TEMP%`), `Ctrl+R` reset (NES / SNES / N64 / GBA / Genesis / 32X /
+Dreamcast).
 Right-click the game picture in any section for its options, including **Shader** to switch the
 capture shader while playing.
 
@@ -166,6 +169,16 @@ move. A 6-button pad is plugged in by default; right-click the game → **Contro
 3-button pad for the few early games that misread the extra buttons, and **Region** runs the game
 as an NTSC-U, NTSC-J or PAL console (Auto follows the cartridge header). Both choices are kept per
 game.
+
+Dreamcast controls: `Z` / `X` / `A` / `S` (or the gamepad's South / East / West / North
+buttons) = A / B / X / Y, `Q` / `W` (or either left / right shoulder button) = the left / right
+trigger, `Enter` = Start; the arrow keys move both the d-pad and the analog stick, the gamepad's
+d-pad is the d-pad and its left stick the analog stick. Right-click the game → **Internal
+Resolution** (Auto, 1x-4x; also in the Rendering panel) sets how sharp the graphics card draws;
+Auto picks the highest scale the load allows. For a game on several discs, right-click → **Disc**
+puts another disc of the set in the drive (the discs are found next to the running one by their
+names); a game that quits to the console's menu restarts from its disc, and what games store in
+the console's settings memory is kept between sessions.
 
 N64 controls: the arrow keys or the gamepad's left stick move the analog stick; `Z` / `A` = A / B,
 `E` (or the left trigger) = Z, `Q` / `W` = L / R, `Enter` = Start, `I` `J` `K` `L` or the right
