@@ -1017,6 +1017,10 @@ struct Worker {
 impl Worker {
     /// Present the VI's output at 4:3.
     fn publish(&self, emu: &N64, scratch: &mut Vec<u8>) {
+        if let Some((buffer, w, h)) = emu.display_buffer() {
+            self.frames.lock().unwrap_or_else(|p| p.into_inner()).publish_direct(buffer, w, h);
+            return;
+        }
         let (px, w, h) = emu.framebuffer();
         psx::publish_frame(&self.frames, &self.render, px, w, h, scratch, 4.0 / 3.0);
     }

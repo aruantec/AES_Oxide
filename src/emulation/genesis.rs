@@ -159,10 +159,11 @@ pub fn resolve_32x_bios(want_real: bool, dir: Option<&Path>) -> (Option<Bios32x>
     }
 }
 
-/// The console a session runs: the Mega Drive alone, or with the 32X.
+/// The console a session runs: the Mega Drive alone, with the 32X or with the Sega CD.
 pub enum Machine {
     Md(MegaDrive),
     Mars(Mars),
+    Cd(aruangen::scd::SegaCd),
 }
 
 /// Forward a call to whichever console is running.
@@ -171,6 +172,7 @@ macro_rules! each {
         match $m {
             Machine::Md($e) => $body,
             Machine::Mars($e) => $body,
+            Machine::Cd($e) => $body,
         }
     };
 }
@@ -282,6 +284,10 @@ pub fn pad_inputs(bits: u16) -> Inputs {
 /// must never touch the user's saves).
 fn save_root(mars: bool) -> Option<PathBuf> {
     let section = if mars { "32X" } else { "GENESIS" };
+    section_save_root(section)
+}
+
+fn section_save_root(section: &str) -> Option<PathBuf> {
     if cfg!(test) {
         return Some(std::env::temp_dir().join(format!(
             "aes-{}-test-saves-{}",
@@ -335,7 +341,7 @@ fn write_dump(emu: &Machine, game: &Path) -> std::io::Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let dir = std::env::temp_dir()
-        .join(if emu.is_32x() { "aes_32x_dumps" } else { "aes_md_dumps" })
+        .join(if matches!(emu, Machine::Cd(_)) { "aes_segacd_dumps" } else if emu.is_32x() { "aes_32x_dumps" } else { "aes_md_dumps" })
         .join(format!("{stem}_{secs}"));
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("core.state"), emu.save_state())?;
@@ -412,6 +418,10 @@ impl Session {
         Self::start_machine(game, Machine::Mars(load_32x(game, bios)?), note)
     }
 
+    pub fn start_cd(game: &Path) -> Result<Self, String> {
+        Self::start_machine(game, Machine::Cd(aruangen::scd::SegaCd::load(game)?), None)
+    }
+
     fn start_machine(game: &Path, mut emu: Machine, note: Option<String>) -> Result<Self, String> {
         let mars = emu.is_32x();
         let auto_region = emu.region();
@@ -459,7 +469,7 @@ impl Session {
                 reset_req: reset_req.clone(),
             };
             std::thread::Builder::new()
-                .name(if mars { "aes-32x" } else { "aes-md" }.into())
+                .name(if matches!(emu, Machine::Cd(_)) { "aes-segacd" } else if mars { "aes-32x" } else { "aes-md" }.into())
                 .spawn(move || run(emu, w))
                 .map_err(|e| format!("AruanGEN worker spawn failed: {e}"))?
         };
@@ -739,13 +749,19 @@ fn flush_battery(emu: &Machine, path: Option<&PathBuf>, last: &mut Option<Vec<u8
 /// region's refresh rate (59.92 / 49.70 Hz), audio ~100ms ahead of
 /// wallclock like the other cores.
 fn run(mut emu: Machine, w: Worker) {
-    let save_file = save_path(&w.game, emu.is_32x());
+    let save_file = if let Machine::Cd(cd) = &emu {
+        let stem = w.game.file_stem().unwrap_or_default().to_string_lossy();
+        section_save_root("SEGACD").map(|dir| dir.join(format!("{stem}-{:08x}.brm", cd.disc_id())))
+    } else {
+        save_path(&w.game, emu.is_32x())
+    };
     let mut saved: Option<Vec<u8>> = None;
     match save_file.as_ref().and_then(|p| std::fs::read(p).ok()) {
         Some(bytes) => {
             emu.set_nvram(&bytes);
             saved = Some(bytes);
         }
+        None if matches!(emu, Machine::Cd(_)) => {}
         None => {
             if let Some(bytes) = sibling_save(&w.game).and_then(|p| std::fs::read(p).ok()) {
                 emu.set_nvram(&bytes);
@@ -1140,15 +1156,29 @@ mod tests {
         let game = std::env::var("AES_32X_GAME")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("F:/Gaming/Games/Consoles/Sega/32X/Doom.zip"));
+        check_expansion_session(game, false);
+    }
+
+    #[test]
+    #[ignore]
+    fn session_runs_a_real_sega_cd_game_without_bios() {
+        let game = std::env::var("AES_SCD_GAME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("F:/Gaming/Games/Consoles/Sega/Sega CD/Sonic the Hedgehog CD.chd"));
+        check_expansion_session(game, true);
+    }
+
+    fn check_expansion_session(game: PathBuf, cd: bool) {
         if !game.exists() {
             eprintln!("skipped: {} not found", game.display());
             return;
         }
-        let dir = std::env::temp_dir().join(format!("aes_32x_run_{}", std::process::id()));
+        let system = if cd { "segacd" } else { "32x" };
+        let dir = std::env::temp_dir().join(format!("aes_{system}_run_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let copy = dir.join(game.file_name().unwrap());
         std::fs::copy(&game, &copy).unwrap();
-        let s = Session::start_32x(&copy, false).unwrap();
+        let s = if cd { Session::start_cd(&copy) } else { Session::start_32x(&copy, false) }.unwrap();
         assert!(s.take_state_msg().is_none(), "built-in boot: no note");
         let t = Instant::now();
         while s.audio_heard() == 0 && t.elapsed() < Duration::from_secs(20) {
@@ -1163,7 +1193,7 @@ mod tests {
         {
             let f = s.frames().lock().unwrap();
             assert!(f.seq >= 900, "frames are published");
-            assert!(f.w == 320 && matches!(f.h, 224 | 240), "{}x{}", f.w, f.h);
+            assert!((f.w == 320 || (cd && f.w == 256)) && matches!(f.h, 224 | 240), "{}x{}", f.w, f.h);
             assert!((f.aspect - 4.0 / 3.0).abs() < 1e-6);
         }
         s.set_paused(true);
@@ -1182,13 +1212,18 @@ mod tests {
         let msg = wait_msg(&s);
         assert!(msg.contains("saved"), "{msg}");
         let bytes = std::fs::read(psx::state_path(&copy, 9)).unwrap();
-        let mut probe = load_32x(&copy, None).unwrap();
+        let mut probe = if cd {
+            Machine::Cd(aruangen::scd::SegaCd::load(&copy).unwrap())
+        } else {
+            Machine::Mars(load_32x(&copy, None).unwrap())
+        };
         probe.load_state(psx::unpack_state(&bytes).1).unwrap();
         let (px, _, _) = probe.framebuffer();
         assert!(px.iter().any(|&p| p != px[0]), "the state holds a real picture");
         s.request_state(StateReq::Load(9));
         let msg = wait_msg(&s);
         assert!(msg.contains("loaded"), "{msg}");
+        drop(probe);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

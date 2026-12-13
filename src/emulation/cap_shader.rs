@@ -255,6 +255,7 @@ pub struct CaptureShader {
     uniforms: wgpu::Buffer,
     /// The capture frame on the GPU + its bind group (rebuilt whenever
     /// the texture is recreated on a frame-size change).
+    unpack: Option<wgpu::ComputePipeline>,
     frame: Option<FrameTex>,
     /// seq of the last uploaded frame — write_texture only on change.
     frame_seq: u64,
@@ -398,6 +399,7 @@ impl CaptureShader {
             sampler,
             vs,
             uniforms,
+            unpack: None,
             frame: None,
             frame_seq: u64::MAX,
             pipelines: BTreeMap::new(),
@@ -527,6 +529,32 @@ impl CaptureShader {
             return;
         }
         self.frame_seq = seq;
+        self.ensure_frame(w, h);
+        let frame = self.frame.as_ref().unwrap();
+        // Rows are top-down — v=0 in `vTex` maps to the top row, which
+        // is also where `painter.image` puts uv.y=0, so no flip.
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &frame._tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * w),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    fn ensure_frame(&mut self, w: u32, h: u32) {
         let size = [w, h];
         if self.frame.as_ref().map(|f| f.size) != Some(size) {
             let tex = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -540,7 +568,8 @@ impl CaptureShader {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let view = tex.create_view(&Default::default());
@@ -568,28 +597,52 @@ impl CaptureShader {
                 size,
             });
         }
-        let frame = self.frame.as_ref().unwrap();
-        // Rows are top-down — v=0 in `vTex` maps to the top row, which
-        // is also where `painter.image` puts uv.y=0, so no flip.
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &frame._tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * w),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+    }
+
+    pub fn frame_binding(&self) -> Option<wgpu::BindGroup> {
+        Some(self.frame.as_ref()?.bind_group.clone())
+    }
+
+    pub fn display_buffer(&mut self, buffer: &wgpu::Buffer, w: u32, h: u32) {
+        self.ensure_frame(w, h);
+        self.frame_seq = 0;
+        let pipeline = self.unpack.get_or_insert_with(|| {
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("display unpack"),
+                source: wgpu::ShaderSource::Wgsl(r#"
+                    @group(0) @binding(0) var<storage, read> pixels: array<u32>;
+                    @group(0) @binding(1) var image: texture_storage_2d<rgba8unorm, write>;
+                    @compute @workgroup_size(8, 8)
+                    fn main(@builtin(global_invocation_id) id: vec3u) {
+                        let size = textureDimensions(image);
+                        if any(id.xy >= size) { return; }
+                        let p = pixels[id.y * size.x + id.x];
+                        textureStore(image, id.xy, unpack4x8unorm(p | 0xff000000u).bgra);
+                    }
+                "#.into()),
+            });
+            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("display unpack"), layout: None, module: &module,
+                entry_point: Some("main"), compilation_options: Default::default(), cache: None,
+            })
+        });
+        let view = self.frame.as_ref().unwrap()._tex.create_view(&Default::default());
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("display unpack"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        self.queue.submit([enc.finish()]);
     }
 
     /// A paint callback drawing `dest` through the named shader, or
@@ -1108,7 +1161,7 @@ mod tests {
 
     /// Minimal spin block_on — wgpu's request_adapter/request_device
     /// resolve on re-poll; a noop waker + busy poll is enough here.
-    fn block_on<F: std::future::Future>(mut fut: F) -> F::Output {
+    pub(super) fn block_on<F: std::future::Future>(mut fut: F) -> F::Output {
         use std::task::*;
         fn clone(_: *const ()) -> RawWaker {
             RawWaker::new(std::ptr::null(), &VTABLE)
@@ -1731,3 +1784,7 @@ mod tests {
         assert_eq!(cb.values.uv_scale, [0.5, 0.5]);
     }
 }
+
+#[cfg(test)]
+#[path = "display_bench.rs"]
+mod display_bench;

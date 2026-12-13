@@ -693,6 +693,7 @@ fn flush_cart(emu: &mut Saturn, path: Option<&PathBuf>) {
 /// A picture on its way to the view: the GPU's buffer (shared, not
 /// copied: 1408 x 960 at 4x) or a copy of the software one.
 enum Pic {
+    Direct(Arc<eframe::wgpu::Buffer>),
     Shared(Arc<Vec<u32>>),
     Own(Vec<u32>),
 }
@@ -700,6 +701,7 @@ enum Pic {
 impl Pic {
     fn px(&self) -> &[u32] {
         match self {
+            Pic::Direct(_) => unreachable!(),
             Pic::Shared(v) => v,
             Pic::Own(v) => v,
         }
@@ -739,7 +741,11 @@ impl Publisher {
                             g = mb.1.wait(g).unwrap_or_else(|p| p.into_inner());
                         }
                     };
-                    // The Saturn's TV picture is 4:3 whatever its size.
+                    if let Pic::Direct(buffer) = px {
+                        frames.lock().unwrap_or_else(|p| p.into_inner()).publish_direct(buffer, w, h);
+                        gpu.arrived.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     psx::publish_frame(&frames, &render, &px.px()[..w * h], w, h, &mut scratch, 4.0 / 3.0);
                     gpu.arrived.fetch_add(1, Ordering::Relaxed);
                     if let Pic::Own(v) = px {
@@ -752,9 +758,12 @@ impl Publisher {
     }
 
     fn send(&self, emu: &Saturn) {
-        if let Some((px, w, h)) = emu.framebuffer_shared() {
+        if let Some((px, w, h)) = emu.display_buffer()
+            .map(|(buf, w, h)| (Pic::Direct(buf), w, h))
+            .or_else(|| emu.framebuffer_shared().map(|(p, w, h)| (Pic::Shared(p), w, h)))
+        {
             let mut g = self.mailbox.0.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((Pic::Own(v), _, _)) = g.0.replace((Pic::Shared(px), w, h)) {
+            if let Some((Pic::Own(v), _, _)) = g.0.replace((px, w, h)) {
                 g.1 = v;
             }
             drop(g);
@@ -976,7 +985,8 @@ fn run(mut emu: Saturn, w: Worker) {
         let mut slept = Duration::ZERO;
         if booting {
             emu.refresh_picture();
-            booting = emu.frame_count() < 600 && silent_boot_frame(emu.framebuffer().0, heard, keys);
+            booting = emu.frame_count() < 600 && heard == 0 && keys == 0
+                && silent_boot_frame(emu.framebuffer().0, heard, keys);
             #[cfg(test)]
             if !booting {
                 eprintln!("Saturn boot pacing resumed at frame {} after {:?}", emu.frame_count(), started.elapsed());

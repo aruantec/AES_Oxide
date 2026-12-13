@@ -349,6 +349,17 @@ fn main() -> eframe::Result<()> {
     if cfg!(windows) {
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(cn) = &mut wgpu_options.wgpu_setup {
             cn.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+            let descriptor = cn.device_descriptor.clone();
+            cn.device_descriptor = std::sync::Arc::new(move |adapter| {
+                let mut desc = descriptor(adapter);
+                let limits = adapter.limits();
+                desc.required_limits.max_buffer_size = limits.max_buffer_size.min(1 << 30);
+                desc.required_limits.max_storage_buffer_binding_size =
+                    limits.max_storage_buffer_binding_size.min(1 << 30);
+                desc.required_limits.max_storage_buffers_per_shader_stage =
+                    limits.max_storage_buffers_per_shader_stage;
+                desc
+            });
         }
     }
 
@@ -397,6 +408,13 @@ fn main() -> eframe::Result<()> {
             boot_mark("creation ctx (window+wgpu device ready)");
             if let Some(rs) = &cc.wgpu_render_state {
                 let i = rs.adapter.get_info();
+                #[cfg(windows)]
+                if std::env::var("AES_DIRECT_GPU").as_deref() != Ok("0")
+                    && i.device_type != eframe::wgpu::DeviceType::Cpu
+                {
+                    aruangen::present::install(&rs.adapter, &rs.device, &rs.queue);
+                    aruannex::present::install(&rs.adapter, &rs.device, &rs.queue);
+                }
                 boot_mark(&format!(
                     "wgpu adapter: {} backend={:?} type={:?}",
                     i.name, i.backend, i.device_type

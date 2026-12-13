@@ -103,6 +103,7 @@ const GENESIS_SECTION: &str = "GENESIS";
 /// Sega 32X — RetroArch only for now (`Emulators/32X/Libretro`). A
 /// built-in core joins the card through `embedded_handler`.
 const SEGA32X_SECTION: &str = "32X";
+const SEGA_CD_SECTION: &str = "SEGACD";
 const SNES_SECTION: &str = "SNES";
 const GBA_SECTION: &str = "GBA";
 const PSP_SECTION: &str = "PSP";
@@ -135,6 +136,7 @@ fn selected_core<'a>(
         libretro::Section::Nes => &mut cfg.selected_nes_core,
         libretro::Section::Genesis => &mut cfg.selected_genesis_core,
         libretro::Section::Sega32x => &mut cfg.selected_32x_core,
+        libretro::Section::SegaCd => &mut cfg.selected_sega_cd_core,
         libretro::Section::Snes => &mut cfg.selected_snes_core,
         libretro::Section::Gba => &mut cfg.selected_gba_core,
         libretro::Section::Psp => &mut cfg.selected_psp_core,
@@ -152,6 +154,7 @@ fn selected_core_id<'a>(cfg: &'a settings::Emulation, section: libretro::Section
         libretro::Section::Nes => cfg.selected_nes_core.as_str(),
         libretro::Section::Genesis => cfg.selected_genesis_core.as_str(),
         libretro::Section::Sega32x => cfg.selected_32x_core.as_str(),
+        libretro::Section::SegaCd => cfg.selected_sega_cd_core.as_str(),
         libretro::Section::Snes => cfg.selected_snes_core.as_str(),
         libretro::Section::Gba => cfg.selected_gba_core.as_str(),
         libretro::Section::Psp => cfg.selected_psp_core.as_str(),
@@ -283,6 +286,7 @@ fn handler_spec(section_key: &str) -> Option<HandlerSpec> {
         NES_SECTION => retroarch_spec(NES_SECTION),
         GENESIS_SECTION => retroarch_spec(GENESIS_SECTION),
         SEGA32X_SECTION => retroarch_spec(SEGA32X_SECTION),
+        SEGA_CD_SECTION => retroarch_spec(SEGA_CD_SECTION),
         SNES_SECTION => retroarch_spec(SNES_SECTION),
         GBA_SECTION => retroarch_spec(GBA_SECTION),
         PSP_SECTION => retroarch_spec(PSP_SECTION),
@@ -394,7 +398,7 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
         FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
         NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION | THREE_DS_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
-        GENESIS_SECTION | SEGA32X_SECTION | DC_SECTION | SATURN_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
+        GENESIS_SECTION | SEGA32X_SECTION | SEGA_CD_SECTION | DC_SECTION | SATURN_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
         _ => None,
     }
 }
@@ -800,6 +804,7 @@ fn section_patterns(key: &str) -> &'static [&'static str] {
         // Plain .bin belongs to Genesis; the folder scan still claims a
         // .bin whose header is a 32X one (`scan_claims_by_header`).
         "32X" => &["32x", "zip", "7z"],
+        "SEGACD" => &["chd", "cue", "iso"],
         "3DS" => &["3ds", "3dsx", "cci", "cxi", "cia"],
         "WII" => &["iso", "wbfs", "wad"],
         "WIIU" => &["wud", "wux", "wua", "rpx"],
@@ -962,6 +967,7 @@ const CONSOLES: &[(&str, &str, &str)] = &[
     ("GCN", "Nintendo GameCube", "GC"),
     ("GENESIS", "Sega Genesis", "Genesis"),
     ("32X", "Sega 32X", "32X"),
+    ("SEGACD", "Sega CD", "SegaCD"),
     ("N64", "Nintendo 64", "N64"),
     ("NES", "Nintendo Entertainment System", "NES"),
     ("PS2", "PlayStation 2", "PS2"),
@@ -994,6 +1000,7 @@ const ART: &[(&str, &[u8])] = &[
     ("GC", include_bytes!("../../assets/consoles/GC.png")),
     ("Genesis", include_bytes!("../../assets/consoles/Genesis.png")),
     ("32X", include_bytes!("../../assets/consoles/32X.png")),
+    ("SegaCD", include_bytes!("../../assets/consoles/SegaCD.png")),
     ("N64", include_bytes!("../../assets/consoles/N64.png")),
     ("NES", include_bytes!("../../assets/consoles/NES.png")),
     ("PS2", include_bytes!("../../assets/consoles/PS2.png")),
@@ -1372,6 +1379,7 @@ pub struct EmuView {
     gpu_err: Option<String>,
     /// Last CPU frame-slot seq consumed — separate from `frame_seq`,
     /// which tracks the GPU ring on the zero-copy path.
+    direct_size: Option<(usize, usize)>,
     slot_seq: u64,
     /// "Reboot" context-menu request — relaunches the running game at
     /// the view level where `cfg` is in scope.
@@ -1437,6 +1445,7 @@ impl EmuView {
         self.frame_aspect = 0.0;
         self.psx_frame = None;
         self.psx_hw = None;
+        self.direct_size = None;
         self.frame_tex = None;
         self.frame_buf = Vec::new();
     }
@@ -1549,6 +1558,7 @@ impl EmuView {
             psx_frame: None,
             gpu_failed_gen: 0,
             gpu_err: None,
+            direct_size: None,
             slot_seq: 0,
             reboot: false,
             close_req: false,
@@ -2045,6 +2055,7 @@ impl EmuView {
             let md = handler.as_deref() == Some(ARUANGEN_HANDLER);
             // AruanGEN: the 32X section runs the Mega Drive + 32X.
             let mars = md && self.loaded_key.as_deref() == Some(SEGA32X_SECTION);
+            let sega_cd = md && self.loaded_key.as_deref() == Some(SEGA_CD_SECTION);
             let mars_bios = cfg.sega32x_real_bios;
             let dc_bios = cfg.dc_real_bios;
             let dc_lang = cfg.dc_language;
@@ -2077,6 +2088,8 @@ impl EmuView {
                     dc::Session::start_lang(&g, dc_bios, dc_lang).map(Session::Dc)
                 } else if mars {
                     genesis::Session::start_32x(&g, mars_bios).map(Session::Md)
+                } else if sega_cd {
+                    genesis::Session::start_cd(&g).map(Session::Md)
                 } else if md {
                     genesis::Session::start(&g).map(Session::Md)
                 } else if n64 {
@@ -2544,6 +2557,7 @@ pub fn view(
             .and_then(Session::psx)
             .is_some_and(|p| p.hw_active())
         {
+            emu.direct_size = None;
             emu.frame_tex = None;
         }
         emu.session = None;
@@ -2578,6 +2592,7 @@ pub fn view(
     }
     // The fade finished — drop the stale frame texture + ring.
     if emu.session.is_none() && emu.cap_t <= 0.0 {
+        emu.direct_size = None;
         emu.frame_tex = None;
         // The PSX scaled target is up to 8192x4096 RGBA — don't hold
         // it (or the old game's VRAM) while no session runs.
@@ -3393,6 +3408,7 @@ pub fn view(
                     .gpu_cap
                     .as_ref()
                     .map(|g| g.size[0] as u32)
+                    .or_else(|| emu.direct_size.map(|(w, _)| w as u32))
                     .or_else(|| emu.frame_tex.as_ref().map(|t| t.size()[0] as u32))
                     .unwrap_or(0);
                 if let Some(session) = &emu.session {
@@ -5900,6 +5916,8 @@ fn draw_session(
         // the shared allocation) so the zero-copy path fades too.
         let (fw, fh) = if let Some(g) = &emu.gpu_cap {
             (g.size[0] as usize, g.size[1] as usize)
+        } else if let Some(size) = emu.direct_size {
+            size
         } else if let Some(t) = &emu.frame_tex {
             (t.size()[0], t.size()[1])
         } else {
@@ -5958,6 +5976,11 @@ fn draw_session(
                         adjust,
                     )
                 })
+            }).or_else(|| {
+                let (w, h) = emu.direct_size?;
+                let cs = emu.cap_shader.as_mut()?;
+                cs.callback_gpu(&emu.render.shader, dest, uv, alpha, [w as u32, h as u32],
+                    seq as f32, ui.ctx().pixels_per_point(), cs.frame_binding()?, None, adjust)
             });
         match cb {
             Some(cb) => {
@@ -6053,12 +6076,27 @@ fn draw_session(
             // buffer back so the capture thread's scratch<->slot
             // ping-pong stays allocation-free.
             let mut slot = session.frames().lock().unwrap_or_else(|p| p.into_inner());
-            if slot.seq != emu.slot_seq
+            if slot.seq != emu.slot_seq && let Some(buffer) = slot.direct.clone()
+                && let Some(cs) = &mut emu.cap_shader
+            {
+                let (w, h, seq) = (slot.w, slot.h, slot.seq);
+                emu.frame_aspect = slot.aspect;
+                drop(slot);
+                cs.display_buffer(&buffer, w as u32, h as u32);
+                emu.direct_size = Some((w, h));
+                emu.slot_seq = seq;
+                new_seq = Some(seq);
+                if pillar_active && emu.fx.pillar_lock.is_some() {
+                    fx_pillar_detect(&mut emu.fx, &[], w, h);
+                }
+            } else if slot.seq != emu.slot_seq
+                && slot.direct.is_none()
                 && slot.w > 0
                 && slot.h > 0
                 && slot.rgba.len() == slot.w * slot.h * 4
             {
                 let (w, h) = (slot.w, slot.h);
+                emu.direct_size = None;
                 std::mem::swap(&mut slot.rgba, &mut emu.frame_buf);
                 let seq = slot.seq;
                 emu.frame_aspect = slot.aspect;
@@ -6145,7 +6183,7 @@ fn draw_session(
     } else if let Some(g) = &emu.gpu_cap {
         Some((g.size[0] as usize, g.size[1] as usize))
     } else {
-        emu.frame_tex.as_ref().map(|t| (t.size()[0], t.size()[1]))
+        emu.direct_size.or_else(|| emu.frame_tex.as_ref().map(|t| (t.size()[0], t.size()[1])))
     };
     let mut dbg_want_dt = None;
     if let Some((fw, fh)) = frame_dims {
@@ -6325,11 +6363,17 @@ fn draw_session(
                 let shader = if sat_filter || (session.dc().is_some() && emu.render.dc_smooth) {
                     // Also upload on a paused toggle. Unchanged sequences
                     // are cheap and do not transfer the picture again.
-                    cs.upload_frame(seq, &emu.frame_buf, fw as u32, fh as u32);
+                    if emu.direct_size.is_none() {
+                        cs.upload_frame(seq, &emu.frame_buf, fw as u32, fh as u32);
+                    }
                     if sat_filter { cap_shader::SAT_SMOOTH } else { cap_shader::DC_SMOOTH }
                 } else {
                     &emu.render.shader
                 };
+                if emu.direct_size.is_some() {
+                    return cs.callback_gpu(shader, dest, uv, alpha, [fw as u32, fh as u32],
+                        seq as f32, ui.ctx().pixels_per_point(), cs.frame_binding()?, None, adjust);
+                }
                 cs.callback(
                     shader,
                     dest,
@@ -7547,6 +7591,8 @@ pub fn settings_tab(
                                 "Runs SNES games in-process. As the unpinned default, coprocessor carts it can't run yet launch through RetroArch."
                             } else if ehandler == ARUANGEN_HANDLER && key == DC_SECTION {
                                 "Runs Dreamcast GDI / CDI discs and supported Atomiswave / NAOMI cartridge ZIPs in-process. Hardware is detected automatically. Arcade games use the D-pad or left stick. Insert a coin with Select (Backspace or 5 on the keyboard), then press Start. Start pauses and resumes during play. Keyboard 1 always sends Start to the game. No BIOS needed. As the unpinned default, discs it can't run launch through Flycast."
+                            } else if ehandler == ARUANGEN_HANDLER && key == SEGA_CD_SECTION {
+                                "Runs Sega CD / Mega-CD games in-process from CHD, CUE or ISO images. No BIOS required. Game compatibility varies."
                             } else if ehandler == ARUANGEN_HANDLER {
                                 "Runs Mega Drive / Genesis games in-process. As the unpinned default, 32X / SG-1000 games launch through RetroArch."
                             } else if ehandler == ARUANNEX_HANDLER {
@@ -9229,6 +9275,17 @@ mod tests {
         assert_eq!(fill_target(0, pic, view, false), 1.0, "other cores still snap");
         assert_eq!(fill_target(0, pic, view, true), 0.0);
         assert_eq!(fill_target(1, pic, view, true), 1.0, "an explicit fill still fills");
+    }
+
+    #[test]
+    fn sega_cd_has_its_own_handler_card_and_library_art() {
+        let key = SEGA_CD_SECTION;
+        assert!(CONSOLES.contains(&(key, "Sega CD", "SegaCD")));
+        assert!(ART.iter().any(|(name, data)| *name == "SegaCD" && data.starts_with(b"\x89PNG")));
+        assert_eq!(fallback_handler(key), Some(ARUANGEN_HANDLER));
+        assert_eq!(card_body_h(key), 228.0 + 104.0);
+        assert!(section_patterns(key).contains(&"chd"));
+        assert_eq!(libretro::Section::from_key(key), Some(libretro::Section::SegaCd));
     }
 
     /// Sega 32X: its own section beside Genesis with its art, the built-in

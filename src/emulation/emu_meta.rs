@@ -3529,6 +3529,7 @@ fn libretro_folder(section_key: &str) -> Option<&'static str> {
         "DC" => "Sega - Dreamcast",
         "GENESIS" => "Sega - Mega Drive - Genesis",
         "32X" => "Sega - 32X",
+        "SEGACD" => "Sega - Mega-CD - Sega CD",
         "SATURN" => "Sega - Saturn",
         "XBOX" => "Microsoft - Xbox",
         "X360" => "Microsoft - Xbox 360",

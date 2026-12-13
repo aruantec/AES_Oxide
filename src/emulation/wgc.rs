@@ -62,6 +62,7 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 /// to avoid re-uploading a stale frame.
 #[derive(Default)]
 pub struct FrameSlot {
+    pub direct: Option<std::sync::Arc<eframe::wgpu::Buffer>>,
     pub w: usize,
     pub h: usize,
     pub rgba: Vec<u8>,
@@ -95,6 +96,16 @@ pub struct RenderShared {
     /// live and nothing else needs pixels on the CPU (pillarbox
     /// detection reads the frame buffer).
     pub want_cpu: AtomicBool,
+}
+
+impl FrameSlot {
+    pub fn publish_direct(&mut self, buffer: std::sync::Arc<eframe::wgpu::Buffer>, w: usize, h: usize) {
+        self.direct = Some(buffer);
+        self.w = w;
+        self.h = h;
+        self.aspect = 4.0 / 3.0;
+        self.seq += 1;
+    }
 }
 
 impl Default for RenderShared {

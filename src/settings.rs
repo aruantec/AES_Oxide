@@ -504,6 +504,7 @@ pub struct Emulation {
     pub selected_genesis_core: String,
     /// Same for the Sega 32X section — `Emulators/32X/Libretro`.
     pub selected_32x_core: String,
+    pub selected_sega_cd_core: String,
     /// The built-in 32X core boots with Sega's boot ROMs from
     /// `Emulators/32X/AruanGEN/bios` instead of its own start-up. Off by
     /// default — no BIOS is needed; missing files fall back at launch.
@@ -775,6 +776,7 @@ impl Default for Emulation {
             selected_nes_core: String::new(),
             selected_genesis_core: String::new(),
             selected_32x_core: String::new(),
+            selected_sega_cd_core: String::new(),
             sega32x_real_bios: false,
             dc_real_bios: false,
             saturn_real_bios: false,

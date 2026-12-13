@@ -27,6 +27,7 @@ pub enum Section {
     Nes,
     Genesis,
     Sega32x,
+    SegaCd,
     Snes,
     Gba,
     Psp,
@@ -46,6 +47,7 @@ impl Section {
             "NES" => Some(Self::Nes),
             "GENESIS" => Some(Self::Genesis),
             "32X" => Some(Self::Sega32x),
+            "SEGACD" => Some(Self::SegaCd),
             "SNES" => Some(Self::Snes),
             "GBA" => Some(Self::Gba),
             "PSP" => Some(Self::Psp),
@@ -69,6 +71,7 @@ impl Section {
             Self::Nes => "NES",
             Self::Genesis => "GENESIS",
             Self::Sega32x => "32X",
+            Self::SegaCd => "SEGACD",
             Self::Snes => "SNES",
             Self::Gba => "GBA",
             Self::Psp => "PSP",
@@ -85,6 +88,7 @@ impl Section {
             Self::Nes => "nes_cores.json",
             Self::Genesis => "genesis_cores.json",
             Self::Sega32x => "32x_cores.json",
+            Self::SegaCd => "segacd_cores.json",
             Self::Snes => "snes_cores.json",
             Self::Gba => "gba_cores.json",
             Self::Psp => "psp_cores.json",
@@ -101,6 +105,7 @@ impl Section {
             Self::Nes => "NES",
             Self::Genesis => "Genesis",
             Self::Sega32x => "32X",
+            Self::SegaCd => "Sega CD",
             Self::Snes => "SNES",
             Self::Gba => "GBA",
             Self::Psp => "PSP",
@@ -119,6 +124,15 @@ impl Section {
             Self::Nes => is_nes_info(fields),
             Self::Genesis => is_genesis_info(fields),
             Self::Sega32x => is_32x_info(fields),
+            Self::SegaCd => {
+                let cd = ["database", "systemname", "display_name"].iter()
+                    .filter_map(|k| fields.get(*k)).any(|s| {
+                        let name = s.to_ascii_lowercase().replace('-', " ");
+                        name.contains("sega cd") || name.contains("mega cd")
+                    });
+                cd && fields.get("supported_extensions").is_some_and(|ext|
+                    ext.split('|').any(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "cue" | "chd" | "iso")))
+            },
             Self::Snes => is_snes_info(fields),
             Self::Gba => is_gba_info(fields),
             Self::Psp => is_psp_info(fields),
@@ -135,6 +149,7 @@ impl Section {
     fn preferred_cores(self) -> &'static [&'static str] {
         match self {
             Self::Sega32x => &["picodrive_libretro"],
+            Self::SegaCd => &["genesis_plus_gx_libretro", "picodrive_libretro"],
             _ => &[],
         }
     }
@@ -1583,7 +1598,7 @@ mod tests {
         // same string — a mapping slip shows the wrong card's
         // progress or refreshes the wrong catalog.
         for key in [
-            "3DS", "N64", "NES", "GENESIS", "32X", "SNES", "GBA", "PSP", "SATURN", "FBN",
+            "3DS", "N64", "NES", "GENESIS", "32X", "SEGACD", "SNES", "GBA", "PSP", "SATURN", "FBN",
             "ARCADE",
         ] {
             let section = super::Section::from_key(key).unwrap();

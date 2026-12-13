@@ -1414,6 +1414,7 @@ pub(crate) fn publish_frame(
     let mut slot = frames.lock().unwrap_or_else(|p| p.into_inner());
     slot.w = w;
     slot.h = h;
+    slot.direct = None;
     slot.aspect = aspect;
     std::mem::swap(scratch, &mut slot.rgba);
     slot.seq += 1;

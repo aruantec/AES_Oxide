@@ -982,6 +982,7 @@ fn flush_vmu(emu: &Dreamcast, path: Option<&PathBuf>, last: &mut Option<Vec<u8>>
 /// internal-resolution render (shared, not copied: 2560 x 1920 at 4x),
 /// or a copy of a native one.
 enum Pic {
+    Direct(Arc<eframe::wgpu::Buffer>),
     Shared(Arc<Vec<u32>>),
     Own(Vec<u32>),
 }
@@ -989,6 +990,7 @@ enum Pic {
 impl Pic {
     fn px(&self) -> &[u32] {
         match self {
+            Pic::Direct(_) => unreachable!(),
             Pic::Shared(v) => v,
             Pic::Own(v) => v,
         }
@@ -1032,7 +1034,11 @@ impl Publisher {
                             g = mb.1.wait(g).unwrap_or_else(|p| p.into_inner());
                         }
                     };
-                    // The Dreamcast's TV picture is 4:3 whatever its size.
+                    if let Pic::Direct(buffer) = px {
+                        frames.lock().unwrap_or_else(|p| p.into_inner()).publish_direct(buffer, w, h);
+                        gpu.arrived.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     psx::publish_frame(
                         &frames,
                         &render,
@@ -1060,9 +1066,12 @@ impl Publisher {
 
     /// Hands the machine's picture over (replacing one still waiting).
     fn send(&self, emu: &Dreamcast) {
-        if let Some((px, w, h)) = emu.framebuffer_shared() {
+        if let Some((px, w, h)) = emu.display_buffer()
+            .map(|(buf, w, h)| (Pic::Direct(buf), w, h))
+            .or_else(|| emu.framebuffer_shared().map(|(p, w, h)| (Pic::Shared(p), w, h)))
+        {
             let mut g = self.mailbox.0.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((Pic::Own(v), _, _)) = g.0.replace((Pic::Shared(px), w, h)) {
+            if let Some((Pic::Own(v), _, _)) = g.0.replace((px, w, h)) {
                 g.1 = v;
             }
             drop(g);
