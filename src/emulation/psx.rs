@@ -264,6 +264,7 @@ pub(crate) struct Pace {
 /// shared ring so the draw stays on the CPU-mirror path (the frames
 /// are already CPU-side — a GPU round-trip buys nothing).
 pub struct Session {
+    pub(super) namco: bool,
     /// The launched game's path (title/status line, `.mcd` side).
     pub game: PathBuf,
     status: Arc<Mutex<Shared>>,
@@ -307,6 +308,7 @@ pub struct Session {
     /// gilrs gamepad state — pumped by the play view; hot-plug
     /// events become the bottom-left note.
     pub gamepad: Gamepad,
+    pub(super) panel: super::arcade_controls::Panel,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -340,6 +342,18 @@ impl Session {
             let _ = std::fs::create_dir_all(&d);
         }
 
+        Self::spawn(game, false, move || {
+            let mut emu = Emulator::new(bios);
+            emu.insert_disc(disc);
+            emu
+        })
+    }
+
+    pub(super) fn start_namco(game: &Path, roms: aruanarcade::namco::Roms) -> Result<Self, String> {
+        Self::spawn(game, true, move || aruanarcade::namco::boot(roms))
+    }
+
+    fn spawn(game: &Path, namco: bool, create: impl FnOnce() -> Emulator + Send + 'static) -> Result<Self, String> {
         let status = Arc::new(Mutex::new(Shared {
             status: xenia::Status::Resolving,
         }));
@@ -380,13 +394,14 @@ impl Session {
                 .name("aes-psx".into())
                 .spawn(move || {
                     run(
-                        g, disc, bios, status, frames, gpu, render, stop, paused, pad, turbo, hw,
+                        g, create(), status, frames, gpu, render, stop, paused, pad, turbo, hw,
                         kind, hw_scale, pgxp, state_req_w, state_msg_w,
                     )
                 })
                 .map_err(|e| format!("PSX worker spawn failed: {e}"))?
         };
         Ok(Self {
+            namco,
             game: game.to_path_buf(),
             status,
             frames,
@@ -406,6 +421,7 @@ impl Session {
             state_msg,
             quick_slot: std::sync::atomic::AtomicU8::new(1),
             gamepad: Gamepad::new(),
+            panel: Default::default(),
             worker: Some(worker),
         })
     }
@@ -549,6 +565,7 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn dummy(game: PathBuf) -> Self {
         Self {
+            namco: false,
             game,
             status: Arc::new(Mutex::new(Shared {
                 status: xenia::Status::Capturing,
@@ -570,6 +587,7 @@ impl Session {
             state_msg: Arc::new(Mutex::new(None)),
             quick_slot: std::sync::atomic::AtomicU8::new(1),
             gamepad: Gamepad::new(),
+            panel: Default::default(),
             worker: None,
         }
     }
@@ -814,6 +832,14 @@ impl Gamepad {
 
     /// `bits` without the left stick folded into the d-pad — for a core
     /// with a real analog stick (`sticks`).
+    pub(super) fn arcade_digital(&self, keyboard_pause: bool) -> u16 {
+        let pause = keyboard_pause || self.gilrs.as_ref().is_some_and(|g| {
+            g.gamepads().any(|(id, pad)| pad.is_pressed(gilrs::Button::RightThumb)
+                || self.unknown.contains(&(usize::from(id), 11)))
+        });
+        self.digital() | if pause { super::arcade_controls::PAUSE } else { 0 }
+    }
+
     pub fn digital(&self) -> u16 {
         self.collect(false)
     }
@@ -905,8 +931,7 @@ impl Gamepad {
 #[allow(clippy::too_many_arguments)]
 fn run(
     game: PathBuf,
-    disc: Disc,
-    bios: Vec<u8>,
+    mut emu: Emulator,
     status: Arc<Mutex<Shared>>,
     frames: Arc<Mutex<wgc::FrameSlot>>,
     gpu: Arc<wgc::GpuState>,
@@ -922,14 +947,13 @@ fn run(
     state_req: Arc<Mutex<Option<StateReq>>>,
     state_msg: Arc<Mutex<Option<String>>>,
 ) {
-    let mut emu = Emulator::new(bios);
-    emu.insert_disc(disc);
+    let arcade = emu.bus.expansion.is_some();
     // Slot-1 memory card lives next to the game as `<cue>.mcd` —
     // the same scheme the crate's own play frontend uses.
     let mut card_name = game.clone().into_os_string();
     card_name.push(".mcd");
     let card_path = PathBuf::from(card_name);
-    if let Ok(img) = std::fs::read(&card_path) {
+    if !arcade && let Ok(img) = std::fs::read(&card_path) {
         emu.bus.sio.set_card_image(0, &img);
     }
     let audio: AudioQueue = Arc::new(Mutex::new(VecDeque::with_capacity(16384)));
@@ -1015,7 +1039,13 @@ fn run(
         // PGXP is a data-flow flag — no surface rebuild, safe to
         // reapply every frame.
         emu.set_pgxp(pgxp.load(Ordering::Relaxed));
-        emu.set_pad(PadInput(!(pad.load(Ordering::Relaxed) as u16)));
+        let held = pad.load(Ordering::Relaxed) as u16;
+        if let Some(board) = &mut emu.bus.expansion {
+            let panel = super::cps::panel_inputs(held);
+            board.set_inputs(panel.p1, panel.system);
+        } else {
+            emu.set_pad(PadInput(!held));
+        }
         let rf_t = Instant::now();
         emu.run_frame();
         let work = rf_t.elapsed();
@@ -1126,11 +1156,11 @@ fn run(
             kind.store(0, Ordering::Release);
         }
         gpu.arrived.fetch_add(1, Ordering::Relaxed);
-        if emu.bus.sio.take_card_dirty(0) {
+        if !arcade && emu.bus.sio.take_card_dirty(0) {
             let _ = std::fs::write(&card_path, emu.bus.sio.card_image(0));
         }
     }
-    if emu.bus.sio.take_card_dirty(0) {
+    if !arcade && emu.bus.sio.take_card_dirty(0) {
         let _ = std::fs::write(&card_path, emu.bus.sio.card_image(0));
     }
     status.lock().unwrap_or_else(|p| p.into_inner()).status = xenia::Status::Exited;
@@ -1297,7 +1327,7 @@ fn write_atomic_parts(path: &Path, header: &[u8], bytes: &[u8]) -> std::io::Resu
 /// sprite each frame, so the stale target (palette/texture-looking
 /// garbage along the bottom) stayed until the intro movie.
 fn resync_op(vram: Arc<Vec<u16>>) -> HwOp {
-    HwOp::Resolve { x0: 0, y0: 0, x1: 1024, y1: 512, data: vram }
+    HwOp::Resolve { x0: 0, y0: 0, x1: 1024, y1: (vram.len() / 1024) as u16, data: vram }
 }
 
 /// Frames still to be written by the diagnostic dump (F9 requests a
@@ -1463,6 +1493,11 @@ pub(crate) fn rate_trim(fill: usize, target: f64) -> f64 {
 }
 
 pub(crate) fn start_audio(queue: AudioQueue, src_rate: f64) -> Option<cpal::Stream> {
+    start_buffered_audio(queue, src_rate, 0)
+}
+
+/// A nonzero prefill lets bursty producers build a reserve after underruns.
+pub(crate) fn start_buffered_audio(queue: AudioQueue, src_rate: f64, prefill: usize) -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let dev = cpal::default_host().default_output_device()?;
     let cfg = dev.default_output_config().ok()?;
@@ -1473,14 +1508,26 @@ pub(crate) fn start_audio(queue: AudioQueue, src_rate: f64) -> Option<cpal::Stre
         return None;
     }
     let base = src_rate / rate as f64;
-    let target = src_rate / 10.0;
+    let target = if prefill == 0 { src_rate / 10.0 } else { prefill as f64 };
     // `AES_MUTE_AUDIO`: play silence but consume the queue as usual
     // (timing / underrun measurements without sound).
     let gain = if std::env::var_os("AES_MUTE_AUDIO").is_some() { 0.0 } else { 1.0 };
     let mut pos = 0.0f64;
     let mut cur = (0i16, 0i16);
     let mut next = (0i16, 0i16);
+    let mut priming = prefill != 0;
+    let mut ramp = 0usize;
     let mut pull = move |q: &mut VecDeque<(i16, i16)>, step: f64| -> (f32, f32) {
+        if priming {
+            if q.len() < prefill {
+                return (0., 0.);
+            }
+            priming = false;
+            pos = 0.;
+            cur = (0, 0);
+            next = (0, 0);
+            ramp = 0;
+        }
         pos += step;
         while pos >= 1.0 {
             pos -= 1.0;
@@ -1489,12 +1536,21 @@ pub(crate) fn start_audio(queue: AudioQueue, src_rate: f64) -> Option<cpal::Stre
                 Some(s) => next = s,
                 None => {
                     AUDIO_UNDERRUNS.fetch_add(1, Ordering::Relaxed);
+                    if prefill != 0 {
+                        priming = true;
+                        return (0., 0.);
+                    }
                 }
             }
         }
         let t = pos as f32;
         let l = cur.0 as f32 + (next.0 as f32 - cur.0 as f32) * t;
         let r = cur.1 as f32 + (next.1 as f32 - cur.1 as f32) * t;
+        // Taper only the last ~2 ms of a starving queue and the restart.
+        let gain = if prefill == 0 { gain } else {
+            ramp = (ramp + 1).min(96);
+            gain * ramp.min(q.len()) as f32 / 96.
+        };
         (gain * l / 32768.0, gain * r / 32768.0)
     };
     let err = |e| xenia::session_log(&format!("psx audio error: {e}"));

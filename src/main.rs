@@ -401,7 +401,7 @@ fn main() -> eframe::Result<()> {
     };
 
     boot_mark("run_native enter");
-    eframe::run_native(
+    let result = eframe::run_native(
         "AES Oxide",
         native_options,
         Box::new(move |cc| {
@@ -438,7 +438,9 @@ fn main() -> eframe::Result<()> {
             }
             Ok(Box::new(AesRustApp::new(cc, settings)))
         }),
-    )
+    );
+    boot_mark("exit: native teardown complete");
+    result
 }
 
 /// The mode switch's geometry swap has landed: the window is within
@@ -2903,8 +2905,13 @@ impl eframe::App for AesRustApp {
     }
 
     fn on_exit(&mut self) {
-        self.emu.stop_rumble();
+        boot_mark("exit: stopping workers");
+        self.emu.begin_shutdown();
+        self.decomp.stop_session();
+        self.player = None;
+        boot_mark("exit: saving settings");
         settings::save(&self.settings);
+        boot_mark("exit: releasing window and graphics");
     }
 }
 

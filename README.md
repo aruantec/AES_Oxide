@@ -20,9 +20,11 @@ The current `main` branch includes four built-in Rust cores. Each runs inside AE
 | Core | Systems | Features |
 |---|---|---|
 | [AruanGEN](https://github.com/aruantec/AES_GEN) | Mega Drive / Genesis, 32X, Sega CD, Saturn, Dreamcast, NAOMI, Atomiswave | Boot Sega CD games without a BIOS. Add supported arcade sets to the Dreamcast library and AES detects the board. |
+| [AruanPSP](https://github.com/aruantec/AruanPSP) | PlayStation Portable (experimental) | Built into AES. Supports selected PSP games without firmware, resolution scaling, save states and frame dumps. |
 | [AruanNEX](https://github.com/aruantec/AES_NEX) | NES, Super Nintendo, Nintendo 64, Game Boy Advance, Nintendo 3DS | Use automatic resolution scaling on N64 and 3DS. Choose how to arrange the two 3DS screens. |
 | [AruanPSX](https://github.com/aruantec/AES_PSX) | PlayStation | Start with the built-in AES-PSX BIOS or select your own dump. Choose automatic or fixed rendering resolution. |
 | [AruanCPSX](https://github.com/aruantec/AES_CPS-X) | Capcom CPS-1, CPS-2, CPS-3 | Play arcade sets with QSound support and insert credits with Select. |
+| [AruanArcade](https://github.com/aruantec/AES_Arcade) | CPS-1, CPS-2, CPS-3, NAOMI, Atomiswave, SSV, Neo Geo MVS, Namco System 12 | Tested in Dyna Gear, Mutation Nation, Pulstar, Blazing Star, Tekken 3 and Soulcalibur. System 12 audio and protected MVS cartridges remain unsupported. |
 
 **Which build should I use?** [Version 0.1.2](https://github.com/aruantec/AES_Oxide/releases/tag/v0.1.2)
 includes AruanNEX, AruanPSX and AruanCPSX. For AruanGEN,
@@ -166,6 +168,7 @@ Flycast.
 |---|---|---|
 | PSX | AruanPSX | Nothing — it boots with **AES-PSX**, our own built-in BIOS (AruanBX), written from public hardware documentation with no Sony code. BIOS dumps (`scph*.bin`) dropped in `Emulators\PSX\AruanPSX\bios` appear in the BIOS selector on the AruanPSX row |
 | CPS1-3 | AruanCPSX | Nothing — CPS-1, CPS-2 and CPS-3 sets run as-is |
+| Arcade | AruanArcade | Add compatible Capcom, Sega, SSV, Neo Geo MVS or Namco System 12 sets. Select adds a credit. The GPU screen menu for System 12 includes internal resolution and texture filtering. The screen menu offers a Smooth Edges filter and shaders. AruanArcade reports a native error when it cannot run a set. |
 | NES | AruanNEX | Nothing |
 | SNES | AruanNEX | Nothing for most games; see coprocessor firmware below |
 | N64 | AruanNEX | Nothing — the console's boot ROM is not needed. Saves (EEPROM, SRAM, FlashRAM, Controller Pak) live in `Emulators\N64\AruanNEX\saves`; save files from another emulator that sit next to the ROM under the same name (`.eep`/`.eeprom`, `.sra`/`.ram`, `.fla`, `.mpk`/`.pak`) are imported on the first launch |

@@ -52,6 +52,23 @@ jobs:
         with:
           ref: ${{ steps.resolve.outputs.sha }}
 
+      - uses: actions/checkout@v6
+        with:
+          repository: aruantec/AruanPSP
+          path: AruanPSP
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: aruantec/AES_Arcade
+          path: AruanArcade
+          persist-credentials: false
+
+      - name: Prepare embedded PSP and arcade cores
+        shell: bash
+        run: |
+          mv AruanPSP ../AruanPSP
+          mv AruanArcade ../AruanArcade
+
       # The tag is the single version input. The app reports it through
       # AES_VERSION (updater::current_version: footer + updater). Cargo
       # only accepts MAJOR.MINOR.PATCH[-pre] package versions, so only a

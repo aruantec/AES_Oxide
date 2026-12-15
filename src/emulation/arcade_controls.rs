@@ -1,50 +1,28 @@
 //! Player-one controls shared by the embedded arcade machines.
-use std::cell::Cell;
 use std::time::Duration;
 
 use aruanpsx::buttons as b;
 use eframe::egui::{Color32, Painter, Rect, Vec2};
 
+// The shared digital pad leaves bit 2 unused. Strip this host-only
+// signal before any board receives the packet.
+pub(super) const PAUSE: u16 = 1 << 2;
+
 #[derive(Default)]
 pub(super) struct Panel {
-    coin_down: bool,
-    start_down: bool,
-    pass_start: bool,
-    credit: Cell<bool>,
+    pause_down: bool,
 }
 
 impl Panel {
-    pub fn clear_credit(&self) {
-        self.credit.set(false);
-    }
-
-    /// The first Start after a coin belongs to the cabinet. Latch its
-    /// destination until release so a held press never toggles twice.
-    /// Keyboard 1 always reaches the cabinet (free play, extra credits).
     pub fn route(&mut self, bits: u16, direct: bool, paused: bool) -> (u16, bool) {
-        let coin = bits & b::SELECT != 0;
-        let start = bits & b::START != 0;
-        if coin && !self.coin_down && !paused {
-            self.credit.set(true);
-        }
-        let edge = start && !self.start_down;
-        self.coin_down = coin;
-        self.start_down = start;
-        if edge {
-            self.pass_start = !paused && self.credit.replace(false);
-        }
-        if direct && !paused {
-            self.clear_credit();
-        }
-        let toggle = edge && !self.pass_start && !direct;
+        let down = bits & PAUSE != 0;
+        let toggle = down && !self.pause_down;
+        self.pause_down = down;
         if paused || toggle {
             return (0, toggle);
         }
-        let forward = direct || (start && self.pass_start);
-        (
-            (bits & !b::START) | if forward { b::START } else { 0 },
-            false,
-        )
+        let cabinet = bits & !PAUSE;
+        (if direct { cabinet | b::START } else { cabinet }, false)
     }
 }
 
@@ -161,7 +139,11 @@ mod tests {
             );
         }
         p.route(0, false, false);
-        assert_eq!(p.route(b::START, false, false), (0, true));
+        assert_eq!(p.route(b::START, false, false), (b::START, false));
+        assert_eq!(p.route(PAUSE, false, false), (0, true));
+        assert_eq!(p.route(PAUSE, false, true), (0, false));
+        assert_eq!(p.route(0, false, true), (0, false));
+        assert_eq!(p.route(PAUSE, false, true), (0, true));
         assert_eq!(p.route(b::START, false, true), (0, false));
     }
 
@@ -199,15 +181,15 @@ mod tests {
                 }
             };
             wait(&session, 15);
-            input(&mut session, b::START);
+            input(&mut session, PAUSE);
             assert!(session.is_paused());
             sleep(Duration::from_millis(200));
             let frozen = seq(&session);
-            input(&mut session, b::START);
+            input(&mut session, PAUSE);
             sleep(Duration::from_millis(200));
             assert_eq!(seq(&session), frozen);
             input(&mut session, 0);
-            input(&mut session, b::START);
+            input(&mut session, PAUSE);
             assert!(!session.is_paused());
             wait(&session, frozen + 4);
             eprintln!("{} paused at {} and resumed", path.display(), frozen);

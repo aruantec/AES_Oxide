@@ -11,6 +11,7 @@ name = "AES-Oxide"
 path = "src/main.rs"
 
 [dependencies]
+libloading = "0.8"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 dirs = "7.0"
@@ -73,10 +74,14 @@ aruanpsx = { git = "https://github.com/aruantec/AES_PSX", branch = "main" }
 aruancpsx = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
 # Embedded NES core (AruanNEX); local builds use the working checkout
 # via the same ~/.cargo/config.toml `paths` override as the cores above.
+aruannex-snap = { git = "https://github.com/aruantec/AES_NEX", branch = "main" }
 aruannex = { git = "https://github.com/aruantec/AES_NEX", branch = "main" }
 # Built-in replacement BIOS images (AruanBX: AES-PSX); local builds use
 # the working checkout via the same ~/.cargo/config.toml `paths` override.
 aruanbx = { git = "https://github.com/aruantec/AruanBX", branch = "main" }
+aruanpsp = { path = "../AruanPSP" }
+aruanarcade = { path = "../AruanArcade" }
+roxmltree = "0.21"
 # Embedded Mega Drive / Genesis core (AruanGEN); local builds use the
 # working checkout via the same ~/.cargo/config.toml `paths` override.
 aruangen = { git = "https://github.com/aruantec/AES_GEN", branch = "main" }

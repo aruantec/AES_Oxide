@@ -603,6 +603,10 @@ impl CaptureShader {
         Some(self.frame.as_ref()?.bind_group.clone())
     }
 
+    pub(super) fn display_device(&self) -> (wgpu::Device, wgpu::Queue) {
+        (self.device.clone(), self.queue.clone())
+    }
+
     pub fn display_buffer(&mut self, buffer: &wgpu::Buffer, w: u32, h: u32) {
         self.ensure_frame(w, h);
         self.frame_seq = 0;

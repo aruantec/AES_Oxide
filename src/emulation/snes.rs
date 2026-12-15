@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+mod cabinet;
 use aruannex::snes::{self, button, Inputs, Snes};
 use aruanpsx::buttons as b;
 
@@ -143,14 +144,22 @@ pub struct Session {
 impl Session {
     /// Load the game and start the emulation worker.
     pub fn start(game: &Path) -> Result<Self, String> {
-        let emu = load(game)?;
+        Self::launch(game, load(game)?, Arc::new(AtomicU32::new(0)))
+    }
+
+    pub fn start_cabinet(game: &Path, program: Vec<u8>, ff2: bool) -> Result<Self, String> {
+        let pad = Arc::new(AtomicU32::new(0));
+        let emu = cabinet::machine(&program, pad.clone(), ff2)?;
+        Self::launch(game, emu, pad)
+    }
+
+    fn launch(game: &Path, emu: Snes, pad: Arc<AtomicU32>) -> Result<Self, String> {
         let status = Arc::new(Mutex::new(Shared { status: xenia::Status::Resolving }));
         let frames = Arc::new(Mutex::new(wgc::FrameSlot::default()));
         let gpu = Arc::new(wgc::GpuState::default());
         let render = Arc::new(wgc::RenderShared::default());
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let pad = Arc::new(AtomicU32::new(0));
         let turbo = Arc::new(AtomicBool::new(false));
         let state_req: Arc<Mutex<Option<StateReq>>> = Arc::new(Mutex::new(None));
         let state_msg: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));

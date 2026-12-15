@@ -147,10 +147,13 @@ dependencies = [
 name = "aes_rustified"
 version = "0.1.1"
 dependencies = [
+ "aruanarcade",
  "aruanbx",
  "aruancpsx",
  "aruangen",
  "aruannex",
+ "aruannex-snap",
+ "aruanpsp",
  "aruanpsx",
  "bytemuck",
  "calloop 0.14.5",
@@ -166,6 +169,7 @@ dependencies = [
  "gilrs",
  "image",
  "libc",
+ "libloading",
  "lofty",
  "md-5",
  "naga",
@@ -174,6 +178,7 @@ dependencies = [
  "resvg",
  "rfd",
  "ringbuf",
+ "roxmltree 0.21.1",
  "rubato",
  "rustfft",
  "serde",
@@ -335,7 +340,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 [[package]]
 name = "aruan-m68k"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22b85215b9a6216e7024893fc8c0c31ac01a3769"
 dependencies = [
  "aruan-snap",
 ]
@@ -343,7 +348,7 @@ dependencies = [
 [[package]]
 name = "aruan-sh2"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22b85215b9a6216e7024893fc8c0c31ac01a3769"
 dependencies = [
  "aruan-snap",
 ]
@@ -351,12 +356,12 @@ dependencies = [
 [[package]]
 name = "aruan-snap"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22b85215b9a6216e7024893fc8c0c31ac01a3769"
 
 [[package]]
 name = "aruan-sound"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22b85215b9a6216e7024893fc8c0c31ac01a3769"
 dependencies = [
  "aruan-snap",
 ]
@@ -364,9 +369,24 @@ dependencies = [
 [[package]]
 name = "aruan-z80"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22b85215b9a6216e7024893fc8c0c31ac01a3769"
 dependencies = [
  "aruan-snap",
+]
+
+[[package]]
+name = "aruanarcade"
+version = "0.1.0"
+dependencies = [
+ "aruan-snap",
+ "aruancpsx",
+ "aruangen",
+ "aruangen-arm7",
+ "aruannex",
+ "aruannex-6502",
+ "aruannex-snap",
+ "aruanpsx",
+ "zip",
 ]
 
 [[package]]
@@ -377,7 +397,7 @@ source = "git+https://github.com/aruantec/AruanBX?branch=main#4cfaddc582f2827caa
 [[package]]
 name = "aruancpsx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22b85215b9a6216e7024893fc8c0c31ac01a3769"
 dependencies = [
  "aruan-m68k",
  "aruan-sh2",
@@ -391,7 +411,7 @@ dependencies = [
 [[package]]
 name = "aruangen"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#d3ea201a8295f00fb30cb06af69b461ffd94a9f2"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#70e9dafb639e5f3591ac38d76d8a64968ff7714a"
 dependencies = [
  "aruan-m68k",
  "aruan-sh2",
@@ -410,7 +430,7 @@ dependencies = [
 [[package]]
 name = "aruangen-arm7"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#d3ea201a8295f00fb30cb06af69b461ffd94a9f2"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#70e9dafb639e5f3591ac38d76d8a64968ff7714a"
 dependencies = [
  "aruan-snap",
 ]
@@ -418,7 +438,7 @@ dependencies = [
 [[package]]
 name = "aruangen-sh2"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#d3ea201a8295f00fb30cb06af69b461ffd94a9f2"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#70e9dafb639e5f3591ac38d76d8a64968ff7714a"
 dependencies = [
  "aruan-snap",
 ]
@@ -426,7 +446,7 @@ dependencies = [
 [[package]]
 name = "aruangen-sh4"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#d3ea201a8295f00fb30cb06af69b461ffd94a9f2"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#70e9dafb639e5f3591ac38d76d8a64968ff7714a"
 dependencies = [
  "aruan-snap",
 ]
@@ -502,9 +522,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aruanpsp"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "aes",
+ "bincode",
+ "bytemuck",
+ "crc32fast",
+ "dynasmrt",
+ "font8x8",
+ "libatrac",
+ "miniz_oxide 0.8.9",
+ "openh264",
+ "pollster 0.4.0",
+ "serde",
+ "serde_bytes",
+ "wgpu",
+]
+
+[[package]]
 name = "aruanpsx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PSX?branch=main#a05992d7761c42c8c4648f3e41091575e03b89f4"
+source = "git+https://github.com/aruantec/AES_PSX?branch=main#d12ee6fc54429f8c00e4207b9b1f74915ce50385"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -759,6 +799,15 @@ name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
+name = "bincode"
+version = "1.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "bit-set"
@@ -1415,9 +1464,9 @@ checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "crc32fast"
-version = "1.5.2"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01a7799fd6b852db0e61728dde9a204c423b44d689dbd432522543614b490e78"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -1616,6 +1665,33 @@ checksum = "ecc8e1361066d91f5ffccff060a3c3be9c3ecde15be2959c1937595f7a82a9f8"
 dependencies = [
  "libc",
  "linux-raw-sys 0.9.4",
+]
+
+[[package]]
+name = "dynasm"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd358e74d2f8d71a11b7a2c51c67ad5df3de06003b0596875e47bc09126c894e"
+dependencies = [
+ "bitflags 2.13.2",
+ "byteorder",
+ "lazy_static",
+ "proc-macro-error3",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "dynasmrt"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6efe03f6bd356ae85eeea7ee14c2bf54e664a949d089d238364b5a99afbc4116"
+dependencies = [
+ "byteorder",
+ "dynasm",
+ "fnv",
+ "memmap2",
 ]
 
 [[package]]
@@ -2042,6 +2118,12 @@ checksum = "835ae9d781464a79026cde387f9cbc650c9a4909d7cf7e658b127e3c35d2f35d"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "font8x8"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
 
 [[package]]
 name = "fontique"
@@ -2853,6 +2935,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "744a4c881f502e98c2241d2e5f50040ac73b30194d64452bb6260393b53f0dc9"
 
 [[package]]
+name = "libatrac"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26f692960e9ea6a1dd5967f0fb50f6aeba2037b73ca7bccc14a2f3e557914176"
+
+[[package]]
 name = "libbz2-rs-sys"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3140,6 +3228,15 @@ dependencies = [
  "indexmap",
  "rustc-hash 1.1.0",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nasm-rs"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "706bf8a5e8c8ddb99128c3291d31bd21f4bcde17f0f4c20ec678d85c74faa149"
+dependencies = [
+ "log",
 ]
 
 [[package]]
@@ -3660,6 +3757,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "openh264"
+version = "0.9.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a30840cd2b2cd6ae39af2544f66adf55357f68e0e4938a096fe0e9f8f412b59"
+dependencies = [
+ "openh264-sys2",
+ "wide",
+]
+
+[[package]]
+name = "openh264-sys2"
+version = "0.9.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8de206369120cab1be98e587adad1389e2ec00b63c62cdb3c13238000c1290a"
+dependencies = [
+ "cc",
+ "nasm-rs",
+ "walkdir",
+]
+
+[[package]]
 name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4085,6 +4203,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
  "toml_edit",
+]
+
+[[package]]
+name = "proc-macro-error-attr3"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e564d14133360e1ae169ffde5da25881b5fa47261665b8e5713c212c27799da"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
+
+[[package]]
+name = "proc-macro-error3"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f0d4471b3436c22106b21913b1dda531558918ae9b7ec55d58aa84b43552233"
+dependencies = [
+ "proc-macro-error-attr3",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -4601,28 +4741,38 @@ checksum = "cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
 ]
 
 [[package]]
-name = "serde_core"
-version = "1.0.229"
+name = "serde_bytes"
+version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "a5d440709e79d88e51ac01c4b72fc6cb7314017bb7da9eeff678aa94c10e3ea8"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
+name = "serde_core"
+version = "1.0.230"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5242,7 +5392,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
  "windows-sys 0.61.2",
@@ -6210,6 +6360,15 @@ dependencies = [
  "raw-window-handle",
  "static_assertions",
  "web-sys",
+]
+
+[[package]]
+name = "wide"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbd369bff78f02972ae98b7c4f78e737b626266f55d779fb1e40e91babb72a09"
+dependencies = [
+ "bytemuck",
 ]
 
 [[package]]

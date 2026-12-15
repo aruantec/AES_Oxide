@@ -700,10 +700,16 @@ pub struct RenderOpts {
     pub dc_upscale: u8,
     /// Edge-aware presentation filter for embedded Dreamcast games.
     pub dc_smooth: bool,
+    /// Edge-aware presentation filter in the Arcade section.
+    pub arcade_smooth: bool,
     /// Saturn internal resolution (embedded AruanGEN, GPU renderer): 0 =
     /// Auto (the default), 1..=4 fixed (the Rendering panel and the Saturn
     /// "Internal Resolution" context menu).
     pub saturn_upscale: u8,
+    /// PSP GPU resolution, 0 for automatic or 1 through 4 for fixed.
+    pub psp_upscale: u8,
+    /// Bilinear filtering for PSP sprites and pretransformed 2D textures.
+    pub psp_smooth_2d: bool,
     /// Reconstruct low-resolution Saturn edges at presentation time.
     pub saturn_smooth: bool,
     /// N64 port 1 accessory, the section default (`n64::ACC_*`: 0 Auto
@@ -744,7 +750,10 @@ impl Default for RenderOpts {
             n3ds_upscale: 0,
             dc_upscale: 0,
             dc_smooth: false,
+            arcade_smooth: false,
             saturn_upscale: 0,
+            psp_upscale: 0,
+            psp_smooth_2d: false,
             saturn_smooth: false,
             n64_accessory: 0,
             n64_rumble: true,
@@ -1073,6 +1082,15 @@ mod tests {
     /// Saturn internal resolution: Auto by default and for files written
     /// before the option existed; persisted on its own key. The real-BIOS
     /// choice defaults to off, also for older files.
+    #[test]
+    fn psp_scale_round_trip() {
+        let mut opts: RenderOpts = serde_json::from_str("{}").unwrap();
+        assert_eq!(opts.psp_upscale, 0);
+        opts.psp_upscale = 4;
+        let stored = serde_json::to_string(&opts).unwrap();
+        assert_eq!(serde_json::from_str::<RenderOpts>(&stored).unwrap().psp_upscale, 4);
+    }
+
     #[test]
     fn saturn_upscale_defaults_to_auto() {
         assert_eq!(RenderOpts::default().saturn_upscale, 0);

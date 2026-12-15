@@ -17,6 +17,7 @@ pub mod dc;
 pub mod n64;
 pub mod nes;
 pub mod gba;
+mod psp;
 pub mod genesis;
 pub mod n3ds;
 pub mod snes;
@@ -37,7 +38,7 @@ pub mod xenia_cfg;
 pub mod xenia_overlay;
 pub mod xenia_profile;
 
-// The Emulation view prototype — Lacrima's EmulationView chrome:
+// The Emulation view prototype â€” Lacrima's EmulationView chrome:
 // `Grid RowDefinitions="*,Auto,Auto"` = the item view on top, the
 // 140px control band (section-list toggle left, cover-layout toggle
 // right), and the collapsible console-section strip at the bottom.
@@ -59,7 +60,7 @@ use eframe::egui::{
 use crate::{album_row, carousel, library, paint, search_pill, settings, transport};
 
 // The input tunnel only exists on Windows (PostMessage into the
-// hidden emulator window) — off-Windows the emulator runs in its own
+// hidden emulator window) â€” off-Windows the emulator runs in its own
 // window and handles input natively.
 #[cfg(windows)]
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -69,7 +70,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
 };
 
-/// Section keys that have a playable handler — Xenia/X360,
+/// Section keys that have a playable handler â€” Xenia/X360,
 /// Flycast/DC and xemu/XBOX are wired; the other cards stay
 /// browse/collect placeholders.
 const XENIA_SECTION: &str = "X360";
@@ -84,7 +85,7 @@ const PS4_SECTION: &str = "PS4";
 const SHADPS4_HANDLER: &str = "shadps4";
 const PSX_SECTION: &str = "PSX";
 const DUCKSTATION_HANDLER: &str = "duckstation";
-/// The embedded in-process PSX core — no exe/download, the section
+/// The embedded in-process PSX core â€” no exe/download, the section
 /// card's path box holds a BIOS path instead.
 const ARUANPSX_HANDLER: &str = "aruanpsx";
 const PS2_SECTION: &str = "PS2";
@@ -100,30 +101,32 @@ const THREE_DS_SECTION: &str = "3DS";
 const N64_SECTION: &str = "N64";
 const NES_SECTION: &str = "NES";
 const GENESIS_SECTION: &str = "GENESIS";
-/// Sega 32X — RetroArch only for now (`Emulators/32X/Libretro`). A
+/// Sega 32X â€” RetroArch only for now (`Emulators/32X/Libretro`). A
 /// built-in core joins the card through `embedded_handler`.
 const SEGA32X_SECTION: &str = "32X";
 const SEGA_CD_SECTION: &str = "SEGACD";
 const SNES_SECTION: &str = "SNES";
 const GBA_SECTION: &str = "GBA";
+const ARUANPSP_HANDLER: &str = "aruanpsp";
 const PSP_SECTION: &str = "PSP";
 const SATURN_SECTION: &str = "SATURN";
 const FBN_SECTION: &str = "FBN";
-/// The embedded in-process CPS-1 core — no exe, no firmware. Sets it
+/// The embedded in-process CPS-1 core â€” no exe, no firmware. Sets it
 /// can't assemble fall back to RetroArch unless it was pinned.
 const ARUANCPSX_HANDLER: &str = "aruancpsx";
-/// The embedded in-process NES core — no exe, no firmware. Images it
+const ARUANARCADE_HANDLER: &str = "aruanarcade";
+/// The embedded in-process NES core â€” no exe, no firmware. Images it
 /// can't run (unsupported boards, FDS) fall back to RetroArch unless
 /// it was pinned.
 const ARUANNEX_HANDLER: &str = "aruannex";
-/// The embedded in-process Mega Drive / Genesis core — no exe, no
+/// The embedded in-process Mega Drive / Genesis core â€” no exe, no
 /// firmware. Files it can't run (32X, SG-1000, .7z) fall back to
 /// RetroArch unless it was pinned.
 const ARUANGEN_HANDLER: &str = "aruangen";
 const ARCADE_SECTION: &str = "ARCADE";
 const RETROARCH_HANDLER: &str = "retroarch";
 
-/// The persisted selected-core field for a RetroArch-backed section —
+/// The persisted selected-core field for a RetroArch-backed section â€”
 /// each section keeps its own choice; empty means the first
 /// installed core by display name.
 fn selected_core<'a>(
@@ -146,7 +149,7 @@ fn selected_core<'a>(
     }
 }
 
-/// Read-only form for launch — `launch()` only borrows `cfg`.
+/// Read-only form for launch â€” `launch()` only borrows `cfg`.
 fn selected_core_id<'a>(cfg: &'a settings::Emulation, section: libretro::Section) -> &'a str {
     match section {
         libretro::Section::ThreeDs => cfg.selected_3ds_core.as_str(),
@@ -164,7 +167,7 @@ fn selected_core_id<'a>(cfg: &'a settings::Emulation, section: libretro::Section
     }
 }
 
-/// The settings-card handler row for a section — the emulator's
+/// The settings-card handler row for a section â€” the emulator's
 /// display name, managed-install lookup, and download starter
 /// (Lacrima's per-section `EmulationHandlerAppItem`).
 struct HandlerSpec {
@@ -249,7 +252,7 @@ fn handler_spec(section_key: &str) -> Option<HandlerSpec> {
             installed_exe: emu_dl::pcsx2_exe,
             download: emu_dl::download_pcsx2,
         },
-        // GameCube + Wii share one Dolphin install — Lacrima's
+        // GameCube + Wii share one Dolphin install â€” Lacrima's
         // DolphinHandler covers both album titles.
         GCN_SECTION | WII_SECTION => HandlerSpec {
             section: GCN_SECTION,
@@ -280,7 +283,7 @@ fn handler_spec(section_key: &str) -> Option<HandlerSpec> {
         },
         THREE_DS_SECTION => retroarch_spec(THREE_DS_SECTION),
         // N64, NES, Genesis, SNES + GBA share the RetroArch handler +
-        // frontend install — only the Libretro core set is
+        // frontend install â€” only the Libretro core set is
         // section-specific.
         N64_SECTION => retroarch_spec(N64_SECTION),
         NES_SECTION => retroarch_spec(NES_SECTION),
@@ -297,7 +300,7 @@ fn handler_spec(section_key: &str) -> Option<HandlerSpec> {
     })
 }
 
-/// Every RetroArch-backed section shows the same handler row — one
+/// Every RetroArch-backed section shows the same handler row â€” one
 /// shared frontend install; only the Libretro core set differs.
 fn retroarch_spec(section: &'static str) -> HandlerSpec {
     HandlerSpec {
@@ -311,7 +314,7 @@ fn retroarch_spec(section: &'static str) -> HandlerSpec {
     }
 }
 
-/// Handler id → launch kind. Shared by `launch` and the setup-gear
+/// Handler id â†’ launch kind. Shared by `launch` and the setup-gear
 /// so both resolve the same executable flavor.
 fn handler_kind(handler: Option<&str>) -> Option<xenia::Kind> {
     Some(match handler {
@@ -330,13 +333,11 @@ fn handler_kind(handler: Option<&str>) -> Option<xenia::Kind> {
     })
 }
 
-/// The section's fallback handler — what `active_handler` returns
+/// The section's fallback handler â€” what `active_handler` returns
 /// when `default_handlers` has no pinned choice. PSX falls back to
 /// the embedded AruanPSX core; the card's "Set default" button is
 /// how a different handler takes over.
 fn fallback_handler(key: &str) -> Option<&'static str> {
-    // A built-in core is always the default until the user picks an
-    // external emulator (`default_handlers`).
     if let Some((h, _)) = embedded_handler(key) {
         return Some(h);
     }
@@ -350,7 +351,7 @@ fn fallback_handler(key: &str) -> Option<&'static str> {
         GCN_SECTION | WII_SECTION => DOLPHIN_HANDLER,
         WIIU_SECTION => CEMU_HANDLER,
         SWITCH_SECTION => EDEN_HANDLER,
-        PSP_SECTION | SATURN_SECTION | ARCADE_SECTION => RETROARCH_HANDLER,
+        SATURN_SECTION => RETROARCH_HANDLER,
         _ => return None,
     })
 }
@@ -381,22 +382,26 @@ fn aes_icon_rgba() -> Vec<u8> {
 }
 
 /// A handler that runs inside AES itself (crate/core shipped with the
-/// app, no executable) — its section shows the AES icon on the setup
+/// app, no executable) â€” its section shows the AES icon on the setup
 /// tile, which is display-only: there is nothing to launch.
 fn is_builtin_handler(handler: &str) -> bool {
     handler == ARUANPSX_HANDLER
         || handler == ARUANCPSX_HANDLER
+        || handler == ARUANARCADE_HANDLER
+        || handler == ARUANPSP_HANDLER
         || handler == ARUANNEX_HANDLER
         || handler == ARUANGEN_HANDLER
 }
 
 /// The embedded (in-process) handler a section card offers above
-/// its managed one — `(handler id, display name)`. The row's path
+/// its managed one â€” `(handler id, display name)`. The row's path
 /// box carries the core's firmware file (PSX BIOS), not an exe.
 fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
     match key {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
         FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
+        ARCADE_SECTION => Some((ARUANARCADE_HANDLER, "AruanArcade")),
+        PSP_SECTION => Some((ARUANPSP_HANDLER, "AruanPSP (experimental)")),
         NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION | THREE_DS_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
         GENESIS_SECTION | SEGA32X_SECTION | SEGA_CD_SECTION | DC_SECTION | SATURN_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
         _ => None,
@@ -413,10 +418,10 @@ fn external_fallback(key: Option<&str>) -> &'static str {
     }
 }
 
-/// The cache-clear status line — it describes the refetch, so it goes
+/// The cache-clear status line â€” it describes the refetch, so it goes
 /// away when the refetch is done (it used to stay up until a launch or
 /// another notice replaced it).
-const REFETCH_NOTICE: &str = "Section cache cleared — refetching…";
+const REFETCH_NOTICE: &str = "Section cache cleared â€” refetchingâ€¦";
 
 fn clear_finished_refetch(notice: &mut Option<String>, idle: bool) {
     if idle && notice.as_deref() == Some(REFETCH_NOTICE) {
@@ -427,7 +432,7 @@ fn clear_finished_refetch(notice: &mut Option<String>, idle: bool) {
 /// Unscaled body height of an expanded section card. RetroArch cards
 /// carry the core selector (one row more than the plain handler
 /// row); an embedded core adds its own row (104px) above the managed
-/// one — the bottom-pinned status/hint slots need the room or they
+/// one â€” the bottom-pinned status/hint slots need the room or they
 /// land on the buttons.
 fn card_body_h(key: &str) -> f32 {
     let Some(spec) = handler_spec(key) else {
@@ -483,8 +488,9 @@ state_slots!(n64::Session);
 state_slots!(n3ds::Session);
 state_slots!(dc::Session);
 state_slots!(saturn::Session);
+state_slots!(psp::Session);
 
-/// A running session — an external emulator process captured via
+/// A running session â€” an external emulator process captured via
 /// WGC (Windows) or the nested compositor, or the embedded AruanPSX
 /// core running in-process. Both fill the same `wgc::FrameSlot`
 /// contract, so the presentation layer treats them identically.
@@ -495,6 +501,7 @@ pub enum Session {
     Nes(nes::Session),
     Snes(snes::Session),
     Gba(gba::Session),
+    Psp(psp::Session),
     Md(genesis::Session),
     N3ds(n3ds::Session),
     N64(n64::Session),
@@ -512,6 +519,7 @@ impl Session {
             Self::N64(s) => &s.game,
             Self::Snes(s) => &s.game,
             Self::Gba(s) => &s.game,
+            Self::Psp(s) => &s.game,
             Self::Md(s) => &s.game,
             Self::N3ds(s) => &s.game,
             Self::Dc(s) => &s.game,
@@ -528,6 +536,7 @@ impl Session {
             Self::N64(s) => s.status(),
             Self::Snes(s) => s.status(),
             Self::Gba(s) => s.status(),
+            Self::Psp(s) => s.status(),
             Self::Md(s) => s.status(),
             Self::N3ds(s) => s.status(),
             Self::Dc(s) => s.status(),
@@ -544,6 +553,7 @@ impl Session {
             Self::N64(s) => s.frames(),
             Self::Snes(s) => s.frames(),
             Self::Gba(s) => s.frames(),
+            Self::Psp(s) => s.frames(),
             Self::Md(s) => s.frames(),
             Self::N3ds(s) => s.frames(),
             Self::Dc(s) => s.frames(),
@@ -560,6 +570,7 @@ impl Session {
             Self::N64(s) => s.gpu_state(),
             Self::Snes(s) => s.gpu_state(),
             Self::Gba(s) => s.gpu_state(),
+            Self::Psp(s) => s.gpu_state(),
             Self::Md(s) => s.gpu_state(),
             Self::N3ds(s) => s.gpu_state(),
             Self::Dc(s) => s.gpu_state(),
@@ -576,6 +587,7 @@ impl Session {
             Self::N64(s) => s.render(),
             Self::Snes(s) => s.render(),
             Self::Gba(s) => s.render(),
+            Self::Psp(s) => s.render(),
             Self::Md(s) => s.render(),
             Self::N3ds(s) => s.render(),
             Self::Dc(s) => s.render(),
@@ -592,6 +604,7 @@ impl Session {
             Self::N64(s) => s.stop(),
             Self::Snes(s) => s.stop(),
             Self::Gba(s) => s.stop(),
+            Self::Psp(s) => s.stop(),
             Self::Md(s) => s.stop(),
             Self::N3ds(s) => s.stop(),
             Self::Dc(s) => s.stop(),
@@ -608,6 +621,7 @@ impl Session {
             Self::N64(s) => s.set_paused(on),
             Self::Snes(s) => s.set_paused(on),
             Self::Gba(s) => s.set_paused(on),
+            Self::Psp(s) => s.set_paused(on),
             Self::Md(s) => s.set_paused(on),
             Self::N3ds(s) => s.set_paused(on),
             Self::Dc(s) => s.set_paused(on),
@@ -624,6 +638,7 @@ impl Session {
             Self::N64(s) => s.is_paused(),
             Self::Snes(s) => s.is_paused(),
             Self::Gba(s) => s.is_paused(),
+            Self::Psp(s) => s.is_paused(),
             Self::Md(s) => s.is_paused(),
             Self::N3ds(s) => s.is_paused(),
             Self::Dc(s) => s.is_paused(),
@@ -631,18 +646,19 @@ impl Session {
         }
     }
 
-    /// True while the session's pixels are produced in-process —
+    /// True while the session's pixels are produced in-process â€”
     /// WGC-hidden windows on Windows, the nested compositor off it,
     /// always for the embedded core.
     /// The built-in core running the session and whether it draws on the
-    /// GPU (AruanPSX's hardware renderer) — None for an external emulator
+    /// GPU (AruanPSX's hardware renderer) â€” None for an external emulator
     /// captured through WGC. Feeds the stats overlay's source line.
     pub fn builtin_core(&self) -> Option<(&'static str, bool)> {
         match self {
             Self::External(_) => None,
-            Self::Psx(s) => Some(("AruanPSX", s.hw_active())),
-            Self::Cps(_) => Some(("AruanCPSX", false)),
+            Self::Psx(s) => Some((if s.namco { "AruanArcade" } else { "AruanPSX" }, s.hw_active())),
+            Self::Cps(s) => Some((if s.native_arcade { "AruanArcade" } else { "AruanCPSX" }, false)),
             Self::N3ds(s) => Some(("AruanNEX", s.gpu_active())),
+            Self::Psp(s) => Some(("AruanPSP", s.gpu_active())),
             Self::N64(s) => Some(("AruanNEX", s.gpu_active())),
             Self::Nes(_) | Self::Snes(_) | Self::Gba(_) => Some(("AruanNEX", false)),
             Self::Md(_) => Some(("AruanGEN", false)),
@@ -654,15 +670,16 @@ impl Session {
     pub fn embedded(&self) -> bool {
         match self {
             Self::External(s) => s.embedded(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => true,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Psp(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => true,
         }
     }
 
     /// The embedded core refused the game on its worker (N64 loads
-    /// there so the viewport opens at once) — see `EmuView::load_failed`.
+    /// there so the viewport opens at once) â€” see `EmuView::load_failed`.
     pub fn load_error(&self) -> Option<String> {
         match self {
             Self::N64(s) => s.load_error(),
+            Self::Psp(s) => s.load_error(),
             Self::N3ds(s) => s.load_error(),
             Self::Dc(s) => s.load_error(),
             Self::Sat(s) => s.load_error(),
@@ -676,6 +693,7 @@ impl Session {
     fn game_loaded(&self) -> bool {
         match self {
             Self::N64(s) => s.loaded(),
+            Self::Psp(s) => s.loaded(),
             Self::N3ds(s) => s.loaded(),
             Self::Dc(s) => s.loaded(),
             Self::Sat(s) => s.loaded(),
@@ -692,6 +710,7 @@ impl Session {
             Self::N64(s) => s.finished(),
             Self::Snes(s) => s.finished(),
             Self::Gba(s) => s.finished(),
+            Self::Psp(s) => s.finished(),
             Self::Md(s) => s.finished(),
             Self::N3ds(s) => s.finished(),
             Self::Dc(s) => s.finished(),
@@ -699,16 +718,16 @@ impl Session {
         }
     }
 
-    /// The concrete external session — the window-input tunnel and
+    /// The concrete external session â€” the window-input tunnel and
     /// client-chrome math only exist for spawned processes.
     pub fn external(&self) -> Option<&xenia::Session> {
         match self {
             Self::External(s) => Some(s),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => None,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Psp(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => None,
         }
     }
 
-    /// The embedded cores' savestate slots — the context menu's
+    /// The embedded cores' savestate slots â€” the context menu's
     /// Save/Load State entries and the F5-F7 keys.
     pub fn states(&self) -> Option<&dyn StateSlots> {
         match self {
@@ -722,11 +741,12 @@ impl Session {
             Self::N3ds(s) => Some(s),
             Self::Dc(s) => Some(s),
             Self::Sat(s) => Some(s),
+            Self::Psp(s) => Some(s),
             Self::External(_) => None,
         }
     }
 
-    /// The embedded CPS-1 session — the screen-rotation menu.
+    /// The embedded CPS-1 session â€” the screen-rotation menu.
     pub fn cps(&self) -> Option<&cps::Session> {
         match self {
             Self::Cps(s) => Some(s),
@@ -734,7 +754,7 @@ impl Session {
         }
     }
 
-    /// The embedded Mega Drive session — the controller-type and region
+    /// The embedded Mega Drive session â€” the controller-type and region
     /// menus.
     pub fn md(&self) -> Option<&genesis::Session> {
         match self {
@@ -743,7 +763,7 @@ impl Session {
         }
     }
 
-    /// The embedded Saturn session — its internal-resolution menu.
+    /// The embedded Saturn session â€” its internal-resolution menu.
     pub fn sat(&self) -> Option<&saturn::Session> {
         match self {
             Self::Sat(s) => Some(s),
@@ -751,7 +771,7 @@ impl Session {
         }
     }
 
-    /// The embedded Dreamcast session — its internal-resolution menu.
+    /// The embedded Dreamcast session â€” its internal-resolution menu.
     pub fn dc(&self) -> Option<&dc::Session> {
         match self {
             Self::Dc(s) => Some(s),
@@ -759,7 +779,7 @@ impl Session {
         }
     }
 
-    /// The embedded-N64 session — its internal-resolution and VI-filter
+    /// The embedded-N64 session â€” its internal-resolution and VI-filter
     /// menus.
     pub fn n64(&self) -> Option<&n64::Session> {
         match self {
@@ -768,7 +788,7 @@ impl Session {
         }
     }
 
-    /// The embedded-PSX session — the host-GPU renderer and the
+    /// The embedded-PSX session â€” the host-GPU renderer and the
     /// internal-resolution/texture-filter menu only exist for it.
     pub fn psx(&self) -> Option<&psx::Session> {
         match self {
@@ -777,17 +797,17 @@ impl Session {
         }
     }
 
-    /// Posted activation/focus messages — no window exists to
+    /// Posted activation/focus messages â€” no window exists to
     /// activate on the embedded core.
     pub fn send_activation(&self) -> usize {
         match self {
             Self::External(s) => s.send_activation(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => 0,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Psp(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => 0,
         }
     }
 }
 
-/// Lacrima's EmulationConsoleCatalog FilePatterns — what a section's
+/// Lacrima's EmulationConsoleCatalog FilePatterns â€” what a section's
 /// handler accepts (the handler *is* the file-type filter). Archives
 /// are appended to every section like `GetScanPatterns` does.
 fn section_patterns(key: &str) -> &'static [&'static str] {
@@ -818,16 +838,19 @@ fn section_patterns(key: &str) -> &'static [&'static str] {
         "X360" => &["iso", "xex"],
         "FBN" => &["zip", "7z", "dat"],
         "SATURN" => &["cue", "chd", "iso", "bin", "img", "zip", "7z"],
-        "PSP" => &["iso", "cso", "pbp", "chd"],
+        "PSP" => &["iso", "cso", "pbp", "chd", "elf", "prx"],
         _ => &[],
     }
 }
 
 const ARCHIVE_EXTS: &[&str] = &["zip", "7z", "rar"];
 
-/// A ROM's cover: the fetched box-art sidecar when one exists —
+/// A ROM's cover: the fetched box-art sidecar when one exists â€”
 /// otherwise `None` so the card falls back to the console art.
-fn rom_cover(p: &Path) -> Option<library::CoverSrc> {
+fn rom_cover(p: &Path, key: &str) -> Option<library::CoverSrc> {
+    if key == ARCADE_SECTION {
+        return emu_meta::initial_arcade_cover(p).map(library::CoverSrc::File);
+    }
     let c = emu_meta::cover_path(p);
     c.exists().then_some(library::CoverSrc::File(c))
 }
@@ -835,11 +858,11 @@ fn rom_cover(p: &Path) -> Option<library::CoverSrc> {
 /// A section tile's cover stack, bottom layer first / top cover last
 /// (album_row's fan order): the top is the first game's box art when
 /// `use_first` (console art otherwise, or when that game has none),
-/// and up to 3 more games peek out beneath it — the strip's hover fan
+/// and up to 3 more games peek out beneath it â€” the strip's hover fan
 /// spreads them like an album's covers. A single-cover stack left the
 /// fan nothing to spread. Discs of one game count once (Galerians'
 /// three identical covers fanning out would read as a glitch). Only
-/// the first few tracks are probed — each probe is a file stat.
+/// the first few tracks are probed â€” each probe is a file stat.
 fn section_cover_stack(
     tracks: &[PathBuf],
     use_first: bool,
@@ -888,8 +911,8 @@ fn console_art(art_dir: Option<&Path>, key: &str) -> Vec<library::CoverSrc> {
         .unwrap_or_default()
 }
 
-/// The section tile's catalog key — stored in the synthetic
-/// `emu:<key>` dir so strip reordering can't break key↔tile mapping.
+/// The section tile's catalog key â€” stored in the synthetic
+/// `emu:<key>` dir so strip reordering can't break keyâ†”tile mapping.
 /// The running 3DS game's layout options: (the core's option spelling, the
 /// game's RetroArch options file, the core-wide one). None outside the
 /// 3DS section, for embedded sessions and for cores without a layout
@@ -953,9 +976,9 @@ fn section_key(sec: &library::Album) -> String {
         .to_string()
 }
 
-/// Console sections — (key, display title, art asset stem). Lacrima
+/// Console sections â€” (key, display title, art asset stem). Lacrima
 /// *discovers* sections by enumerating Assets/Consoles (a console with
-/// no art file gets no card — Nintendo DS has none), orders them by
+/// no art file gets no card â€” Nintendo DS has none), orders them by
 /// filename (that's why GameCube's `GC.png` precedes `Genesis.png`),
 /// and derives titles via the catalog's display-name lookup.
 const CONSOLES: &[(&str, &str, &str)] = &[
@@ -986,7 +1009,7 @@ const CONSOLES: &[(&str, &str, &str)] = &[
 
 /// 384px thumbnails of Lacrima's Assets/Consoles art, embedded so the
 /// exe stays self-contained. Extracted to the data dir at startup and
-/// referenced as `CoverSrc::File` — the row's decode/cache path then
+/// referenced as `CoverSrc::File` â€” the row's decode/cache path then
 /// handles them like any folder cover.
 const ART: &[(&str, &[u8])] = &[
     ("3DS", include_bytes!("../../assets/consoles/3DS.png")),
@@ -1018,11 +1041,11 @@ const ART: &[(&str, &[u8])] = &[
 ];
 
 /// Extract the embedded console art into `<data>/Assets/Consoles/`
-/// (only missing/stale files are rewritten) — returns the dir.
+/// (only missing/stale files are rewritten) â€” returns the dir.
 /// Right-cluster slot packing for the emulation control band: `rx`
 /// walks left from the band's right edge in 110s steps. A slot whose
-/// 60s button would reach into the centered pause button's zone — or
-/// land on an already-placed icon (`taken` centers) — parks at
+/// 60s button would reach into the centered pause button's zone â€” or
+/// land on an already-placed icon (`taken` centers) â€” parks at
 /// `left_next` instead: the gap between the left toggles and the
 /// pause, while room remains. `force_park` unconditionally parks the
 /// slot (the balance split picks the innermost icons this way).
@@ -1056,7 +1079,7 @@ fn band_slot(
     x
 }
 
-/// Where a carousel Play action goes (Lacrima's PlayCommand →
+/// Where a carousel Play action goes (Lacrima's PlayCommand â†’
 /// RequestEmulatorLaunch shape): the running game only un-dismisses
 /// the capture viewport; a different game while a session runs
 /// queues a pending launch and closes the emulator first; no
@@ -1082,8 +1105,8 @@ fn play_route(session_on: bool, running_same: bool) -> PlayRoute {
 /// ordinal at which slots should start parking left, so the band
 /// reads symmetric around the centered pause (`n_left` icons already
 /// occupy the left side). The right side keeps `ceil(total/2)` icons
-/// when the room allows it, bounded by `right_cap`; the overflow —
-/// at most `left_cap` — parks left.
+/// when the room allows it, bounded by `right_cap`; the overflow â€”
+/// at most `left_cap` â€” parks left.
 fn band_spill_from(n_left: usize, n_right: usize, right_cap: usize, left_cap: usize) -> usize {
     let right_target = ((n_left + n_right + 1) / 2).min(right_cap).min(n_right);
     n_right - (n_right - right_target).min(left_cap)
@@ -1124,10 +1147,10 @@ fn extract_art() -> Option<PathBuf> {
 /// refreshes); `None` means a handler-exe install (the result is a
 /// path written to `emulators[handler]`).
 pub struct DlJob {
-    /// `spec.handler` — the `cfg.emulators` key for exe installs and
+    /// `spec.handler` â€” the `cfg.emulators` key for exe installs and
     /// the `installed_hint` key to invalidate.
     pub handler: &'static str,
-    /// `spec.name` — the display name for the "installed" line.
+    /// `spec.name` â€” the display name for the "installed" line.
     pub name: &'static str,
     /// Libretro core-pack section, when this is a core download.
     pub cores: Option<libretro::Section>,
@@ -1137,35 +1160,35 @@ pub struct DlJob {
 
 /// Per-view state for Emulation.
 pub struct EmuView {
-    /// The console-section strip — Lacrima's EmulationListView shares
+    /// The console-section strip â€” Lacrima's EmulationListView shares
     /// the album-row control, so does ours.
     pub row: album_row::AlbumRow,
     /// Section tiles: one synthesized `Album` per console; `dir` is a
     /// synthetic `emu:` key and `covers` the extracted console art.
     pub sections: Vec<library::Album>,
-    /// Section-strip visibility — Lacrima's IsAlbumListCollapsed
+    /// Section-strip visibility â€” Lacrima's IsAlbumListCollapsed
     /// (session-only, not persisted).
     pub list_open: bool,
-    /// The item search pill (RomSearch) — filtering lands with items.
+    /// The item search pill (RomSearch) â€” filtering lands with items.
     pub search: search_pill::SearchPill,
-    /// The selected section index — drives the item-area header.
+    /// The selected section index â€” drives the item-area header.
     pub active: Option<usize>,
-    /// Settings tab: which console cards are expanded (IsExpanded —
+    /// Settings tab: which console cards are expanded (IsExpanded â€”
     /// session-only like Lacrima's view-model state).
     pub expanded: HashSet<String>,
-    /// The item list — the same `Carousel` the audio view drives
+    /// The item list â€” the same `Carousel` the audio view drives
     /// (carousel default, cover-layout modes, search filter,
     /// hold-to-lift reorder), in ROM mode (Add Roms / Scan Folder /
     /// Remove / Clear Section menus).
     pub cards: carousel::Carousel,
-    /// Games of the active section — the persisted list the cards
+    /// Games of the active section â€” the persisted list the cards
     /// view renders; `sections[active].tracks` mirrors it.
     pub items: Vec<PathBuf>,
     /// Which section key `items` belongs to.
     pub loaded_key: Option<String>,
-    /// In-flight metadata/cover resolver for the loaded section —
+    /// In-flight metadata/cover resolver for the loaded section â€”
     /// titles + downloaded covers stream back as they resolve.
-    /// In-flight cover/title resolvers — each paired with a cancel
+    /// In-flight cover/title resolvers â€” each paired with a cancel
     /// flag so Clear Section Cache can stop the workers' sidecar
     /// writes, not just drop their results (Lacrima's
     /// CancelAllAlbumCoverScans).
@@ -1178,25 +1201,25 @@ pub struct EmuView {
     pub pending_delete: Option<Vec<PathBuf>>,
     /// Running emulator session (Xenia launch + WGC capture).
     pub session: Option<Session>,
-    /// IsEmulatorViewportDismissed — the user switched back to the
+    /// IsEmulatorViewportDismissed â€” the user switched back to the
     /// card list while the game keeps running underneath.
     pub viewport_dismissed: bool,
-    /// Lacrima's IsFullscreen — the game fills the whole SCREEN: the
+    /// Lacrima's IsFullscreen â€” the game fills the whole SCREEN: the
     /// app window goes to real OS fullscreen and every piece of
     /// chrome (band, strip, search, cards) hides. Esc/double-click
     /// exits and restores the previous windowed state.
     pub game_fs: bool,
-    /// Whether WE put the window into fullscreen for `game_fs` —
+    /// Whether WE put the window into fullscreen for `game_fs` â€”
     /// leaving restores the prior windowed state only in that case.
     fs_drove: bool,
     /// The Fullscreen(true) request actually landed (win_fs observed
-    /// true) — distinguishes "in flight" from "user exited".
+    /// true) â€” distinguishes "in flight" from "user exited".
     fs_seen: bool,
-    /// Maximized flag captured on entry — restored on exit.
+    /// Maximized flag captured on entry â€” restored on exit.
     fs_prev_max: bool,
     /// The OS cursor is hidden while the capture owns the screen.
     cursor_hidden: bool,
-    /// Presentation-rect tween state — `pres_anim` tweens from
+    /// Presentation-rect tween state â€” `pres_anim` tweens from
     /// `pres_from` toward the live target over a fixed duration, but
     /// ONLY when `pres_fs` observes a fullscreen transition; any
     /// other target motion (the strip's eased slide, resizes) is
@@ -1205,7 +1228,7 @@ pub struct EmuView {
     pres_from: Rect,
     pres_t: f32,
     pres_fs: bool,
-    /// Aspect-fit ↔ aspect-fill blend — a fixed 0.55s cubic tween
+    /// Aspect-fit â†” aspect-fill blend â€” a fixed 0.55s cubic tween
     /// (same profile/duration as the strip slide) so every moving
     /// part shares one choreography instead of fighting.
     crop_t: f32,
@@ -1213,10 +1236,10 @@ pub struct EmuView {
     crop_target: f32,
     crop_prog: f32,
     /// Debug: records the capture rect trajectory while the strip
-    /// slide or fs tween runs → %LOCALAPPDATA%\AES_Oxide\motion.log
+    /// slide or fs tween runs â†’ %LOCALAPPDATA%\AES_Oxide\motion.log
     motion_log: Option<std::fs::File>,
     motion_t0: std::time::Instant,
-    /// CapturePresentationOpacity — eased 0..1 fade of the opaque
+    /// CapturePresentationOpacity â€” eased 0..1 fade of the opaque
     /// session layer over the carousel (0.3s like Lacrima's
     /// DoubleTransition).
     pub cap_t: f32,
@@ -1226,46 +1249,46 @@ pub struct EmuView {
     /// egui texture captured frames upload into.
     pub frame_tex: Option<egui::TextureHandle>,
     /// The producer's display-aspect hint for the current frame
-    /// (`FrameSlot::aspect`) — 0.0 = square pixels. Read by the fit
+    /// (`FrameSlot::aspect`) â€” 0.0 = square pixels. Read by the fit
     /// and the fill/fit threshold so non-square-pixel cores (PSX
-    /// native modes → 4:3) present stretched-to-shape, not cropped
+    /// native modes â†’ 4:3) present stretched-to-shape, not cropped
     /// or window-boxed at pixel aspect.
     frame_aspect: f32,
     /// Back-cover letterbox fill (EmulationUseBackCoverLetterboxFill):
     /// the game whose "Back Cover" `.meta` payload `letterbox_tex`
-    /// holds — kept through the fade-out after the session ends.
+    /// holds â€” kept through the fade-out after the session ends.
     letterbox_key: Option<PathBuf>,
     letterbox_tex: Option<egui::TextureHandle>,
     /// Last frame seq uploaded into `frame_tex`.
     pub frame_seq: u64,
-    /// Persistent frame staging buffer — swapped with the capture
+    /// Persistent frame staging buffer â€” swapped with the capture
     /// slot so neither side allocates per frame.
     frame_buf: Vec<u8>,
     /// One-line notice for the item area (launch errors, hints).
     pub notice: Option<String>,
     /// In-flight emulator downloads (handler install or Libretro
-    /// core pack), keyed by the OWNING card's section ("GBA") — the
+    /// core pack), keyed by the OWNING card's section ("GBA") â€” the
     /// progress bar renders only there and its button disables only
     /// there; other cards can still start their own downloads. A
-    /// finished job is released by whichever card renders first —
+    /// finished job is released by whichever card renders first â€”
     /// the job carries the handler/name/section so the result lands
     /// in the right slot regardless.
     pub dl: HashMap<String, DlJob>,
-    /// Last download result line per card (owner key → message).
+    /// Last download result line per card (owner key â†’ message).
     pub dl_msg: HashMap<String, String>,
-    /// Cached `spec.installed_exe` results per handler — the
+    /// Cached `spec.installed_exe` results per handler â€” the
     /// resolvers walk the whole managed install (RetroArch alone is
     /// ~10k files) and this ran once per expanded card per frame,
     /// which is what made the settings tab crawl during/after a
     /// download.
     installed_hint: HashMap<String, (std::time::Instant, Option<PathBuf>)>,
-    /// Cached Libretro core list per section — catalog read +
+    /// Cached Libretro core list per section â€” catalog read +
     /// per-core file stats, refreshed at most once a second instead
     /// of every frame. A single-slot cache thrashed between expanded
-    /// RetroArch cards (each frame: key mismatch → filesystem scan).
+    /// RetroArch cards (each frame: key mismatch â†’ filesystem scan).
     cores_hint: HashMap<String, (std::time::Instant, Vec<libretro::CoreInfo>)>,
     /// The PSX BIOS selector's choices (label, value), rescanned every
-    /// ~1.5 s — folder scans per frame would stall the settings card.
+    /// ~1.5 s â€” folder scans per frame would stall the settings card.
     bios_hint: Option<(std::time::Instant, Vec<(String, String)>)>,
     /// Whether the 32X boot ROMs are in their folder (the AruanGEN 32X
     /// row's "Real BIOS" choice), re-checked every ~1.5 s.
@@ -1288,80 +1311,80 @@ pub struct EmuView {
     pub shad_cheats: shadps4_overlay::ShadPs4CheatsOverlay,
     /// Cemu per-game Graphic Packs overlay (CemuGraphicPacksOverlay).
     pub cemu_packs: cemu_overlay::CemuGraphicPacksOverlay,
-    /// Xenia profile-creation prompt — opens when the X360 section is
+    /// Xenia profile-creation prompt â€” opens when the X360 section is
     /// entered and no profile exists under the Xenia content dir.
     pub prof_prompt: xenia_overlay::ProfilePrompt,
     /// Set by open_section when the prompt should fire once `view()`
     /// runs (open needs a Context for the fade seed).
     prof_want: bool,
-    /// Section-entry update check — spawned the first time a section
+    /// Section-entry update check â€” spawned the first time a section
     /// with a managed handler is entered (section key + shared
     /// result), polled in `view()`.
     upd_check: Option<(String, emu_dl::VerShared)>,
-    /// Handler ids already checked this run — one check per handler
+    /// Handler ids already checked this run â€” one check per handler
     /// so the shared RetroArch/Dolphin installs don't prompt from
     /// every backed section or spawn duplicate downloads.
     upd_checked: HashSet<String>,
-    /// Sections whose update prompt was skipped — the band shows an
+    /// Sections whose update prompt was skipped â€” the band shows an
     /// update icon while one is active so it stays reachable. Maps
     /// the section key to the subtitle its prompt showed.
     upd_skipped: HashMap<String, String>,
-    /// The "update available" prompt — same confirm dialog the
+    /// The "update available" prompt â€” same confirm dialog the
     /// fullscreen-exit and delete prompts use.
     upd_open: bool,
-    /// Painted fade (trails `upd_open`) + focused button — mirrors
+    /// Painted fade (trails `upd_open`) + focused button â€” mirrors
     /// main.rs's FsExitPrompt fields.
     upd_vis: f32,
     upd_sel: usize,
-    /// Dialog text for the open prompt — the section key it belongs
-    /// to, "installed → latest" for the subtitle.
+    /// Dialog text for the open prompt â€” the section key it belongs
+    /// to, "installed â†’ latest" for the subtitle.
     upd_key: String,
     upd_subtitle: String,
-    /// The running update job — `Some` turns the prompt into its
+    /// The running update job â€” `Some` turns the prompt into its
     /// progress/status view until the worker reports done.
     upd_job: Option<emu_dl::Shared>,
-    /// Launch pipeline — config prep + Session::start run on a
+    /// Launch pipeline â€” config prep + Session::start run on a
     /// worker; the result lands here (Lacrima's LaunchEmulatorAsync
     /// Task.Run shape so template downloads never stall the UI).
     pub launch_rx: Option<mpsc::Receiver<Result<Session, String>>>,
-    /// ScanFolder — the directory walk runs on a worker (big trees
+    /// ScanFolder â€” the directory walk runs on a worker (big trees
     /// stall the UI otherwise); found ROMs land here.
     pub scan_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
     /// Set when `cfg.emulators`/`cfg.games`/`cfg.section_order`/
-    /// `cfg.default_handlers` changed — main persists.
+    /// `cfg.default_handlers` changed â€” main persists.
     pub settings_dirty: bool,
     /// Capture render-options panel open (Lacrima's
-    /// RenderOptionsOverlay) — right-side slide panel.
+    /// RenderOptionsOverlay) â€” right-side slide panel.
     pub render_open: bool,
     /// The 3DS stylus press began over the free touch screen
     /// (`input_gate::held_gesture`).
     stylus_armed: bool,
-    /// The loaded section's live render options — written through to
+    /// The loaded section's live render options â€” written through to
     /// `cfg.render` and pushed into the session's RenderShared.
     pub render: settings::RenderOpts,
     /// Set when `render` changed so view() writes it into cfg.
     render_dirty: bool,
-    /// Extracted handler-exe icon for the setup button — keyed by
+    /// Extracted handler-exe icon for the setup button â€” keyed by
     /// the resolved exe path so a handler switch reloads it.
     handler_icon_key: Option<String>,
     handler_icon: Option<egui::TextureHandle>,
-    /// Resolved handler exe for the setup button — cached on the
+    /// Resolved handler exe for the setup button â€” cached on the
     /// "handler|configured-path" pair so the band doesn't stat the
     /// filesystem every frame.
     setup_exe_key: String,
     setup_exe: Option<PathBuf>,
-    /// Stats-overlay + pillarbox state — the same bundle the
+    /// Stats-overlay + pillarbox state â€” the same bundle the
     /// Re/Decomp capture draw uses (`CapFx`).
     fx: CapFx,
-    /// Extracted console-art dir — the strip tiles' fallback cover.
+    /// Extracted console-art dir â€” the strip tiles' fallback cover.
     art_dir: Option<PathBuf>,
-    /// Last-seen `use_first_item_cover` — a settings flip re-themes
-    /// every section tile (first ROM cover ⇄ console art).
+    /// Last-seen `use_first_item_cover` â€” a settings flip re-themes
+    /// every section tile (first ROM cover â‡„ console art).
     prev_first_cover: bool,
     /// GPU capture-shader pipelines (Lacrima's Shader file ComboBox)
-    /// — `None` when the egui backend isn't wgpu.
+    /// â€” `None` when the egui backend isn't wgpu.
     pub cap_shader: Option<crate::emulation::cap_shader::CaptureShader>,
-    /// The imported zero-copy ring — frames are sampled straight from
+    /// The imported zero-copy ring â€” frames are sampled straight from
     /// the D3D11 shared textures (Lacrima's GPU interop); `None` puts
     /// us on the CPU-mirror path (same as Lacrima's fallback).
     gpu_cap: Option<crate::emulation::cap_shader::ImportedRing>,
@@ -1371,46 +1394,46 @@ pub struct EmuView {
     /// published op batch (kept for repaints + pause).
     psx_hw: Option<Arc<Mutex<psx_gpu::HwRenderer>>>,
     psx_frame: Option<Arc<psx_gpu::HwFrame>>,
-    /// Generation whose import already failed — don't retry every
+    /// Generation whose import already failed â€” don't retry every
     /// frame; a new generation (size change) gets a fresh attempt.
     gpu_failed_gen: u64,
-    /// Why the last import failed — surfaced in the stats overlay
-    /// ("CPU capture (…)") instead of silently falling back.
+    /// Why the last import failed â€” surfaced in the stats overlay
+    /// ("CPU capture (â€¦)") instead of silently falling back.
     gpu_err: Option<String>,
-    /// Last CPU frame-slot seq consumed — separate from `frame_seq`,
+    /// Last CPU frame-slot seq consumed â€” separate from `frame_seq`,
     /// which tracks the GPU ring on the zero-copy path.
     direct_size: Option<(usize, usize)>,
     slot_seq: u64,
-    /// "Reboot" context-menu request — relaunches the running game at
+    /// "Reboot" context-menu request â€” relaunches the running game at
     /// the view level where `cfg` is in scope.
     reboot: bool,
     /// A UI close request (power button, "Close Emulator" menu item)
-    /// parked for the caller — it owns the confirm prompt that guards
+    /// parked for the caller â€” it owns the confirm prompt that guards
     /// every session stop.
     close_req: bool,
-    /// Lacrima's `_pendingEmulatorLaunchRequest` — a double-click on
+    /// Lacrima's `_pendingEmulatorLaunchRequest` â€” a double-click on
     /// another game while a session runs stores the request here and
     /// closes the running emulator; it fires once the old session is
     /// fully gone (TryLaunchPendingEmulatorRequest).
     pending_launch: Option<PathBuf>,
     /// An in-flight embedded-core launch (AruanCPSX / AruanNEX) that came
     /// from the section's
-    /// implicit default — if the core refuses the set, the same game
+    /// implicit default â€” if the core refuses the set, the same game
     /// relaunches through RetroArch instead of showing the error.
     embedded_fallback: Option<PathBuf>,
     /// The external handler that fallback launches through
     /// (`external_fallback`: Flycast for DC, RetroArch elsewhere).
     embedded_fallback_to: &'static str,
-    /// Input tunnel — pointer/keys over the capture forward to the
+    /// Input tunnel â€” pointer/keys over the capture forward to the
     /// hidden emulator window via PostMessage so its own UI (Xenia's
     /// sign-in prompts etc.) is reachable. Session-only; Esc or the
     /// band button releases it.
     pub input_tun: bool,
-    /// The live frame mapping the tunnel needs — `(dest, uv)` —
+    /// The live frame mapping the tunnel needs â€” `(dest, uv)` â€”
     /// refreshed every frame the session draw path computes them.
     tun_map: Option<(Rect, Rect)>,
     /// The client rect's sub-rect inside the captured frame (window
-    /// chrome correction) — cached so the end-of-session fade keeps
+    /// chrome correction) â€” cached so the end-of-session fade keeps
     /// the same crop after the session drops.
     client_uv: Option<Rect>,
     /// Held mouse-button mask (MK_* bits on Windows, BTN_* bits off
@@ -1418,12 +1441,12 @@ pub struct EmuView {
     /// key flags.
     tun_buttons: u8,
     tun_mods: u8,
-    /// Diagnostics — forwarded-event count + last post result, shown
+    /// Diagnostics â€” forwarded-event count + last post result, shown
     /// in the stats overlay so tunnel issues are visible instead of
     /// silently dead.
     pub tun_sent: u32,
     pub tun_dbg: Option<String>,
-    /// Transient gamepad hot-plug note — (text, timestamp); drawn
+    /// Transient gamepad hot-plug note â€” (text, timestamp); drawn
     /// bottom-left with a hold + brief fade like the tunnel badge.
     pad_note: Option<(String, std::time::Instant)>,
 }
@@ -1431,7 +1454,7 @@ pub struct EmuView {
 impl EmuView {
     /// Fresh capture for a newly started session: the old ring, seqs,
     /// last frame and the embedded-PSX renderer all belong to the dead
-    /// session. The renderer especially — it persisted across games
+    /// session. The renderer especially â€” it persisted across games
     /// (only a scale change rebuilt it), so a new game scanned out the
     /// previous game's last frame until its own boot drew over it, and
     /// its VRAM texture kept the old game's textures/palettes (never
@@ -1576,7 +1599,7 @@ impl EmuView {
         }
     }
 
-    /// Lacrima's EmulationUseFirstItemCover — when on, a section tile
+    /// Lacrima's EmulationUseFirstItemCover â€” when on, a section tile
     /// wears its first ROM's box art (console art when that ROM has no
     /// cover yet); when off, tiles always show console art.
     pub fn refresh_section_covers(&mut self, cfg: &settings::Emulation) {
@@ -1587,7 +1610,7 @@ impl EmuView {
                 &sec.tracks,
                 cfg.use_first_item_cover,
                 console_art(art_dir.as_deref(), &key),
-                &|p| rom_cover(p),
+                &|p| rom_cover(p, &key),
             );
             if sec.covers != want {
                 sec.covers = want;
@@ -1596,7 +1619,7 @@ impl EmuView {
     }
 
     /// Load persisted game lists into the section tiles and apply
-    /// the saved strip order (called once at startup — the strip
+    /// the saved strip order (called once at startup â€” the strip
     /// counts read `tracks.len()`).
     pub fn seed_games(&mut self, cfg: &settings::Emulation) {
         for sec in &mut self.sections {
@@ -1631,7 +1654,7 @@ impl EmuView {
         self.refresh_section_covers(cfg);
     }
 
-    /// The active section's console art — the cards' fallback cover
+    /// The active section's console art â€” the cards' fallback cover
     /// (always console art even when tiles wear the first-ROM cover).
     fn fallback_cover(&self) -> Option<library::CoverSrc> {
         let key = self
@@ -1643,11 +1666,11 @@ impl EmuView {
             .next()
     }
 
-    /// Select + load a section — the shared body of the strip's
+    /// Select + load a section â€” the shared body of the strip's
     /// double-click and keyboard Enter paths. Switching sections while
     /// a game is being captured means the user wants the list: the
     /// presentation is dismissed so the newly opened section shows
-    /// (the game keeps running underneath — same side effects as the
+    /// (the game keeps running underneath â€” same side effects as the
     /// band's viewport toggle).
     pub fn activate_section(&mut self, i: usize, cfg: &settings::Emulation) {
         let switching = self.active != Some(i);
@@ -1658,7 +1681,7 @@ impl EmuView {
         }
     }
 
-    /// Dismiss the capture viewport — the ⇄ band button's hide
+    /// Dismiss the capture viewport â€” the â‡„ band button's hide
     /// half: the card list comes back, so fullscreen capture and
     /// the input tunnel no longer have anything to drive.
     pub fn dismiss_viewport(&mut self) {
@@ -1667,7 +1690,7 @@ impl EmuView {
         self.input_tun = false;
     }
 
-    /// The band's ⇄ switch — capture ↔ card list, shared by the
+    /// The band's â‡„ switch â€” capture â†” card list, shared by the
     /// band button and Ctrl+S.
     pub fn toggle_viewport(&mut self) {
         if self.viewport_dismissed {
@@ -1677,7 +1700,7 @@ impl EmuView {
         }
     }
 
-    /// Capture fullscreen — the capture's double-click, the session
+    /// Capture fullscreen â€” the capture's double-click, the session
     /// context-menu "Fullscreen" entry and Ctrl+E all share this.
     /// Entering also un-dismisses the viewport: `game_fs` alone is a
     /// no-op while the capture isn't on screen, and asking for
@@ -1689,13 +1712,13 @@ impl EmuView {
         }
     }
 
-    /// The input-tunnel toggle — the band's pointer icon and Ctrl+M:
+    /// The input-tunnel toggle â€” the band's pointer icon and Ctrl+M:
     /// while lit, clicks/keys over the capture PostMessage into the
-    /// emulator's hidden window. A no-op for the embedded core — it
+    /// emulator's hidden window. A no-op for the embedded core â€” it
     /// has no window to tunnel into (its pad reads egui key state
     /// directly), so the flag only ever clears there.
     pub fn toggle_input_tunnel(&mut self) {
-        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::Md(_) | Session::N3ds(_) | Session::N64(_) | Session::Dc(_) | Session::Sat(_))) {
+        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::Psp(_) | Session::Md(_) | Session::N3ds(_) | Session::N64(_) | Session::Dc(_) | Session::Sat(_))) {
             self.input_tun = false;
             return;
         }
@@ -1707,7 +1730,7 @@ impl EmuView {
         }
     }
 
-    /// Play a card by path — the carousel's `Action::Play` routing
+    /// Play a card by path â€” the carousel's `Action::Play` routing
     /// as a method so keyboard Enter shares it: the running game
     /// just un-dismisses the viewport, a different game queues
     /// behind the running session's close, no session launches
@@ -1733,7 +1756,7 @@ impl EmuView {
         }
         self.loaded_key = Some(key.clone());
         // Xenia can't show its own "create a profile" dialog through
-        // the hidden capture window — if no profile exists on disk,
+        // the hidden capture window â€” if no profile exists on disk,
         // surface our own prompt once per section entry. (Computed
         // before `key` moves into the resolver below.)
         self.prof_want = key == XENIA_SECTION
@@ -1741,7 +1764,7 @@ impl EmuView {
             && !self.prof_prompt.is_open()
             && xenia_storage(cfg).is_some_and(|r| xenia_profile::find_xuids(&r).is_empty());
         // First entry this run: with the section's handler installed,
-        // check for an upstream update in the background — `view()`
+        // check for an upstream update in the background â€” `view()`
         // opens the prompt if the versions differ. Keyed by handler
         // (RetroArch covers nine sections, Dolphin two) so a shared
         // install only prompts once and can't queue parallel
@@ -1760,7 +1783,7 @@ impl EmuView {
                 }
             }
         }
-        // Per-section render options (Lacrima's SectionSettings) —
+        // Per-section render options (Lacrima's SectionSettings) â€”
         // the panel edits this live copy.
         self.render = section_render(cfg, &key);
         self.items = cfg
@@ -1771,7 +1794,7 @@ impl EmuView {
         self.sections[i].tracks = self.items.clone();
         self.cards.open_roms(
             &self.sections[i],
-            &rom_cover,
+            &|p| rom_cover(p, &key),
             console_art(self.art_dir.as_deref(), &key)
                 .into_iter()
                 .next(),
@@ -1790,7 +1813,7 @@ impl EmuView {
         self.notice = None;
     }
 
-    /// Resolved titles + fetched covers from the worker — applied to
+    /// Resolved titles + fetched covers from the worker â€” applied to
     /// the card items as they stream in.
     fn drain_meta(&mut self, cfg: &settings::Emulation, ctx: &egui::Context) {
         let mut i = 0;
@@ -1816,7 +1839,7 @@ impl EmuView {
                         if let Some(cov) = info.cover {
                             let src = library::CoverSrc::File(cov);
                             // A re-fetched old auto cover: same sidecar
-                            // path, new bytes — drop the decoded texture.
+                            // path, new bytes â€” drop the decoded texture.
                             if info.cover_replaced {
                                 self.row.invalidate_cover(&src);
                             }
@@ -1857,7 +1880,7 @@ impl EmuView {
                 ctx.request_repaint_after(due - now);
             }
         }
-        // Resolvers still in flight — keep repainting so results
+        // Resolvers still in flight â€” keep repainting so results
         // land without waiting on input events.
         if !self.meta_rxs.is_empty() {
             ctx.request_repaint();
@@ -1869,9 +1892,10 @@ impl EmuView {
     /// view so order/selection stay consistent), then persist.
     pub fn add_games(&mut self, cfg: &mut settings::Emulation, paths: Vec<PathBuf>) {
         let fallback = self.fallback_cover();
+        let key = self.loaded_key.clone().unwrap_or_default();
         let mut added = Vec::new();
         for p in paths {
-            if self.cards.add_rom(p.clone(), &rom_cover, &fallback) {
+            if self.cards.add_rom(p.clone(), &|p| rom_cover(p, &key), &fallback) {
                 self.items.push(p.clone());
                 added.push(p);
             }
@@ -1911,11 +1935,11 @@ impl EmuView {
         self.sync_games(cfg);
     }
 
-    /// ClearAlbumCache — delete the fetch sidecars (`.img` cover +
+    /// ClearAlbumCache â€” delete the fetch sidecars (`.img` cover +
     /// `.title` name) for every loaded rom, reset the cards to their
     /// fallback art, and re-run the resolver so titles/covers rebuild
-    /// from scratch (Lacrima's ClearAlbumCacheCommand). User data —
-    /// the `.meta` doc + editor images — is preserved.
+    /// from scratch (Lacrima's ClearAlbumCacheCommand). User data â€”
+    /// the `.meta` doc + editor images â€” is preserved.
     pub fn clear_section_cache(&mut self) {
         let Some(key) = self.loaded_key.clone() else {
             return;
@@ -1924,7 +1948,7 @@ impl EmuView {
             return;
         }
         // Stale in-flight results would re-apply covers we just
-        // deleted — drop the receivers AND cancel the workers so their
+        // deleted â€” drop the receivers AND cancel the workers so their
         // sidecar writes can't race the fresh refetch (Lacrima's
         // CancelAllAlbumCoverScans).
         for (_, c) in &self.meta_rxs {
@@ -1935,11 +1959,11 @@ impl EmuView {
             emu_meta::clear_cache(p);
         }
         if let Some(i) = self.sections.iter().position(|c| section_key(c) == key) {
-            // Reload with no cached covers — cards show the fallback
+            // Reload with no cached covers â€” cards show the fallback
             // art until the resolver streams fresh results in.
             self.cards.open_roms(
                 &self.sections[i],
-                &rom_cover,
+                &|p| rom_cover(p, &key),
                 console_art(self.art_dir.as_deref(), &key)
                     .into_iter()
                     .next(),
@@ -1959,7 +1983,7 @@ impl EmuView {
         self.notice = Some(REFETCH_NOTICE.into());
     }
 
-    /// The handler id that launches the loaded section — Lacrima's
+    /// The handler id that launches the loaded section â€” Lacrima's
     /// `SelectedHandlerId` (the section's default handler), falling
     /// back to the one wired handler for X360.
     pub fn active_handler(&self, cfg: &settings::Emulation) -> Option<String> {
@@ -1970,7 +1994,7 @@ impl EmuView {
         fallback_handler(key).map(str::to_string)
     }
 
-    /// Resolve the section handler's executable — the configured
+    /// Resolve the section handler's executable â€” the configured
     /// path when it exists, else the managed install. Shared by
     /// game launches and the handler-setup button. The result is
     /// cached on the handler-id + configured-path pair (Lacrima's
@@ -1981,10 +2005,10 @@ impl EmuView {
     }
 
     /// `setup_exe` for an explicit handler id (the launch path may
-    /// run a handler other than the section default — the AruanCPSX
-    /// → RetroArch fallback).
+    /// run a handler other than the section default â€” the AruanCPSX
+    /// â†’ RetroArch fallback).
     fn handler_exe(&mut self, cfg: &settings::Emulation, handler: String) -> Option<PathBuf> {
-        // A built-in core's "path" is its firmware (the PSX BIOS) — it
+        // A built-in core's "path" is its firmware (the PSX BIOS) â€” it
         // existed, so it used to resolve as the setup "exe": no icon,
         // and a click tried to launch the BIOS file.
         if is_builtin_handler(&handler) {
@@ -2010,8 +2034,8 @@ impl EmuView {
                     CEMU_HANDLER => emu_dl::cemu_exe(),
                     EDEN_HANDLER => emu_dl::eden_exe(),
                     RETROARCH_HANDLER => emu_dl::retroarch_exe(),
-                    // Built-in cores — there's no executable at all.
-                    ARUANPSX_HANDLER | ARUANCPSX_HANDLER | ARUANNEX_HANDLER | ARUANGEN_HANDLER => None,
+                    // Built-in cores â€” there's no executable at all.
+                    ARUANPSX_HANDLER | ARUANCPSX_HANDLER | ARUANNEX_HANDLER | ARUANGEN_HANDLER | ARUANPSP_HANDLER => None,
                     _ => None,
                 }
             };
@@ -2019,7 +2043,7 @@ impl EmuView {
         self.setup_exe.clone()
     }
 
-    /// Launch `game` through the section's default handler — resolves
+    /// Launch `game` through the section's default handler â€” resolves
     /// the render window, hides it, and starts WGC capture on a
     /// worker thread.
     pub fn launch(&mut self, cfg: &settings::Emulation, game: &Path) {
@@ -2038,7 +2062,7 @@ impl EmuView {
         }
     }
 
-    /// `launch` with an explicit handler — the AruanCPSX→RetroArch
+    /// `launch` with an explicit handler â€” the AruanCPSXâ†’RetroArch
     /// fallback relaunches through here.
     fn launch_with(&mut self, cfg: &settings::Emulation, game: &Path, handler: Option<String>) {
         self.notice = None;
@@ -2047,10 +2071,12 @@ impl EmuView {
             "launch request game={} handler={handler:?}",
             game.display()
         ));
-        // Embedded AruanCPSX / AruanNEX / AruanGEN — no exe, no firmware.
+        // Embedded AruanCPSX / AruanNEX / AruanGEN â€” no exe, no firmware.
         // Unpinned (the section's fallback default), a game the core
         // can't run goes to RetroArch.
-        if matches!(handler.as_deref(), Some(ARUANCPSX_HANDLER | ARUANNEX_HANDLER | ARUANGEN_HANDLER)) {
+        if matches!(handler.as_deref(), Some(ARUANCPSX_HANDLER | ARUANARCADE_HANDLER | ARUANNEX_HANDLER | ARUANGEN_HANDLER | ARUANPSP_HANDLER)) {
+            let arcade = handler.as_deref() == Some(ARUANARCADE_HANDLER);
+            let portable = handler.as_deref() == Some(ARUANPSP_HANDLER);
             let nes = handler.as_deref() == Some(ARUANNEX_HANDLER);
             let md = handler.as_deref() == Some(ARUANGEN_HANDLER);
             // AruanGEN: the 32X section runs the Mega Drive + 32X.
@@ -2074,15 +2100,55 @@ impl EmuView {
                 .loaded_key
                 .as_deref()
                 .is_some_and(|k| cfg.default_handlers.contains_key(k));
-            if !pinned {
+            if !pinned && !portable && !arcade {
                 self.embedded_fallback = Some(game.to_path_buf());
                 self.embedded_fallback_to = external_fallback(self.loaded_key.as_deref());
             }
+            let display = if portable && std::env::var("AES_DIRECT_GPU").as_deref() != Ok("0") {
+                self.cap_shader.as_ref().map(cap_shader::CaptureShader::display_device)
+            } else {
+                None
+            };
             let layout_3ds = cfg.three_ds_layout;
             let (tx, rx) = mpsc::channel();
             let g = game.to_path_buf();
             std::thread::spawn(move || {
-                let s = if sega_saturn {
+                let s = if arcade {
+                    use aruanarcade::ArcadeSet;
+                    aruanarcade::load(&g)
+                        .map_err(|e| format!("AruanArcade could not load this board: {e}"))
+                        .and_then(|set| match set {
+                            ArcadeSet::Cps(roms) => cps::Session::start_roms(&g, roms).map(Session::Cps),
+                            ArcadeSet::Sega(cart) => dc::Session::start_cart(&g, cart).map(Session::Dc),
+                            ArcadeSet::Cave(roms) => cps::Session::start_cave(&g, roms).map(Session::Cps),
+                            ArcadeSet::Seta(roms) => cps::Session::start_seta(&g, roms).map(Session::Cps),
+                            ArcadeSet::SegaSys(roms) => cps::Session::start_segasys(&g, roms).map(Session::Cps),
+                            ArcadeSet::Boxing(roms) => cps::Session::start_boxing(&g, roms).map(Session::Cps),
+                            ArcadeSet::K963(roms) => cps::Session::start_k963(&g, roms).map(Session::Cps),
+                            ArcadeSet::M84(roms) => cps::Session::start_m84(&g, roms).map(Session::Cps),
+                            ArcadeSet::Irem(roms) => cps::Session::start_irem(&g, roms).map(Session::Cps),
+                            ArcadeSet::Technos(roms) => cps::Session::start_technos(&g, roms).map(Session::Cps),
+                            ArcadeSet::System32(roms) => cps::Session::start_system32(&g, roms).map(Session::Cps),
+                            ArcadeSet::K224(roms) => cps::Session::start_k224(&g, roms).map(Session::Cps),
+                            ArcadeSet::K775(roms) => cps::Session::start_k775(&g, roms).map(Session::Cps),
+                            ArcadeSet::Rohga(roms) => cps::Session::start_rohga(&g, roms).map(Session::Cps),
+                            ArcadeSet::Rare(roms) => cps::Session::start_ti(&g, roms).map(Session::Cps),
+                            ArcadeSet::Midway(roms) => cps::Session::start_ti(&g, roms).map(Session::Cps),
+                            ArcadeSet::Barrier(roms) => cps::Session::start_barrier(&g, roms).map(Session::Cps),
+                            ArcadeSet::Pgm(roms) => cps::Session::start_pgm(&g, roms).map(Session::Cps),
+                            ArcadeSet::F3(roms) => cps::Session::start_f3(&g, roms).map(Session::Cps),
+                            ArcadeSet::F2(roms) => cps::Session::start_f2(&g, roms).map(Session::Cps),
+                            ArcadeSet::Tnzs(roms) => cps::Session::start_tnzs(&g, roms).map(Session::Cps),
+                            ArcadeSet::Konami(roms) => cps::Session::start_konami(&g, roms).map(Session::Cps),
+                            ArcadeSet::Mvs(roms) => cps::Session::start_mvs(&g, roms).map(Session::Cps),
+                            ArcadeSet::FinalFight2(program) => snes::Session::start_cabinet(&g, program, true).map(Session::Snes),
+                            ArcadeSet::KiCabinet(program) => snes::Session::start_cabinet(&g, program, false).map(Session::Snes),
+                            ArcadeSet::Namco(roms) => psx::Session::start_namco(&g, roms).map(Session::Psx),
+                            ArcadeSet::Ssv(roms) => cps::Session::start_ssv(&g, roms).map(Session::Cps),
+                        })
+                } else if portable {
+                    psp::Session::start(&g, display).map(Session::Psp)
+                } else if sega_saturn {
                     saturn::Session::start_with(&g, sat_bios).map(Session::Sat)
                 } else if dreamcast {
                     dc::Session::start_lang(&g, dc_bios, dc_lang).map(Session::Dc)
@@ -2111,19 +2177,19 @@ impl EmuView {
             // The N64 / 3DS / Dreamcast sessions return at once (their
             // workers load the game): no launch text flashing over the
             // carousel.
-            self.notice = (!n64 && !n3ds && !dreamcast && !sega_saturn).then(|| {
+            self.notice = (!portable && !n64 && !n3ds && !dreamcast && !sega_saturn).then(|| {
                 if md {
-                    "Preparing AruanGEN…"
+                    "Preparing AruanGENâ€¦"
                 } else if nes {
-                    "Preparing AruanNEX…"
+                    "Preparing AruanNEXâ€¦"
                 } else {
-                    "Preparing AruanCPSX…"
+                    "Preparing AruanCPSXâ€¦"
                 }
                 .into()
             });
             return;
         }
-        // Embedded AruanPSX — the core runs in-process: no exe to
+        // Embedded AruanPSX â€” the core runs in-process: no exe to
         // resolve, no window to hide or capture. The BIOS dump is
         // the only external dependency.
         if handler.as_deref() == Some(ARUANPSX_HANDLER) {
@@ -2137,7 +2203,7 @@ impl EmuView {
                 let _ = tx.send(psx::Session::start(&bios, &g).map(Session::Psx));
             });
             self.launch_rx = Some(rx);
-            self.notice = Some("Preparing AruanPSX…".into());
+            self.notice = Some("Preparing AruanPSXâ€¦".into());
             return;
         }
         let Some(kind) = handler_kind(handler.as_deref()) else {
@@ -2161,12 +2227,12 @@ impl EmuView {
         };
         let Some(exe) = handler.clone().and_then(|h| self.handler_exe(cfg, h)) else {
             self.notice = Some(format!(
-                "No {name} executable — set a path or press Download in Settings → Emulation"
+                "No {name} executable â€” set a path or press Download in Settings â†’ Emulation"
             ));
             xenia::session_log(&format!("launch aborted: no {name} exe"));
             return;
         };
-        // A qtlauncher selection upgrades to the sibling core exe —
+        // A qtlauncher selection upgrades to the sibling core exe â€”
         // the launcher ignores `-g` (Lacrima's
         // ResolveShadPs4ExecutablePath).
         let exe = if kind == xenia::Kind::Shadps4 {
@@ -2174,7 +2240,7 @@ impl EmuView {
         } else {
             exe
         };
-        // RetroArch needs the section's selected core for `-L` — the
+        // RetroArch needs the section's selected core for `-L` â€” the
         // combobox selection (or the first installed core) is the
         // default. The section decides WHICH Libretro set (3DS cores
         // for 3DS, N64 cores for N64).
@@ -2192,7 +2258,7 @@ impl EmuView {
                 .map(|c| c.core_path)
             {
                 Some(core) => {
-                    // Lacrima's TryGetSaturnBiosValidationError — the
+                    // Lacrima's TryGetSaturnBiosValidationError â€” the
                     // saturn handler refuses to launch without BIOS in
                     // the frontend system dir (the core would spawn and
                     // instantly die on "content load failed" otherwise).
@@ -2207,7 +2273,7 @@ impl EmuView {
                 }
                 None => {
                     self.notice = Some(format!(
-                        "No {} core installed — press Download all cores in Settings → Emulation",
+                        "No {} core installed â€” press Download all cores in Settings â†’ Emulation",
                         section.label()
                     ));
                     xenia::session_log(&format!("launch aborted: no {} core", section.label()));
@@ -2225,7 +2291,7 @@ impl EmuView {
             }
         }
         // Per-section capture pool depth (Lacrima's LowLatencyCapture
-        // → FramePoolSize 1 vs 2).
+        // â†’ FramePoolSize 1 vs 2).
         let low_latency = self
             .loaded_key
             .as_deref()
@@ -2233,12 +2299,12 @@ impl EmuView {
             .map(|r| r.low_latency)
             .unwrap_or(true);
         // LaunchEmulatorAsync: PrepareConfigForLaunch merges the
-        // game's custom config onto the template before boot —
+        // game's custom config onto the template before boot â€”
         // on a worker since the first run may download it.
         let (tx, rx) = mpsc::channel();
         let g = game.to_path_buf();
         std::thread::spawn(move || {
-            // Signed-in slot 0 — the profile we provisioned (or any
+            // Signed-in slot 0 â€” the profile we provisioned (or any
             // existing one) logs in without Xenia's NoProfileDialog,
             // which can't be clicked through the hidden capture
             // window.
@@ -2263,7 +2329,7 @@ impl EmuView {
             );
         });
         self.launch_rx = Some(rx);
-        self.notice = Some(format!("Preparing {name}…"));
+        self.notice = Some(format!("Preparing {name}â€¦"));
     }
 
     /// Ask the running session to close the emulator.
@@ -2271,6 +2337,14 @@ impl EmuView {
         if let Some(s) = &self.session {
             s.stop();
         }
+    }
+
+    /// Stop frame production before the window and GPU resources are torn down.
+    pub fn begin_shutdown(&mut self) {
+        self.stop_session();
+        self.pending_launch = None;
+        self.launch_rx = None;
+        self.stop_rumble();
     }
 
     /// The app is closing: stop the pads' vibration and let it apply
@@ -2281,13 +2355,13 @@ impl EmuView {
         }
     }
 
-    /// Flag a close request — the caller turns it into the Switch-style
+    /// Flag a close request â€” the caller turns it into the Switch-style
     /// "Close emulator?" confirm instead of stopping directly.
     pub fn request_close(&mut self) {
         self.close_req = true;
     }
 
-    /// Consume a parked close request — once, so a stale flag can't
+    /// Consume a parked close request â€” once, so a stale flag can't
     /// reopen the prompt after it's been answered.
     pub fn take_close_request(&mut self) -> bool {
         std::mem::replace(&mut self.close_req, false)
@@ -2312,7 +2386,7 @@ pub fn view(
     s: f32,
 ) {
     let row_rect = crate::album_row_rect(content, s);
-    // Section-strip collapse — Lacrima's MaxHeightToggleBehavior
+    // Section-strip collapse â€” Lacrima's MaxHeightToggleBehavior
     // (0.55s CubicEaseInOut), the same animation the music strip uses.
     let list_t = crate::ease_in_out_cubic(ui.ctx().animate_bool_with_time(
         ui.scope_id().with("emu-sections-open"),
@@ -2331,7 +2405,7 @@ pub fn view(
     );
     let menu_band = Rect::from_min_max(Pos2::new(content.min.x, menu_top), content.max);
     let upper = Rect::from_min_max(content.min, Pos2::new(content.max.x, band.min.y));
-    // The item area at the slide's ENDPOINT — `upper` itself animates
+    // The item area at the slide's ENDPOINT â€” `upper` itself animates
     // with `list_t`, so the stable fit/fill decisions in the capture
     // layer must look at where the slide is heading, not the rect as
     // it eases past intermediate aspects (else the fill flag flips
@@ -2345,13 +2419,13 @@ pub fn view(
     );
 
     let painter = ui.painter().clone();
-    // Row 0's Border Background=#FF000000 — a pure black item area.
+    // Row 0's Border Background=#FF000000 â€” a pure black item area.
     painter.rect_filled(upper, 0.0, Color32::BLACK.gamma_multiply(alpha));
 
     // Diagnostics: AES_AUTOLAUNCH=<rom path> opens the game's section
-    // and launches it through the real UI path — the same call chain
-    // a carousel double-click takes (open_section → launch →
-    // Session::start → viewport capture). Lets a harness reproduce
+    // and launches it through the real UI path â€” the same call chain
+    // a carousel double-click takes (open_section â†’ launch â†’
+    // Session::start â†’ viewport capture). Lets a harness reproduce
     // app-side launches without UI automation.
     static AUTOLAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !AUTOLAUNCH.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -2373,7 +2447,7 @@ pub fn view(
         }
     }
 
-    // The overlays own the pointer while one is up — cards, the
+    // The overlays own the pointer while one is up â€” cards, the
     // section strip and the band stop receiving input.
     let interactive = interactive
         && !emu.editor.is_open()
@@ -2386,14 +2460,14 @@ pub fn view(
         && !emu.prof_prompt.is_open()
         && !emu.upd_open;
 
-    // open_section flagged a missing Xenia profile — open the prompt
+    // open_section flagged a missing Xenia profile â€” open the prompt
     // (deferred to here because open() seeds the fade on the ctx).
     if emu.prof_want {
         emu.prof_want = false;
         emu.prof_prompt.open(ui.ctx());
     }
 
-    // The section-entry update check — resolves on a worker; a real
+    // The section-entry update check â€” resolves on a worker; a real
     // version bump opens the same confirm dialog the fullscreen-exit
     // prompt uses. A failed/ambiguous lookup quietly drops the check.
     if let Some((key, check)) = &emu.upd_check {
@@ -2406,7 +2480,7 @@ pub fn view(
                     if installed.as_deref() != Some(latest.as_str()) {
                         emu.upd_key = key;
                         emu.upd_subtitle = format!(
-                            "{}: {} installed → {} available",
+                            "{}: {} installed â†’ {} available",
                             spec.name,
                             installed.unwrap_or_else(|| "unknown".into()),
                             latest
@@ -2421,7 +2495,7 @@ pub fn view(
         }
     }
 
-    // Async launch — the worker merged the custom config and spawned
+    // Async launch â€” the worker merged the custom config and spawned
     // Xenia; the session lands here.
     if let Some(rx) = &emu.launch_rx {
         match rx.try_recv() {
@@ -2431,11 +2505,11 @@ pub fn view(
                 if s.game_loaded() {
                     emu.embedded_fallback = None;
                 }
-                // ReloadArcadeLockedPillarboxCropFromMetadata — the
+                // ReloadArcadeLockedPillarboxCropFromMetadata â€” the
                 // per-ROM locked crop wins over auto-detection.
                 emu.fx.pillar_lock = crate::emulation::emu_meta::locked_crop(s.game());
                 emu.reset_session_frames();
-                // Embedded-PSX render opts — the persisted internal
+                // Embedded-PSX render opts â€” the persisted internal
                 // scale/texture filter flow to the worker before its
                 // first frame. Without a wgpu backend the scale
                 // stays 1x (the hw path can't present otherwise).
@@ -2451,7 +2525,7 @@ pub fn view(
                     px.set_true_color(emu.render.true_color);
                     px.set_pgxp(emu.render.pgxp);
                 }
-                // Embedded-N64 picture options — the persisted N64
+                // Embedded-N64 picture options â€” the persisted N64
                 // section's internal scale and VI filters (CPU path, no
                 // wgpu requirement).
                 if let Session::N64(ns) = &s {
@@ -2477,13 +2551,17 @@ pub fn view(
                     ss.set_upscale(emu.render.saturn_upscale as u32);
                     ss.set_texture_smoothing(emu.render.saturn_smooth);
                 }
+                if let Session::Psp(ps) = &s {
+                    ps.set_upscale(emu.render.psp_upscale);
+                    ps.set_2d_texture_smoothing(emu.render.psp_smooth_2d);
+                }
                 emu.session = Some(s);
                 emu.launch_rx = None;
                 emu.notice = None;
                 emu.fx.stats_instant = None;
                 emu.fx.stats_seq = 0;
                 emu.fx.frametimes.clear();
-                // A fresh launch always opens on the game — the
+                // A fresh launch always opens on the game â€” the
                 // presentation fades in over the carousel.
                 emu.viewport_dismissed = false;
             }
@@ -2503,13 +2581,13 @@ pub fn view(
             Err(mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
             Err(mpsc::TryRecvError::Disconnected) => {
                 xenia::session_log("launch worker died before producing a session");
-                emu.notice = Some("Launch failed (worker died — see session.log)".into());
+                emu.notice = Some("Launch failed (worker died â€” see session.log)".into());
                 emu.launch_rx = None;
             }
         }
     }
 
-    // Folder scan finished on the worker — merge what it found.
+    // Folder scan finished on the worker â€” merge what it found.
     if let Some(rx) = &emu.scan_rx {
         match rx.try_recv() {
             Ok(paths) => {
@@ -2525,7 +2603,7 @@ pub fn view(
         }
     }
 
-    // "Reboot" from the capture context menu — close the session
+    // "Reboot" from the capture context menu â€” close the session
     // (Drop kills the process) and relaunch the same game.
     if emu.reboot {
         emu.reboot = false;
@@ -2534,10 +2612,10 @@ pub fn view(
         }
     }
 
-    // SelectedCaptureAspectRatio is display-side only — the saved
+    // SelectedCaptureAspectRatio is display-side only â€” the saved
     // aspect_key folds into frame_dest_uv's dest/crop each draw. The
     // game window is never resized (a hidden window's renderer can
-    // die on SetWindowPos and never recover — the "aspect change →
+    // die on SetWindowPos and never recover â€” the "aspect change â†’
     // black capture" bug).
     // Session teardown once the emulator reports exit. The last
     // captured frame stays mounted so the presentation layer can fade
@@ -2549,7 +2627,7 @@ pub fn view(
     if emu.session.as_mut().is_some_and(|s| s.finished()) {
         let load_error = emu.session.as_ref().and_then(Session::load_error);
         // A hw-mode PSX session never fed the CPU mirror during
-        // scaled play — the stale frame under it (e.g. the BIOS
+        // scaled play â€” the stale frame under it (e.g. the BIOS
         // logo) must not flash back in during the fade-out.
         if emu
             .session
@@ -2565,7 +2643,7 @@ pub fn view(
         emu.game_fs = false;
         emu.input_tun = false;
         emu.psx_frame = None;
-        // TryLaunchPendingEmulatorRequest — the queued double-click
+        // TryLaunchPendingEmulatorRequest â€” the queued double-click
         // fires only once the replaced session is fully reaped.
         if let Some(game) = emu.pending_launch.take() {
             emu.launch(cfg, &game);
@@ -2574,7 +2652,7 @@ pub fn view(
         }
     }
 
-    // The opaque capture layer fades in/out over the carousel —
+    // The opaque capture layer fades in/out over the carousel â€”
     // ~0.3s, same duration as Lacrima's transition.
     let cap_target = emu.session.is_some() && !emu.viewport_dismissed;
     let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
@@ -2584,17 +2662,17 @@ pub fn view(
     if emu.cap_t > 0.0 || emu.cap_t != before {
         ui.ctx().request_repaint();
     } else if emu.session.is_some() {
-        // Hidden session — the layer isn't painting frames, so only
+        // Hidden session â€” the layer isn't painting frames, so only
         // poll occasionally for emulator exit instead of repainting
         // every vsync.
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(250));
     }
-    // The fade finished — drop the stale frame texture + ring.
+    // The fade finished â€” drop the stale frame texture + ring.
     if emu.session.is_none() && emu.cap_t <= 0.0 {
         emu.direct_size = None;
         emu.frame_tex = None;
-        // The PSX scaled target is up to 8192x4096 RGBA — don't hold
+        // The PSX scaled target is up to 8192x4096 RGBA â€” don't hold
         // it (or the old game's VRAM) while no session runs.
         emu.psx_hw = None;
         emu.gpu_cap = None;
@@ -2603,7 +2681,7 @@ pub fn view(
         emu.frame_buf = Vec::new();
     }
 
-    // Live render options → the capture thread's swizzle reads these
+    // Live render options â†’ the capture thread's swizzle reads these
     // atomics each frame, so panel edits land on the very next
     // captured frame.
     if let Some(session) = &emu.session {
@@ -2628,7 +2706,7 @@ pub fn view(
     } else if let Some(st) = cfg.stats {
         emu.render.apply_stats(&st);
     }
-    // DisableVSync — Lacrima unthrottles the capture host's render
+    // DisableVSync â€” Lacrima unthrottles the capture host's render
     // loop. Our presentation is repaint-driven, so the equivalent is
     // a continuous repaint while a session is visible: frames
     // present at display rate regardless of capture arrival timing.
@@ -2645,7 +2723,7 @@ pub fn view(
     // Resolved titles + fetched covers land on the card items.
     emu.drain_meta(cfg, ui.ctx());
 
-    // The carousel stays mounted under the capture layer — cards keep
+    // The carousel stays mounted under the capture layer â€” cards keep
     // receiving input only once the layer is mostly faded out. While
     // the layer is fully opaque the cards aren't painted at all.
     if emu.active.is_some() && cap_a < 0.999 {
@@ -2672,7 +2750,7 @@ pub fn view(
     }
     // Game-fullscreen rides on the app's real fullscreen window mode
     // (the F12 path): entering sends Fullscreen(true), leaving restores
-    // the previous windowed/maximized state — but only when we were
+    // the previous windowed/maximized state â€” but only when we were
     // the ones who drove it. If the user leaves fullscreen through
     // the app (F12 / the exit prompt), game_fs follows instead of
     // fighting it.
@@ -2686,7 +2764,7 @@ pub fn view(
         emu.fs_drove = true;
         emu.fs_seen = false;
         emu.fs_prev_max = win_max;
-        // set_fullscreen pairs Fullscreen with Decorations(false) —
+        // set_fullscreen pairs Fullscreen with Decorations(false) â€”
         // the bare command leaves winit's 1px shadow inset, a
         // desktop strip across the top of the fullscreen capture.
         crate::set_fullscreen(ui.ctx(), true);
@@ -2695,7 +2773,7 @@ pub fn view(
         emu.fs_seen = true; // the request landed at least once
     }
     if emu.fs_drove && emu.fs_seen && !win_fs {
-        // The window left fullscreen without us (F12, exit prompt) —
+        // The window left fullscreen without us (F12, exit prompt) â€”
         // the flag follows the actual state.
         emu.fs_drove = false;
         emu.fs_seen = false;
@@ -2711,16 +2789,16 @@ pub fn view(
             .send_viewport_cmd(egui::ViewportCommand::Maximized(emu.fs_prev_max));
     }
     // Lacrima's IsFullscreen: the capture stretches over the whole
-    // view (which, in fullscreen, is the whole screen — the title bar
+    // view (which, in fullscreen, is the whole screen â€” the title bar
     // collapses too) and the band/strip/search disappear.
     let fs = emu.game_fs && win_fs && emu.session.is_some() && !emu.viewport_dismissed;
     let pres_target = if fs { content } else { upper };
-    // Presentation motion: the rect follows its target 1:1 — the
+    // Presentation motion: the rect follows its target 1:1 â€” the
     // album strip's own eased slide drives the capture directly.
     // The ONLY discrete retarget is `fs` flipping (fullscreen enter/
     // exit jumps between `upper` and `content`); that engages a
     // fixed 0.45s cubic tween from wherever the rect currently is.
-    // No delta heuristics — a mid-slide frame hitch moves the target
+    // No delta heuristics â€” a mid-slide frame hitch moves the target
     // and the capture together instead of stalling the capture.
     {
         if !emu.pres_anim.is_finite() {
@@ -2747,7 +2825,7 @@ pub fn view(
         }
     }
     let pres_rect = emu.pres_anim;
-    // Motion debug — while the strip slide or the fs tween runs,
+    // Motion debug â€” while the strip slide or the fs tween runs,
     // record the presentation rect trajectory + frame dt to
     // motion.log so capture stalls are diagnosable from real data.
     {
@@ -2766,7 +2844,7 @@ pub fn view(
             emu.motion_log = None;
         }
     }
-    // Hide the OS cursor while the game owns the screen — except
+    // Hide the OS cursor while the game owns the screen â€” except
     // while the input tunnel owns it, when the cursor is the user's
     // pointer into the emulator's own UI.
     let want_hidden = fs && !emu.input_tun;
@@ -2776,7 +2854,7 @@ pub fn view(
             .send_viewport_cmd(egui::ViewportCommand::CursorVisible(!want_hidden));
     }
     if emu.cap_t > 0.0 {
-        // `stable` is the destination the slide is heading TO — the
+        // `stable` is the destination the slide is heading TO â€” the
         // fullscreen content rect, or `upper` at list_t's endpoint.
         // Fit/fill decisions key off this so nothing mid-transition
         // can flip the crop state.
@@ -2792,12 +2870,12 @@ pub fn view(
             cfg.back_cover_letterbox_fill,
         );
     }
-    // The input tunnel — while it owns the session, pointer/key
+    // The input tunnel â€” while it owns the session, pointer/key
     // events inside the frame rect PostMessage to the hidden
     // emulator window so its own UI is reachable. Esc releases it
-    // (handled in the global Esc chain, which runs after this — the
+    // (handled in the global Esc chain, which runs after this â€” the
     // forward loop just never sends Escape). The embedded core has
-    // no window to post into — the pad reads egui key state directly
+    // no window to post into â€” the pad reads egui key state directly
     // whenever the play view is up, no tunnel engagement needed.
     if let Some(Session::Psx(ps)) = emu.session.as_mut() {
         psx_pad_input(
@@ -2852,6 +2930,20 @@ pub fn view(
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
+    } else if let Some(Session::Psp(ps)) = emu.session.as_mut() {
+        if let Some(n) = ps.gamepad.pump() {
+            emu.pad_note = Some((n, std::time::Instant::now()));
+        }
+        if interactive && cap_a > 0.5 {
+            state_keys(ui, &*ps, &mut emu.pad_note);
+            if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+                ps.request_dump();
+            }
+            let (keys, stick) = psp_pad_keys(ui, ps.gamepad.sticks().0);
+            ps.pad(keys | ps.gamepad.digital(), stick);
+        } else {
+            ps.pad(0, [0.0; 2]);
+        }
     } else if let Some(Session::Gba(gs)) = emu.session.as_mut() {
         gba_pad_input(
             ui,
@@ -2925,7 +3017,7 @@ pub fn view(
                 open_editor = true;
                 ui.close();
             }
-            // SetCaptureAspectRatio — resizes the emulator window so
+            // SetCaptureAspectRatio â€” resizes the emulator window so
             // the capture's native aspect changes; saved per section.
             ui.menu_button("Aspect Ratio", |ui| {
                 for (key, label) in [
@@ -2950,14 +3042,49 @@ pub fn view(
             });
             // The capture shader, switchable while playing (the same
             // choice as the Rendering panel's Shader list, per section).
+            let arcade_section = emu.loaded_key.as_deref() == Some(ARCADE_SECTION);
             if shader_menu(ui, emu.cap_shader.as_ref(), &mut emu.render.shader) {
-                if emu.session.as_ref().and_then(Session::dc).is_some() {
+                if arcade_section {
+                    emu.render.arcade_smooth = false;
+                } else if emu.session.as_ref().and_then(Session::dc).is_some() {
                     emu.render.dc_smooth = false;
                 } else if let Some(ss) = emu.session.as_ref().and_then(Session::sat) {
                     emu.render.saturn_smooth = false;
                     ss.set_texture_smoothing(false);
                 }
                 emu.render_dirty = true;
+            }
+            if arcade_section {
+                ui.menu_button("2D Filter", |ui| {
+                    for (smooth, label) in [(false, "Game Default"), (true, "Smooth Edges")] {
+                        if ui.add_enabled(
+                            !smooth || emu.cap_shader.is_some(),
+                            egui::Button::selectable(emu.render.arcade_smooth == smooth, label),
+                        ).clicked() {
+                            emu.render.arcade_smooth = smooth;
+                            emu.render_dirty = true;
+                            ui.close();
+                        }
+                    }
+                    ui.label(RichText::new("Smooth Edges replaces the display shader while active.").weak());
+                });
+            }
+            if let Some(Session::Psp(ps)) = emu.session.as_ref() {
+                if ui.checkbox(&mut emu.render.psp_smooth_2d, "Smooth 2D Textures").changed() {
+                    ps.set_2d_texture_smoothing(emu.render.psp_smooth_2d);
+                    emu.render_dirty = true;
+                }
+                let auto = format!("Auto (now {}x)", ps.active_upscale());
+                ui.menu_button("Internal Resolution", |ui| {
+                    for (value, label) in dc_upscale_choices(&auto) {
+                        if ui.selectable_label(emu.render.psp_upscale == value, label).clicked() {
+                            emu.render.psp_upscale = value;
+                            emu.render_dirty = true;
+                            ps.set_upscale(value);
+                            ui.close();
+                        }
+                    }
+                });
             }
             // Embedded 3DS: the screen layout switches live.
             if let Some(Session::N3ds(ns)) = emu.session.as_ref() {
@@ -2979,7 +3106,7 @@ pub fn view(
                     }
                 });
             }
-            // Embedded 3DS — the 3D is drawn at k x k pixels per screen
+            // Embedded 3DS â€” the 3D is drawn at k x k pixels per screen
             // pixel (the game's own memory keeps the native picture).
             if let Some(Session::N3ds(ns)) = emu.session.as_ref() {
                 let now = ns.active_upscale();
@@ -3008,7 +3135,7 @@ pub fn view(
                     }
                 });
             }
-            // Embedded Saturn — VDP1 / VDP2 on the GPU at k x the console's
+            // Embedded Saturn â€” VDP1 / VDP2 on the GPU at k x the console's
             // resolution (the frame buffers keep the native picture).
             if let Some(ss) = emu.session.as_ref().and_then(Session::sat) {
                 let now = ss.active_upscale();
@@ -3053,13 +3180,13 @@ pub fn view(
                     for (v, label) in saturn::cartridge_choices() {
                         if ui.add(egui::Button::selectable(current == v, label)).clicked() {
                             ss.request_cartridge(v);
-                            emu.pad_note = Some(("Cartridge changed — restarting".to_string(), std::time::Instant::now()));
+                            emu.pad_note = Some(("Cartridge changed â€” restarting".to_string(), std::time::Instant::now()));
                             ui.close();
                         }
                     }
                 });
             }
-            // Embedded Dreamcast — the GPU renderer draws at k x the
+            // Embedded Dreamcast â€” the GPU renderer draws at k x the
             // console's resolution (video memory keeps the native picture).
             if let Some(ds) = emu.session.as_ref().and_then(Session::dc) {
                 let now = ds.active_upscale();
@@ -3083,19 +3210,21 @@ pub fn view(
                         }
                     }
                 });
-                ui.menu_button("2D Filter", |ui| {
-                    for (enabled, label) in [(false, "Game Default"), (true, "Smooth Edges")] {
-                        if ui.add_enabled(
-                            !enabled || emu.cap_shader.is_some(),
-                            egui::Button::selectable(emu.render.dc_smooth == enabled, label),
-                        ).clicked() {
-                            emu.render.dc_smooth = enabled;
-                            emu.render_dirty = true;
-                            ui.close();
+                if !arcade_section {
+                    ui.menu_button("2D Filter", |ui| {
+                        for (enabled, label) in [(false, "Game Default"), (true, "Smooth Edges")] {
+                            if ui.add_enabled(
+                                !enabled || emu.cap_shader.is_some(),
+                                egui::Button::selectable(emu.render.dc_smooth == enabled, label),
+                            ).clicked() {
+                                emu.render.dc_smooth = enabled;
+                                emu.render_dirty = true;
+                                ui.close();
+                            }
                         }
-                    }
-                    ui.label(RichText::new("Smooth Edges replaces the display shader while active.").weak());
-                });
+                        ui.label(RichText::new("Smooth Edges replaces the display shader while active.").weak());
+                    });
+                }
                 // The other discs of a multi-disc game (found next to this
                 // one by name): the drive's lid opens and closes on the
                 // chosen disc, as when it is changed on the console.
@@ -3134,7 +3263,7 @@ pub fn view(
                         // 3DS launch writes it into that game's options.
                         cfg.three_ds_layout = n3ds::pack_layout(l, sw);
                         let note = match retro_layout::write(&core, &game_opt, &core_opt, l, sw) {
-                            Ok(()) => "Screen layout saved — it applies when the game restarts (Reboot)".to_string(),
+                            Ok(()) => "Screen layout saved â€” it applies when the game restarts (Reboot)".to_string(),
                             Err(e) => format!("Screen layout not saved: {e}"),
                         };
                         emu.pad_note = Some((note, std::time::Instant::now()));
@@ -3177,7 +3306,7 @@ pub fn view(
                     let auto = match cs.detected_rotation() {
                         ROTATION_V => "Auto (vertical)",
                         ROTATION_H => "Auto (horizontal)",
-                        _ => "Auto (detecting…)",
+                        _ => "Auto (detectingâ€¦)",
                     };
                     for (v, label) in [
                         (ROTATION_AUTO, auto),
@@ -3219,7 +3348,7 @@ pub fn view(
                     }
                 });
             }
-            // Embedded N64 — the core draws a sharper copy of each frame
+            // Embedded N64 â€” the core draws a sharper copy of each frame
             // for the screen (the game's own framebuffer stays native),
             // and the VI's soft filters can be switched off.
             if emu.session.as_ref().and_then(Session::n64).is_some() {
@@ -3293,7 +3422,7 @@ pub fn view(
                     }
                 });
             }
-            // Embedded core only — the host-GPU backend renders at
+            // Embedded core only â€” the host-GPU backend renders at
             // the chosen internal scale; 1x is the native CPU path.
             // Requires the wgpu backend (cap_shader is its device).
             if emu
@@ -3347,7 +3476,7 @@ pub fn view(
                         }
                     }
                 });
-                // Unquantized 24-bit output — drops the framebuffer's
+                // Unquantized 24-bit output â€” drops the framebuffer's
                 // 5-bit quantization + dither (gradient banding).
                 ui.menu_button("Color Depth", |ui| {
                     for (v, label) in [(false, "15-bit (native)"), (true, "24-bit (true color)")] {
@@ -3366,7 +3495,7 @@ pub fn view(
                         }
                     }
                 });
-                // PGXP-style sub-pixel vertex positions — removes the
+                // PGXP-style sub-pixel vertex positions â€” removes the
                 // geometry wobble caused by the GTE's integer snap.
                 // Only affects the host-GPU prim stream.
                 ui.menu_button("Geometry Precision", |ui| {
@@ -3387,12 +3516,12 @@ pub fn view(
                     }
                 });
             }
-            // Use Current Crop Size — persist the live resolved crop
+            // Use Current Crop Size â€” persist the live resolved crop
             // into the ROM's .meta (SaveCurrentArcadePillarboxCrop).
             if ui.button("Use Current Crop Size").clicked() {
                 // Resolved insets (TryGetPillarboxCrop's _cropLeft/
-                // _cropRight): the debounced target once detected —
-                // which is also what a live lock resolves to — with
+                // _cropRight): the debounced target once detected â€”
+                // which is also what a live lock resolves to â€” with
                 // the animating value as the mid-tween fallback.
                 let (l, r) = if emu.fx.pillar_tgt != (0, 0) {
                     emu.fx.pillar_tgt
@@ -3402,7 +3531,7 @@ pub fn view(
                         emu.fx.pillar_cur.1.round() as u32,
                     )
                 };
-                // Frame width: the GPU ring on the zero-copy path —
+                // Frame width: the GPU ring on the zero-copy path â€”
                 // frame_tex only exists on the CPU mirror.
                 let fw = emu
                     .gpu_cap
@@ -3423,7 +3552,7 @@ pub fn view(
                 }
                 ui.close();
             }
-            // Clear Saved Crop Size — drop the locked crop; detection
+            // Clear Saved Crop Size â€” drop the locked crop; detection
             // resumes next frame (ClearArcadeLockedPillarboxCrop).
             if emu.fx.pillar_lock.is_some() {
                 if ui.button("Clear Saved Crop Size").clicked() {
@@ -3469,7 +3598,7 @@ pub fn view(
     let chrome_hidden = fs && cap_a > 0.5;
 
     if !chrome_hidden {
-        // Row 1 — the 140px control band (Background #E6000000 plus the
+        // Row 1 â€” the 140px control band (Background #E6000000 plus the
         // top Separator that every Lacrima chrome band draws).
         painter.rect_filled(band, 0.0, Color32::from_black_alpha((230.0 * alpha) as u8));
         let line = Stroke::new(s.max(1.0), Color32::from_white_alpha((51.0 * alpha) as u8));
@@ -3492,7 +3621,7 @@ pub fn view(
         // out while the game screen shows (the list toggle always stays).
         let (covers_a, covers_on) = cover_controls(cap_a);
         // Left: the section-list toggle (StackPanel Margin 50,0,0,0,
-        // 60px button — the bar-over-square glyph, lit while open).
+        // 60px button â€” the bar-over-square glyph, lit while open).
         let cy = band.center().y;
         let btn = Rect::from_center_size(
             Pos2::new(band.min.x + 50.0 * s + 30.0 * s, cy),
@@ -3516,21 +3645,21 @@ pub fn view(
         }
         transport::icon_album_list(&painter, btn, emu.list_open, alpha);
 
-        // Right cluster packs from the edge — session-only buttons take
+        // Right cluster packs from the edge â€” session-only buttons take
         // the outer slots: [layout][setup][sliders][tun][power], shrinking
         // to [layout][setup] while no capture runs (the capture-settings
         // and input-tunnel toggles only exist while a game is captured).
         // Narrow bands: a slot that would reach into the centered pause
-        // button parks in the left gap instead — there's room there.
+        // button parks in the left gap instead â€” there's room there.
         let pause = Rect::from_center_size(band.center(), Vec2::splat(80.0 * s));
         let gap = 10.0 * s;
         let session_on = emu.session.is_some();
-        // The viewport toggle lives at min+190 — clamp it left of the
+        // The viewport toggle lives at min+190 â€” clamp it left of the
         // pause zone so a narrow band can't overlap the button either.
         let vp_cx = (band.min.x + 190.0 * s)
             .min(pause.min.x - gap - 30.0 * s)
             .max(band.min.x + 140.0 * s);
-        // Occupied lane centers — the left toggles first; parked and
+        // Occupied lane centers â€” the left toggles first; parked and
         // packed slots append so a late slot can't land on them.
         let mut taken = vec![band.min.x + 80.0 * s];
         if session_on {
@@ -3550,7 +3679,7 @@ pub fn view(
         let upd_on = upd_sub.is_some() && !emu.upd_open;
         let setup_on = !session_on && emu.launch_rx.is_none();
         // The input tunnel only exists for sessions with a foreign
-        // window to PostMessage into — the embedded core takes pad
+        // window to PostMessage into â€” the embedded core takes pad
         // input directly, so its band never shows the pointer icon.
         let has_win = emu
             .session
@@ -3591,12 +3720,12 @@ pub fn view(
         let tun_x = slot(tun_on);
         let sliders_x = slot(session_on);
         let upd_x = slot(upd_on);
-        // The setup tile hides while a game captures or launches —
+        // The setup tile hides while a game captures or launches â€”
         // the dimmed app icon reads as noise over the band.
         let setup_x = slot(setup_on);
         let layout_x = slot(covers_a > 0.001);
 
-        // Capture-settings toggle (Lacrima's ToggleRenderOptions) — the
+        // Capture-settings toggle (Lacrima's ToggleRenderOptions) â€” the
         // sliders glyph; only exists while a session captures.
         if !sliders_x.is_nan() {
             let rb = Rect::from_center_size(Pos2::new(sliders_x, cy), Vec2::splat(60.0 * s));
@@ -3615,10 +3744,10 @@ pub fn view(
             transport::icon_sliders(&painter, rb, emu.render_open, alpha);
         }
 
-        // Input-tunnel toggle — while lit, clicks/keys inside the frame
+        // Input-tunnel toggle â€” while lit, clicks/keys inside the frame
         // reach the emulator's hidden window so its own dialogs are
         // usable in the captured stream. On Linux the same applies when
-        // the session runs embedded in the nested compositor — an
+        // the session runs embedded in the nested compositor â€” an
         // external-window fallback owns its input itself.
         let tun_ok = if cfg!(windows) {
             true
@@ -3635,7 +3764,7 @@ pub fn view(
             .on_hover_text(if emu.input_tun {
                 "Stop Controlling Emulator (Esc)"
             } else {
-                "Control Emulator — clicks and keys reach the game"
+                "Control Emulator â€” clicks and keys reach the game"
             });
             if r.clicked() {
                 emu.toggle_input_tunnel();
@@ -3646,7 +3775,7 @@ pub fn view(
             transport::icon_pointer(&painter, tb, emu.input_tun, alpha);
         }
 
-        // Skipped-update icon — reopens the parked update prompt for
+        // Skipped-update icon â€” reopens the parked update prompt for
         // the active section (its stored subtitle still describes the
         // found version bump).
         if !upd_x.is_nan() {
@@ -3671,21 +3800,21 @@ pub fn view(
             transport::icon_update(&painter, ub, alpha);
         }
 
-        // Handler-setup launch (LaunchCurrentSectionHandlerSetup) —
+        // Handler-setup launch (LaunchCurrentSectionHandlerSetup) â€”
         // spawns the configured emulator with no game so the user can
         // reach its own settings. Disabled while a session runs or a
-        // launch is in flight (Lacrima's CanLaunch… guard).
+        // launch is in flight (Lacrima's CanLaunchâ€¦ guard).
         let setup_exe = emu.setup_exe(cfg);
         let builtin = emu.active_handler(cfg).is_some_and(|h| is_builtin_handler(&h));
-        // Built-in: full-strength icon, but no click — nothing to launch.
+        // Built-in: full-strength icon, but no click â€” nothing to launch.
         let setup_ok = setup_exe.is_some() && !setup_x.is_nan();
-        // The handler's own exe icon (ExtractIconEx → 48px) inside a
-        // rounded-rect button like Lacrima's setup tile — hidden
+        // The handler's own exe icon (ExtractIconEx â†’ 48px) inside a
+        // rounded-rect button like Lacrima's setup tile â€” hidden
         // entirely while a game captures/launches (`setup_x` is NaN),
         // dimmed otherwise when unavailable. The texture stays warm
         // so the tile pops back fully rendered.
         if builtin {
-            // Built into AES — the app's own icon.
+            // Built into AES â€” the app's own icon.
             if emu.handler_icon_key.as_deref() != Some(BUILTIN_ICON_KEY) {
                 emu.handler_icon_key = Some(BUILTIN_ICON_KEY.to_string());
                 let size = aes_icon_size();
@@ -3724,7 +3853,7 @@ pub fn view(
             } else if setup_ok {
                 "Open Emulator Settings".to_string()
             } else {
-                "Open Emulator Settings — no emulator configured".to_string()
+                "Open Emulator Settings â€” no emulator configured".to_string()
             });
             if r.clicked() {
                 if let Some(exe) = &setup_exe {
@@ -3737,7 +3866,7 @@ pub fn view(
             if r.hovered() && setup_ok {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            // The built-in AES icon is informational, not unavailable —
+            // The built-in AES icon is informational, not unavailable â€”
             // full strength even though it doesn't click.
             let icon_a = alpha * if setup_ok || builtin { 1.0 } else { 0.45 };
             let bgr = sb.shrink(4.0 * s);
@@ -3752,7 +3881,7 @@ pub fn view(
                 Stroke::new(s.max(1.0), Color32::from_white_alpha((40.0 * icon_a) as u8)),
                 StrokeKind::Inside,
             );
-            // The icon fills most of the button — Lacrima's setup tile is
+            // The icon fills most of the button â€” Lacrima's setup tile is
             // icon-dominant, not a chip in a big button.
             let ir = bgr.shrink(6.0 * s);
             if let Some(tex) = &emu.handler_icon {
@@ -3763,7 +3892,7 @@ pub fn view(
                     Color32::WHITE.gamma_multiply(icon_a),
                 );
             } else {
-                // Fallback — a gear: hub circle + eight spokes, line-art style.
+                // Fallback â€” a gear: hub circle + eight spokes, line-art style.
                 let c = Color32::from_gray(170).gamma_multiply(icon_a);
                 let stroke = Stroke::new(2.4 * s, c);
                 let ctr = ir.center();
@@ -3783,15 +3912,15 @@ pub fn view(
             }
         }
 
-        // Session controls — Lacrima's IsEmulatorRunning button set:
-        // left adds the viewport toggle (switch list ⇄ game), the center
+        // Session controls â€” Lacrima's IsEmulatorRunning button set:
+        // left adds the viewport toggle (switch list â‡„ game), the center
         // holds pause/play (process suspend/resume), and the right adds
         // the Close-Emulator power button at the far end.
         let mut toggle_viewport = false;
         let mut toggle_pause = false;
         let mut close_emu = false;
         if let Some(session) = &emu.session {
-            // Viewport toggle — directly right of the albums toggle
+            // Viewport toggle â€” directly right of the albums toggle
             // (same 110px button spacing the right cluster uses),
             // clamped off the pause zone above.
             let vp = Rect::from_center_size(Pos2::new(vp_cx, cy), Vec2::splat(60.0 * s));
@@ -3811,7 +3940,7 @@ pub fn view(
             }
             transport::icon_viewport(&painter, vp, !emu.viewport_dismissed, alpha);
 
-            // Center pause/play — NtSuspendProcess/NtResumeProcess, the
+            // Center pause/play â€” NtSuspendProcess/NtResumeProcess, the
             // glyph is Lacrima's circled bars/triangle.
             let pp = pause;
             let r = if interactive {
@@ -3830,7 +3959,7 @@ pub fn view(
             }
             transport::icon_play(&painter, pp, !session.is_paused(), alpha);
 
-            // Close Emulator — the power glyph at the right end of the
+            // Close Emulator â€” the power glyph at the right end of the
             // band (CloseEmulatorCommand), next to the layout icon which
             // slides one slot left to make room.
             let pw = Rect::from_center_size(Pos2::new(pw_x, cy), Vec2::splat(60.0 * s));
@@ -3858,11 +3987,11 @@ pub fn view(
             emu.request_close();
         }
 
-        // Right: the cover-layout cycle (Margin 0,0,50,0) — persists
+        // Right: the cover-layout cycle (Margin 0,0,50,0) â€” persists
         // Emulation.CoverLayoutMode, independent of the music band's
         // Carousel.LayoutMode (Lacrima binds one global CoverLayoutMode
         // to both). While a session runs it makes room for the power
-        // button (Lacrima's right StackPanel order: layout … power …
+        // button (Lacrima's right StackPanel order: layout â€¦ power â€¦
         // volume).
         // Hidden (no slot) while the game screen shows.
         if !layout_x.is_nan() {
@@ -3883,7 +4012,7 @@ pub fn view(
             transport::icon_layout(&painter, btn, cfg.cover_layout_mode.min(2), alpha * covers_a);
         }
 
-        // Row 2 — the section strip slides down out of view while the
+        // Row 2 â€” the section strip slides down out of view while the
         // band holds (same trick as the music album row).
         if list_t > 0.001 {
             let slide = row_rect.translate(Vec2::new(
@@ -3901,8 +4030,8 @@ pub fn view(
                 false,
             ) {
                 // Like the music album row: a single click only selects
-                // the tile — opening a section requires a double-click.
-                // The payload is the tile's `emu:` dir — resolved back
+                // the tile â€” opening a section requires a double-click.
+                // The payload is the tile's `emu:` dir â€” resolved back
                 // to a position here (the row may render a filtered
                 // subset, so indices don't survive the round trip).
                 album_row::Action::Opened(dir) => {
@@ -3912,14 +4041,14 @@ pub fn view(
                         .position(|s| s.dir.to_string_lossy() == dir)
                     {
                         // Load the section's persisted games into the card
-                        // view on first activation — the key travels on the
+                        // view on first activation â€” the key travels on the
                         // tile's `emu:` dir so reordering can't miskey it.
                         emu.activate_section(i, cfg);
                     }
                 }
                 _ => {}
             }
-            // A landed section reorder persists (Lacrima's AlbumOrder) —
+            // A landed section reorder persists (Lacrima's AlbumOrder) â€”
             // the strip restores this order next launch. The loaded-
             // section marker follows its key across the permutation so
             // `active` can't end up pointing at the wrong console.
@@ -3932,9 +4061,9 @@ pub fn view(
             }
         }
 
-        // Item search pill docked top-right (RomSearch — same slot as the
+        // Item search pill docked top-right (RomSearch â€” same slot as the
         // music view's item search). Lacrima hides the search box while
-        // the capture layer is up — it fades with the rest of the chrome.
+        // the capture layer is up â€” it fades with the rest of the chrome.
         if cap_a < 0.999 {
             emu.search.ui(
                 ui,
@@ -3950,7 +4079,7 @@ pub fn view(
         }
 
         // The capture render-options panel (Lacrima's
-        // RenderOptionsOverlay) — slides in from the right over the
+        // RenderOptionsOverlay) â€” slides in from the right over the
         // item area only; the icon band and section strip stay
         // visible like the global settings overlay keeps its chrome.
         let item_area = Rect::from_min_max(content.min, Pos2::new(content.max.x, band.min.y));
@@ -3963,7 +4092,7 @@ pub fn view(
             &mut emu.render,
             emu.session.is_some(),
             emu.cap_shader.as_ref(),
-            PanelRows { n64: n64_rows, dc: dc_rows, sat: sat_rows },
+            PanelRows { n64: n64_rows, dc: dc_rows, sat: sat_rows, psp: matches!(emu.session, Some(Session::Psp(_))) },
             item_area,
             alpha,
             interactive,
@@ -3979,6 +4108,10 @@ pub fn view(
                 ds.set_upscale(emu.render.dc_upscale as u32);
             }
             // So does the Saturn's.
+            if let Some(Session::Psp(ps)) = emu.session.as_ref() {
+                ps.set_upscale(emu.render.psp_upscale);
+                ps.set_2d_texture_smoothing(emu.render.psp_smooth_2d);
+            }
             if let Some(ss) = emu.session.as_ref().and_then(Session::sat) {
                 ss.set_upscale(emu.render.saturn_upscale as u32);
                 ss.set_texture_smoothing(emu.render.saturn_smooth);
@@ -3986,11 +4119,11 @@ pub fn view(
         }
     } // !chrome_hidden
 
-    // The ROM metadata editor paints last — above the cards, the
+    // The ROM metadata editor paints last â€” above the cards, the
     // strip and the search pill.
     if emu.editor.is_open() {
         emu.editor.ui(ui, content, s);
-        // A save rewrites the sidecars — refresh the card's title +
+        // A save rewrites the sidecars â€” refresh the card's title +
         // cover (and the section tile when it wears the first cover).
         if let Some(saved) = emu.editor.take_saved() {
             if let Some(t) = emu_meta::cached_title(&saved) {
@@ -4012,7 +4145,7 @@ pub fn view(
                 emu.row.invalidate_cover(&src);
                 emu.cards.set_cover(&saved, src);
             } else {
-                // Cover removed — back to the console art fallback.
+                // Cover removed â€” back to the console art fallback.
                 emu.row
                     .invalidate_cover(&library::CoverSrc::File(cov.clone()));
                 if let Some(fb) = emu.fallback_cover() {
@@ -4046,16 +4179,16 @@ pub fn view(
             emu.notice = Some(match xenia_storage(cfg) {
                 Some(root) => match xenia_profile::create(&root, &name) {
                     Ok(_) => {
-                        format!("Xenia profile \"{name}\" created — it will sign in on launch.")
+                        format!("Xenia profile \"{name}\" created â€” it will sign in on launch.")
                     }
                     Err(e) => format!("Failed to create the Xenia profile: {e}"),
                 },
-                None => "Failed to create the Xenia profile — no storage root.".into(),
+                None => "Failed to create the Xenia profile â€” no storage root.".into(),
             });
         }
     }
 
-    // Update-available prompt — the same confirm dialog the
+    // Update-available prompt â€” the same confirm dialog the
     // fullscreen-exit/delete prompts use. Update swaps it into a
     // progress/status view that stays up until the worker finishes;
     // Skip parks an update icon in the band for the section.
@@ -4083,7 +4216,7 @@ pub fn view(
                     if let Some(spec) = handler_spec(&upd_key) {
                         // A shared handler (RetroArch, Dolphin) may
                         // already be downloading under a sibling
-                        // section's key — never run two installs of
+                        // section's key â€” never run two installs of
                         // the same emulator into the same directory.
                         if !emu.dl.values().any(|j| j.handler == spec.handler) {
                             let shared = (spec.download)();
@@ -4110,7 +4243,7 @@ pub fn view(
                 crate::DialogAction::None => {}
             }
         } else {
-            // Running phase — same veil/dialog dressing, but a
+            // Running phase â€” same veil/dialog dressing, but a
             // progress bar + status line; closes itself on success,
             // shows the error + Close on failure.
             let (stage, frac, done) = emu
@@ -4135,7 +4268,7 @@ pub fn view(
             ) {
                 UpdPhase::Running => {}
                 UpdPhase::Closed => {
-                    // Success — fade out; a failure's Close lands here
+                    // Success â€” fade out; a failure's Close lands here
                     // too, keeping the band icon so it can be retried.
                     let failed = done.as_ref().is_some_and(|d| d.is_err());
                     emu.upd_open = false;
@@ -4153,13 +4286,13 @@ pub fn view(
 
 /// The update prompt's running phase.
 pub(crate) enum UpdPhase {
-    /// Still downloading/installing — keep the dialog up.
+    /// Still downloading/installing â€” keep the dialog up.
     Running,
     /// Finished and acknowledged (auto on success, Close on error).
     Closed,
 }
 
-/// Progress view for a running emulator update — same veil + scaled
+/// Progress view for a running emulator update â€” same veil + scaled
 /// dialog dressing as `confirm_overlay`, but a status line and a
 /// progress bar instead of buttons. Success closes on its own; a
 /// failure swaps the bar for the error + a Close button.
@@ -4205,7 +4338,7 @@ pub(crate) fn upd_progress_overlay(
         Color32::from_gray(190).gamma_multiply(vis),
     );
     if let Some(err) = err {
-        // Failure — clipped error line above a centered Close button.
+        // Failure â€” clipped error line above a centered Close button.
         let clip = Rect::from_min_max(
             Pos2::new(dlg.min.x + 20.0 * s, dlg.min.y + 82.0 * s),
             Pos2::new(dlg.max.x - 20.0 * s, dlg.min.y + 104.0 * s),
@@ -4249,7 +4382,7 @@ pub(crate) fn upd_progress_overlay(
     if succeeded {
         return UpdPhase::Closed;
     }
-    // Progress bar — same track/fill styling as the settings card's.
+    // Progress bar â€” same track/fill styling as the settings card's.
     let track = Rect::from_min_size(
         Pos2::new(dlg.min.x + 40.0 * s, dlg.min.y + 118.0 * s * pop),
         Vec2::new(dlg.width() - 80.0 * s, 8.0 * s),
@@ -4263,11 +4396,11 @@ pub(crate) fn upd_progress_overlay(
     UpdPhase::Running
 }
 
-/// Overlay header title — the resolved/custom title when present,
+/// Overlay header title â€” the resolved/custom title when present,
 /// else the cleaned file stem.
 fn rom_title(p: &Path) -> String {
     emu_meta::cached_title(p)
-        // A cached 3DS product code is a stale scan artifact — the
+        // A cached 3DS product code is a stale scan artifact â€” the
         // resolver heals it, but headers shouldn't flash it meanwhile.
         .filter(|t| !emu_meta::looks_like_3ds_product_code(t))
         .or_else(|| {
@@ -4278,7 +4411,7 @@ fn rom_title(p: &Path) -> String {
         .unwrap_or_else(|| p.display().to_string())
 }
 
-/// Resolve the Xenia storage root for the overlays — the configured
+/// Resolve the Xenia storage root for the overlays â€” the configured
 /// launcher's directory first (or a managed install when unset).
 fn xenia_storage(cfg: &settings::Emulation) -> Option<PathBuf> {
     let configured = cfg
@@ -4291,7 +4424,7 @@ fn xenia_storage(cfg: &settings::Emulation) -> Option<PathBuf> {
     xenia_cfg::storage_root(launcher.as_deref().and_then(|p| p.parent()))
 }
 
-/// Resolve the RPCS3 emulator directory for the patches overlay —
+/// Resolve the RPCS3 emulator directory for the patches overlay â€”
 /// Lacrima's `ResolveEmulatorDirectory`: prefer the AES-managed
 /// install when it already holds the patch DB, else the configured
 /// launcher's directory, else the managed dir anyway.
@@ -4314,7 +4447,7 @@ fn rpcs3_storage(cfg: &settings::Emulation) -> Option<PathBuf> {
     configured.or(managed)
 }
 
-/// Resolve the shadPS4 emulator directory — the dir holding the exe
+/// Resolve the shadPS4 emulator directory â€” the dir holding the exe
 /// (`user/` under it carries patches/cheats). Lacrima's
 /// ResolveShadPs4EmulatorDirectory semantics: the configured
 /// launcher's dir first (upgraded off qtlauncher via
@@ -4333,7 +4466,7 @@ fn shadps4_storage(cfg: &settings::Emulation) -> Option<PathBuf> {
 }
 
 /// Resolve the Cemu emulator directory for the graphic-packs overlay
-/// — `CemuPathsService.ResolveEmulatorDirectory`: the configured
+/// â€” `CemuPathsService.ResolveEmulatorDirectory`: the configured
 /// launcher's directory first, else the managed install.
 fn cemu_storage(cfg: &settings::Emulation) -> Option<PathBuf> {
     let configured = cfg
@@ -4349,29 +4482,29 @@ fn cemu_storage(cfg: &settings::Emulation) -> Option<PathBuf> {
 
 /// Destination rect + UV for a captured frame in `rect`, blended by
 /// `crop_t`: 0 = pure aspect-fit, 1 = aspect-fill covering `rect`.
-/// The UV is NOT blended — it's the centre-crop matching `dest`'s
+/// The UV is NOT blended â€” it's the centre-crop matching `dest`'s
 /// actual aspect, so the sampled region and the draw rect always
 /// agree: zero distortion at every point of the transition (blending
-/// a fixed-shape uv against an animating dest squashes the frame —
+/// a fixed-shape uv against an animating dest squashes the frame â€”
 /// the "jumping" artifact).
 ///
 /// `stretch` is Lacrima's SelectedStretch: 0 Uniform (aspect-fit),
-/// 1 UniformToFill (crop to cover — crop_t pinned to 1 by the
+/// 1 UniformToFill (crop to cover â€” crop_t pinned to 1 by the
 /// caller), 2 Fill (stretch to `rect`, aspect ignored). `pillar` is
 /// RemoveArcadePillarboxBars: measured left/right black-bar insets
-/// in frame px (0,0 when off or none detected) — the sampled window
+/// in frame px (0,0 when off or none detected) â€” the sampled window
 /// shrinks to the content between them.
 /// `force` is the aspect-menu override: `Some(a)` shapes `dest` to
 /// `a` while `eff` (the real content aspect) keeps driving the
-/// center-crop — the sampled region is the middle `a`-aspect slice
+/// center-crop â€” the sampled region is the middle `a`-aspect slice
 /// of the frame. The game window itself is NEVER resized (a hidden
-/// window's renderer can die on SetWindowPos and never come back —
+/// window's renderer can die on SetWindowPos and never come back â€”
 /// the display-side crop is also instantly reversible, which a dead
 /// swapchain was not). `None` = the frame's own aspect.
 /// `disp` is the full frame's intended display aspect for
-/// non-square-pixel sources (`FrameSlot::aspect` — PSX native modes
+/// non-square-pixel sources (`FrameSlot::aspect` â€” PSX native modes
 /// display at 4:3 no matter the pixel width); `0.0` = square pixels.
-/// It corrects `eff` so the whole frame still maps to `dest` —
+/// It corrects `eff` so the whole frame still maps to `dest` â€”
 /// unlike `force`, nothing is cropped away.
 pub(crate) fn frame_dest_uv(
     rect: Rect,
@@ -4387,7 +4520,7 @@ pub(crate) fn frame_dest_uv(
     let fwf = fw as f32;
     let fhf = fh as f32;
     // Pixel-aspect correction: how much the display stretches each
-    // frame pixel horizontally (PSX 640x240 → 0.5 → 4:3 display).
+    // frame pixel horizontally (PSX 640x240 â†’ 0.5 â†’ 4:3 display).
     let par = if disp > 0.0 { disp * fhf / fwf } else { 1.0 };
     let cw = (fwf - pl - pr).max(1.0);
     let eff = cw / fhf * par; // content display aspect
@@ -4398,7 +4531,7 @@ pub(crate) fn frame_dest_uv(
     let ww = wr - wl;
     let cx = (wl + wr) * 0.5;
     if stretch == 2 {
-        // Fill — the frame covers `rect`, aspect ignored (the uv
+        // Fill â€” the frame covers `rect`, aspect ignored (the uv
         // still honours the pillar crop so it doesn't re-appear).
         let uv = Rect::from_min_max(Pos2::new(wl, 0.0), Pos2::new(wr, 1.0));
         return (rect, uv);
@@ -4419,13 +4552,13 @@ pub(crate) fn frame_dest_uv(
 
 /// Non-client chrome correction for the cloak-path kinds (Decomp,
 /// Dolphin, Cemu, Eden): the captured frame is the window's visible
-/// bounds — title bar and borders included — but game content and
+/// bounds â€” title bar and borders included â€” but game content and
 /// input live in the client rect. Returns `(content_w, content_h,
 /// pillar_in_client_px, client_subrect_uv)` so the fit aspect uses
 /// the client size, pillar insets shift into client space, and the
 /// returned sub-rect composes a content-space uv into frame space
-/// (`uv_in_frame`) — chrome is never sampled. Identity `(fw, fh,
-/// pillar, None)` for borderless windows or unreadable geometry —
+/// (`uv_in_frame`) â€” chrome is never sampled. Identity `(fw, fh,
+/// pillar, None)` for borderless windows or unreadable geometry â€”
 /// the restyle-free equivalent of Lacrima's caption strip, with no
 /// calls into a possibly-busy game thread.
 pub(crate) fn client_frame_fit(
@@ -4440,7 +4573,7 @@ pub(crate) fn client_frame_fit(
     }
 }
 
-/// The pure half of `client_frame_fit` — split out for tests. `cf` is
+/// The pure half of `client_frame_fit` â€” split out for tests. `cf` is
 /// `Session::client_frame`'s `(frame_w, frame_h, off_x, off_y,
 /// client_w, client_h)` in window px.
 fn client_frame_fit_of(
@@ -4451,12 +4584,12 @@ fn client_frame_fit_of(
 ) -> (usize, usize, (f32, f32), Option<Rect>) {
     let (w, h, ox, oy, cw, ch) = cf;
     // A mid-resize/minimized window can report a frame that doesn't
-    // contain its client rect — draw the raw frame rather than crop
+    // contain its client rect â€” draw the raw frame rather than crop
     // to garbage. (2px tolerance for DWM rounding.)
     if ox < 0.0 || oy < 0.0 || ox + cw > w + 2.0 || oy + ch > h + 2.0 {
         return (fw, fh, pillar, None);
     }
-    // Borderless/full-client → the compose is an identity; report it
+    // Borderless/full-client â†’ the compose is an identity; report it
     // as `None` so callers skip the extra rect math entirely.
     let sub = if ox <= 0.5 && oy <= 0.5 && (w - cw).abs() <= 1.5 && (h - ch).abs() <= 1.5 {
         None
@@ -4473,7 +4606,7 @@ fn client_frame_fit_of(
     (cw as usize, ch as usize, (pl, pr), sub)
 }
 
-/// Compose a content-space uv into frame space through a sub-rect —
+/// Compose a content-space uv into frame space through a sub-rect â€”
 /// `inner` samples the client area, the result samples the frame.
 pub(crate) fn uv_in_frame(sub: Rect, inner: Rect) -> Rect {
     Rect::from_min_size(
@@ -4485,14 +4618,14 @@ pub(crate) fn uv_in_frame(sub: Rect, inner: Rect) -> Rect {
     )
 }
 
-/// Per-view tunnel state the shared forwarder reads/writes — the
+/// Per-view tunnel state the shared forwarder reads/writes â€” the
 /// emulation and re/decomp views carry the same fields, so the
 /// bundle hands them over without duplicating the message plumbing.
 pub(crate) struct TunIo<'a> {
     pub on: &'a mut bool,
-    /// `(dest, uv)` — the frame's draw mapping, refreshed per draw.
+    /// `(dest, uv)` â€” the frame's draw mapping, refreshed per draw.
     pub map: Option<(Rect, Rect)>,
-    /// Frame pixel size — the Linux coord space; Windows uses the
+    /// Frame pixel size â€” the Linux coord space; Windows uses the
     /// window's client rect instead.
     #[allow(dead_code)] // read only in the cfg(not(windows)) tunnel
     pub frame: Option<(f64, f64)>,
@@ -4502,11 +4635,11 @@ pub(crate) struct TunIo<'a> {
     pub dbg: &'a mut Option<String>,
 }
 
-/// The embedded core's input path — there is no emulator window to
+/// The embedded core's input path â€” there is no emulator window to
 /// PostMessage into, so while `input_tun` owns the session the pad
 /// bitmask is fed straight from egui key state. Key layout mirrors
 /// the core's own frontends (arrows = D-pad, Z/X/A/S =
-/// ✕/○/□/△, Q/W/E/R = L1/R1/L2/R2, Enter = Start,
+/// âœ•/â—‹/â–¡/â–³, Q/W/E/R = L1/R1/L2/R2, Enter = Start,
 /// Backspace = Select, Tab = fast-forward). The consume list is the
 /// PostMessage tunnel's plus the pad keys, so game input can't also
 /// fire app shortcuts underneath.
@@ -4528,7 +4661,7 @@ fn psx_pad_input(
     sent: &mut u32,
     note: &mut Option<(String, std::time::Instant)>,
 ) {
-    // Pump gilrs every frame regardless of the active gate — its
+    // Pump gilrs every frame regardless of the active gate â€” its
     // button state only refreshes on next_event, and connect/
     // disconnect notes must fire while paused or tunnel-off too.
     if let Some(n) = session.gamepad.pump() {
@@ -4545,18 +4678,37 @@ fn psx_pad_input(
     // rendering glitch can be replayed offline.
     if ui.input(|i| i.key_pressed(egui::Key::F9)) {
         psx::request_dump(4);
-        *note = Some(("Saving GPU frame dump…".to_string(), std::time::Instant::now()));
+        *note = Some(("Saving GPU frame dumpâ€¦".to_string(), std::time::Instant::now()));
     }
     state_keys(ui, &*session, note);
-    let bits = bits | pad_bits;
+    let bits = if session.namco {
+        let (direct, coin) = ui.input(|i| (
+            i.keys_down.contains(&egui::Key::Num1),
+            i.keys_down.contains(&egui::Key::Num5),
+        ));
+        let bits = bits | session.gamepad.arcade_digital(ui.input(|i| i.key_down(egui::Key::P))) | if coin { aruanpsx::buttons::SELECT } else { 0 };
+        let bits = arcade_controls::directions(bits, session.gamepad.sticks().0);
+        let paused = session.is_paused();
+        let (routed, toggle) = session.panel.route(bits, direct, paused);
+        if toggle {
+            session.set_paused(!paused);
+        }
+        ui.ctx().input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Num5);
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Num1);
+        });
+        routed
+    } else {
+        bits | pad_bits
+    };
     *sent += bits.count_ones();
     session.set_pad_bits(bits);
     session.set_turbo(turbo);
     consume_pad_keys(ui);
 }
 
-/// Keyboard → PSX-pad bits (active-high `aruanpsx::buttons`) plus the
-/// Tab fast-forward flag. Shared by both embedded cores — the CPS
+/// Keyboard â†’ PSX-pad bits (active-high `aruanpsx::buttons`) plus the
+/// Tab fast-forward flag. Shared by both embedded cores â€” the CPS
 /// session remaps the same bits onto its arcade panel.
 fn pad_keys(ui: &egui::Ui) -> (u16, bool) {
     use aruanpsx::buttons as b;
@@ -4587,10 +4739,34 @@ fn pad_keys(ui: &egui::Ui) -> (u16, bool) {
     })
 }
 
+fn psp_pad_keys(ui: &egui::Ui, stick: [f32; 2]) -> (u16, [f32; 2]) {
+    use aruanpsx::buttons as b;
+    use egui::Key::{A, D, E, R, S, T, W};
+    let (mut buttons, _) = pad_keys(ui);
+    buttons &= !(b::SQUARE | b::TRIANGLE | b::R1 | b::L2 | b::R2);
+    let analog = ui.input_mut(|input| {
+        for (key, button) in [(E, b::SQUARE), (R, b::TRIANGLE), (T, b::R1)] {
+            if input.key_down(key) {
+                buttons |= button;
+            }
+        }
+        let held = |key| u8::from(input.key_down(key)) as f32;
+        let x = held(D) - held(A);
+        let y = held(W) - held(S);
+        for key in [A, D, E, R, S, T, W] {
+            input.consume_key(egui::Modifiers::NONE, key);
+        }
+        let length = x.hypot(y);
+        if length > 0. { [x / length, y / length] } else { stick }
+    });
+    consume_pad_keys(ui);
+    (buttons, analog)
+}
+
 /// While an embedded core owns input, its keys must not fire app
 /// shortcuts underneath.
 fn consume_pad_keys(ui: &egui::Ui) {
-    // Same shortcut suppression as the PostMessage tunnel — while
+    // Same shortcut suppression as the PostMessage tunnel â€” while
     // the game owns input, app shortcuts must not fire underneath.
     // Esc stays: it releases the tunnel via the global chain.
     ui.ctx().input_mut(|i| {
@@ -4626,7 +4802,7 @@ fn consume_pad_keys(ui: &egui::Ui) {
     });
 }
 
-/// F5 save / F7 load the quick slot, F6 cycles it (1..=9) — both
+/// F5 save / F7 load the quick slot, F6 cycles it (1..=9) â€” both
 /// embedded cores; the worker's result message becomes the note.
 fn state_keys(
     ui: &egui::Ui,
@@ -4656,7 +4832,7 @@ fn state_keys(
     }
 }
 
-/// The embedded CPS-1/2/3 core's input — same keys/pads as the PSX core
+/// The embedded CPS-1/2/3 core's input â€” same keys/pads as the PSX core
 /// (Z/X/A = buttons 1-3, Enter = start, Backspace = coin) plus the
 /// coin/start keys 5/1. Select inserts a coin. Start plays a credit
 /// or toggles host pause. The left stick also drives the panel.
@@ -4670,7 +4846,7 @@ fn cps_pad_input(
     if let Some(n) = session.gamepad.pump() {
         *note = Some((n, std::time::Instant::now()));
     }
-    let pad_bits = session.gamepad.digital();
+    let pad_bits = session.gamepad.arcade_digital(ui.input(|i| i.key_down(egui::Key::P)));
     let (left, _) = session.gamepad.sticks();
     if !active {
         session.set_pad_bits(0);
@@ -4686,10 +4862,10 @@ fn cps_pad_input(
         }
     });
     // F9: debug dump of the current frame (state + layers + report)
-    // to %TEMP%/aes_cps_dumps — the path follows as a note.
+    // to %TEMP%/aes_cps_dumps â€” the path follows as a note.
     if ui.input(|i| i.key_pressed(egui::Key::F9)) {
         session.request_dump();
-        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+        *note = Some(("Saving debug dumpâ€¦".to_string(), std::time::Instant::now()));
     }
     state_keys(ui, &*session, note);
     let bits = bits | pad_bits;
@@ -4725,10 +4901,10 @@ fn nes_pad_input(
     }
     let (bits, turbo) = pad_keys(ui);
     // F9: debug dump of the current frame (state + views + report) to
-    // %TEMP%/aes_nes_dumps — the path follows as a note.
+    // %TEMP%/aes_nes_dumps â€” the path follows as a note.
     if ui.input(|i| i.key_pressed(egui::Key::F9)) {
         session.request_dump();
-        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+        *note = Some(("Saving debug dumpâ€¦".to_string(), std::time::Instant::now()));
     }
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
         session.request_reset();
@@ -4763,10 +4939,10 @@ fn snes_pad_input(
     }
     let (bits, turbo) = pad_keys(ui);
     // F9: debug dump of the current frame (state + views + report) to
-    // %TEMP%/aes_snes_dumps — the path follows as a note.
+    // %TEMP%/aes_snes_dumps â€” the path follows as a note.
     if ui.input(|i| i.key_pressed(egui::Key::F9)) {
         session.request_dump();
-        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+        *note = Some(("Saving debug dumpâ€¦".to_string(), std::time::Instant::now()));
     }
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
         session.request_reset();
@@ -4816,7 +4992,7 @@ fn n3ds_pad_input(
     let (keys, turbo) = pad_keys(ui);
     if ui.input(|i| i.key_pressed(egui::Key::F9)) {
         session.request_dump();
-        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+        *note = Some(("Saving debug dumpâ€¦".to_string(), std::time::Instant::now()));
     }
     let bits = keys | session.gamepad.digital();
     let (left, _) = session.gamepad.sticks();
@@ -4827,7 +5003,7 @@ fn n3ds_pad_input(
     state_keys(ui, &*session, note);
 }
 
-/// The gamepad's left stick (-1..1, up positive — `Gamepad::sticks`) as
+/// The gamepad's left stick (-1..1, up positive â€” `Gamepad::sticks`) as
 /// the 3DS circle pad (-0x9C..0x9C, +y up). Both sides are up-positive:
 /// negating y inverted up/down in every game (ALBW walked backwards).
 fn n3ds_circle([x, y]: [f32; 2]) -> (i16, i16) {
@@ -4914,7 +5090,7 @@ fn gba_pad_input(
     let (bits, turbo) = pad_keys(ui);
     if ui.input(|i| i.key_pressed(egui::Key::F9)) {
         session.request_dump();
-        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+        *note = Some(("Saving debug dumpâ€¦".to_string(), std::time::Instant::now()));
     }
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
         session.request_reset();
@@ -4951,7 +5127,7 @@ fn md_pad_input(
     let (bits, turbo) = pad_keys(ui);
     if ui.input(|i| i.key_pressed(egui::Key::F9)) {
         session.request_dump();
-        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+        *note = Some(("Saving debug dumpâ€¦".to_string(), std::time::Instant::now()));
     }
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
         session.request_reset();
@@ -4988,14 +5164,14 @@ fn dc_pad_input(
     let (keys, turbo) = pad_keys(ui);
     if ui.input(|i| i.key_pressed(egui::Key::F9)) {
         session.request_dump();
-        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+        *note = Some(("Saving debug dumpâ€¦".to_string(), std::time::Instant::now()));
     }
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
         session.request_reset();
         *note = Some(("Reset".to_string(), std::time::Instant::now()));
     }
     state_keys(ui, &*session, note);
-    let digital = session.gamepad.digital();
+    let digital = if session.is_arcade() { session.gamepad.arcade_digital(ui.input(|i| i.key_down(egui::Key::P))) } else { session.gamepad.digital() };
     let (left, _) = session.gamepad.sticks();
     *sent += (keys | digital).count_ones();
     let direct = session.is_arcade() && ui.input(|i| i.keys_down.contains(&egui::Key::Num1));
@@ -5034,7 +5210,7 @@ fn sat_pad_input(
     let (keys, turbo) = pad_keys(ui);
     if ui.input(|i| i.key_pressed(egui::Key::F9)) {
         session.request_dump();
-        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+        *note = Some(("Saving debug dumpâ€¦".to_string(), std::time::Instant::now()));
     }
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
         session.request_reset();
@@ -5063,7 +5239,7 @@ fn n64_pad_input(
     if let Some(n) = session.gamepad.pump() {
         *note = Some((n, std::time::Instant::now()));
     }
-    // Rumble Pak → the pads' motors, only while the game is being played
+    // Rumble Pak â†’ the pads' motors, only while the game is being played
     // (not paused, the view up and the window focused).
     let live = active && ui.input(|i| i.focused) && !session.is_paused();
     let level = n64::rumble_strength(session.rumble_level(), rumble_on, rumble_strength, live);
@@ -5090,7 +5266,7 @@ fn n64_pad_input(
     });
     if ui.input(|i| i.key_pressed(egui::Key::F9)) {
         session.request_dump();
-        *note = Some(("Saving debug dump…".to_string(), std::time::Instant::now()));
+        *note = Some(("Saving debug dumpâ€¦".to_string(), std::time::Instant::now()));
     }
     if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
         session.request_reset();
@@ -5120,15 +5296,15 @@ fn n64_accessory_name(choice: u8) -> &'static str {
     }
 }
 
-/// The input tunnel — the emulator window is parked invisible and
+/// The input tunnel â€” the emulator window is parked invisible and
 /// offscreen, so focus-based input can't reach it. While
 /// `input_tun` is on, every pointer/key event over the frame rect is
-/// re-mapped through the same dest→uv transform the draw used and
+/// re-mapped through the same destâ†’uv transform the draw used and
 /// posted into the emulator's WndProc (client coords), so its own
-/// UI — sign-in dialogs, menus, text fields — is fully usable in
+/// UI â€” sign-in dialogs, menus, text fields â€” is fully usable in
 /// the captured stream. LMB/MMB/wheel/keys forward; RMB keeps the
 /// app context menu and Esc releases the tunnel (it never reaches
-/// the game — see the Esc chain in main.rs).
+/// the game â€” see the Esc chain in main.rs).
 #[cfg(windows)]
 pub(crate) fn tunnel_input(
     ui: &egui::Ui,
@@ -5155,9 +5331,9 @@ pub(crate) fn tunnel_input(
         return;
     };
     *io.dbg = None;
-    // egui point → emulator client pixel. `uv` is the sampled frame
+    // egui point â†’ emulator client pixel. `uv` is the sampled frame
     // window (pillar crops included) normalized 0..1 over the whole
-    // captured frame — which includes the title bar for kinds that
+    // captured frame â€” which includes the title bar for kinds that
     // keep their chrome, so the map works in window px and subtracts
     // the client offset instead of assuming frame == client.
     // Callers gate `dest.contains` themselves; the map clamps so
@@ -5172,7 +5348,7 @@ pub(crate) fn tunnel_input(
         );
         let tx = (p.x - dest.min.x) / dest.width();
         let ty = (p.y - dest.min.y) / dest.height();
-        // Frame fraction → window px → client px, clamped into the
+        // Frame fraction â†’ window px â†’ client px, clamped into the
         // client rect so clicks on captured chrome land on the edge
         // rather than at negative/overflowing coordinates.
         Some((
@@ -5193,7 +5369,7 @@ pub(crate) fn tunnel_input(
     let mods = io.mods;
     let sent = io.sent;
     ui.input(|i| {
-        // MK_* wParam flags (stable Win32 values — MK_SHIFT=0x04,
+        // MK_* wParam flags (stable Win32 values â€” MK_SHIFT=0x04,
         // MK_CONTROL=0x08; the held-button bits match MK_LBUTTON/
         // MK_RBUTTON/MK_MBUTTON numbering).
         let mk = |b: u8, m: egui::Modifiers| -> usize {
@@ -5227,7 +5403,7 @@ pub(crate) fn tunnel_input(
                     pressed,
                     modifiers,
                 } => {
-                    // RMB keeps the app's session menu — the tunnel
+                    // RMB keeps the app's session menu â€” the tunnel
                     // forwards LMB/MMB only.
                     let (down, up, bit) = match button {
                         egui::PointerButton::Primary => (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x01u8),
@@ -5248,7 +5424,7 @@ pub(crate) fn tunnel_input(
                             // Re-assert activation on every click
                             // (posted, not a real focus steal; same
                             // FIFO queue as the button so it lands
-                            // first) — then WM_MOUSEACTIVATE, the
+                            // first) â€” then WM_MOUSEACTIVATE, the
                             // handshake real clicks run before the
                             // button message. WndProcs that gate
                             // clicks on it (SDL's capture logic)
@@ -5311,7 +5487,7 @@ pub(crate) fn tunnel_input(
                     modifiers,
                     ..
                 } => {
-                    // Esc is the app's release key — never forwarded.
+                    // Esc is the app's release key â€” never forwarded.
                     if *key == egui::Key::Escape {
                         continue;
                     }
@@ -5338,10 +5514,10 @@ pub(crate) fn tunnel_input(
         }
     });
     // While the game owns input the app's live shortcuts must not
-    // also fire — Backspace would navigate back mid-game, F12 would
+    // also fire â€” Backspace would navigate back mid-game, F12 would
     // toggle fullscreen, Ctrl+F opens search, Ctrl+arrows seek the
     // player. They run after this view, so consuming here preempts
-    // them; Esc is deliberately left — it releases the tunnel.
+    // them; Esc is deliberately left â€” it releases the tunnel.
     ui.ctx().input_mut(|i| {
         i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
         i.consume_key(egui::Modifiers::NONE, egui::Key::F12);
@@ -5358,12 +5534,12 @@ pub(crate) fn tunnel_input(
     });
 }
 
-/// Linux input path — the emulator lives inside the nested compositor
+/// Linux input path â€” the emulator lives inside the nested compositor
 /// (`Session::embedded`), so egui events translate to evdev codes and
 /// ride the compositor's wl_seat straight to the client's surface.
 /// Same toggle/geometry as the Windows PostMessage tunnel; the big
 /// differences are evdev codes instead of VKs, axis values instead of
-/// WM_MOUSEWHEEL deltas, and modifiers — egui reports them only via
+/// WM_MOUSEWHEEL deltas, and modifiers â€” egui reports them only via
 /// ModifiersChanged, so their key events are synthesized on edges
 /// (smithay's xkb updates and forwards wl_keyboard.modifiers itself).
 #[cfg(not(windows))]
@@ -5388,7 +5564,7 @@ pub(crate) fn tunnel_input(
     if !session.embedded() || !matches!(session.status(), xenia::Status::Capturing) {
         return;
     }
-    // Surface-local coords equal captured pixels at buffer scale 1 —
+    // Surface-local coords equal captured pixels at buffer scale 1 â€”
     // the frame texture size is the client coordinate space.
     let Some((cw, ch)) = io.frame else {
         *io.dbg = Some("no frame yet".into());
@@ -5418,7 +5594,7 @@ pub(crate) fn tunnel_input(
     let btns = io.buttons;
     let mods = io.mods;
     let sent = io.sent;
-    // Synthesized modifier keys — ModifiersChanged only carries the
+    // Synthesized modifier keys â€” ModifiersChanged only carries the
     // *new* state, so edges are detected against our shadow bitmask.
     // Bit layout mirrors the Windows tunnel (bit0 shift, bit1 ctrl,
     // bit2 alt, bit3 super).
@@ -5453,7 +5629,7 @@ pub(crate) fn tunnel_input(
                     pressed,
                     ..
                 } => {
-                    // RMB keeps the app's session menu — LMB/MMB/
+                    // RMB keeps the app's session menu â€” LMB/MMB/
                     // side-buttons forward as BTN_LEFT/MIDDLE/etc.
                     let (code, bit) = match button {
                         egui::PointerButton::Primary => (0x110, 0x01u8), // BTN_LEFT
@@ -5492,7 +5668,7 @@ pub(crate) fn tunnel_input(
                 egui::Event::Key {
                     key, pressed, ..
                 } => {
-                    // Esc is the app's release key — never forwarded.
+                    // Esc is the app's release key â€” never forwarded.
                     if *key == egui::Key::Escape {
                         continue;
                     }
@@ -5510,15 +5686,15 @@ pub(crate) fn tunnel_input(
                     send_mod(session, mods, 0x04, m.alt, 56); // KEY_LEFTALT
                     send_mod(session, mods, 0x08, m.mac_cmd || m.command, 125); // KEY_LEFTMETA
                 }
-                // Text lands through the keycodes — wl_keyboard has no
+                // Text lands through the keycodes â€” wl_keyboard has no
                 // char event; the client's xkb composes it.
                 _ => {}
             }
         }
     });
-    // Same shortcut suppression as the Windows tunnel — while the
+    // Same shortcut suppression as the Windows tunnel â€” while the
     // emulator owns input, Backspace/F12/Ctrl+F/arrows must not fire
-    // app shortcuts underneath. Esc stays — it releases the tunnel.
+    // app shortcuts underneath. Esc stays â€” it releases the tunnel.
     ui.ctx().input_mut(|i| {
         i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
         i.consume_key(egui::Modifiers::NONE, egui::Key::F12);
@@ -5535,8 +5711,8 @@ pub(crate) fn tunnel_input(
     });
 }
 
-/// egui Key → evdev keycode (linux/input-event-codes.h). Named char
-/// keys map to the physical key that produces them unshifted —
+/// egui Key â†’ evdev keycode (linux/input-event-codes.h). Named char
+/// keys map to the physical key that produces them unshifted â€”
 /// clients re-derive the shifted char through their own xkb state.
 #[cfg(not(windows))]
 fn key_evdev(key: egui::Key) -> Option<u32> {
@@ -5632,14 +5808,14 @@ fn key_evdev(key: egui::Key) -> Option<u32> {
 }
 
 /// Capture-side presentation state shared by the Emulation and
-/// Re/Decomp views — stats-overlay bookkeeping plus the pillarbox
+/// Re/Decomp views â€” stats-overlay bookkeeping plus the pillarbox
 /// detect/crop state, so `draw_session`, `draw_capture`,
 /// `draw_stats_overlay` and the pillar helpers run against either.
 pub(crate) struct CapFx {
-    /// Stats overlay — capture fps/frametime tracking and the
+    /// Stats overlay â€” capture fps/frametime tracking and the
     /// rolling frametime ring for the graph.
     pub stats_instant: Option<std::time::Instant>,
-    /// Last-seen `GpuState::arrived` — the fps delta is measured on
+    /// Last-seen `GpuState::arrived` â€” the fps delta is measured on
     /// the producer's delivery counter, not the displayed seq, so
     /// frames the drain skipped for a newer one still count.
     pub stats_seq: u64,
@@ -5651,7 +5827,7 @@ pub(crate) struct CapFx {
     pub stats_ms: f32,
     pub frametimes: std::collections::VecDeque<f32>,
     pub gpu_desc: Option<String>,
-    /// Pillarbox auto-crop ("Remove side pillars") — measured bar
+    /// Pillarbox auto-crop ("Remove side pillars") â€” measured bar
     /// insets in frame px. `cur` tweens toward `tgt`; `tgt` only
     /// moves after `stable` consecutive identical detections
     /// (Lacrima's 6-frame debounce).
@@ -5661,7 +5837,7 @@ pub(crate) struct CapFx {
     pub pillar_stable: u32,
     pub pillar_from: (f32, f32),
     pub pillar_prog: f32,
-    /// User-locked crop — wins over detection (Lacrima's
+    /// User-locked crop â€” wins over detection (Lacrima's
     /// ArcadePillarboxCropResolver.IsLocked).
     pub pillar_lock: Option<(u32, u32, u32)>,
 }
@@ -5688,19 +5864,36 @@ impl Default for CapFx {
     }
 }
 
-/// Stats bookkeeping on newly arrived capture frames — capture fps
+fn frame_arrivals(last: &mut u64, slot_seq: Option<u64>, counter: &std::sync::atomic::AtomicU64) -> u64 {
+    let current = slot_seq.unwrap_or_else(|| counter.load(Ordering::Acquire));
+    let delta = current.saturating_sub(*last).clamp(1, 64);
+    *last = current;
+    delta
+}
+
+#[test]
+fn psp_overlay_counts_coalesced_publications() {
+    let counter = std::sync::atomic::AtomicU64::new(0);
+    let mut last = 7;
+    assert_eq!(frame_arrivals(&mut last, Some(10), &counter), 3);
+    assert_eq!(frame_arrivals(&mut last, Some(11), &counter), 1);
+    counter.store(13, Ordering::Relaxed);
+    assert_eq!(frame_arrivals(&mut last, None, &counter), 2);
+}
+
+/// Stats bookkeeping on newly arrived capture frames â€” capture fps
 /// and the rolling frametime ring (Lacrima's PortalCaptureFps /
 /// PortalFrametimeGraphGeometry). `arrived` is the producer's seq
 /// delta since the last tick: the UI repaints at display-vs sync
 /// rate while WGC can deliver faster, so a 120fps source on a 60Hz
-/// UI carries arrived=2 per tick — counting ticks would report the
+/// UI carries arrived=2 per tick â€” counting ticks would report the
 /// monitor's rate, not the capture's.
 pub(crate) fn fx_stats_tick(fx: &mut CapFx, arrived: u64) {
     let now = std::time::Instant::now();
     if let Some(last) = fx.stats_instant.replace(now) {
         let dt = now.duration_since(last).as_secs_f32() * 1000.0;
         let ms = dt / arrived.max(1) as f32;
-        // One ring entry per arrived frame (capped — a stalled tick
+        // One ring entry per arrived frame (capped â€” a stalled tick
         // must not flood the graph with interpolated points).
         for _ in 0..arrived.min(8) {
             fx.frametimes.push_back(ms);
@@ -5716,7 +5909,7 @@ pub(crate) fn fx_stats_tick(fx: &mut CapFx, arrived: u64) {
 /// Frames and time are summed over a decaying window: fps = frames /
 /// time, frame time = time / frames. Averaging each tick's rate instead
 /// (an average of 1 / dt) read high whenever frames landed unevenly on
-/// the UI's ticks — "66.9 fps" beside "17.26 ms" for a 59.83 Hz 3DS on a
+/// the UI's ticks â€” "66.9 fps" beside "17.26 ms" for a 59.83 Hz 3DS on a
 /// faster display.
 fn stats_add(fx: &mut CapFx, arrived: u64, dt: f32) {
     const KEEP: f32 = 0.85;
@@ -5728,14 +5921,14 @@ fn stats_add(fx: &mut CapFx, arrived: u64, dt: f32) {
 
 /// Whether pillarbox bars are detected on this session's frames.
 /// Embedded cores (AruanCPSX/AruanPSX) publish exactly the game's
-/// picture — there are no window bars to find, and dark intro/scene
+/// picture â€” there are no window bars to find, and dark intro/scene
 /// frames read as bars: the crop shrank and grew the width all the
 /// time. They only crop when the game has a locked crop.
 pub(crate) fn pillar_detection_active(wanted: bool, embedded: bool, locked: bool) -> bool {
     wanted && (!embedded || locked)
 }
 
-/// Pillarbox detect + 6-frame debounce on a CPU-mirror frame —
+/// Pillarbox detect + 6-frame debounce on a CPU-mirror frame â€”
 /// a locked crop wins outright (EnforceLockedArcadeCrop), otherwise
 /// the bars are measured (PillarboxBarDetector, aggressive profile)
 /// and resolved before the debounce retargets the tween.
@@ -5762,8 +5955,8 @@ pub(crate) fn fx_pillar_detect(fx: &mut CapFx, buf: &[u8], w: usize, h: usize) {
     }
 }
 
-/// The eased insets tween (`cur` → `tgt`, PillarboxCropAnimator)
-/// plus the off-reset — disabling the option tweens the bars back
+/// The eased insets tween (`cur` â†’ `tgt`, PillarboxCropAnimator)
+/// plus the off-reset â€” disabling the option tweens the bars back
 /// in instead of snapping the frame.
 pub(crate) fn fx_pillar_tween(fx: &mut CapFx, active: bool, dt: f32, ctx: &egui::Context) {
     if fx.pillar_prog < 1.0 {
@@ -5787,7 +5980,7 @@ pub(crate) fn fx_pillar_tween(fx: &mut CapFx, active: bool, dt: f32, ctx: &egui:
     }
 }
 
-/// Live render adjustments for the zero-copy path — the GPU-side
+/// Live render adjustments for the zero-copy path â€” the GPU-side
 /// shader/passthrough applies these since no CPU swizzle ran.
 fn render_adjust(render: &settings::RenderOpts) -> (f32, f32, [f32; 4]) {
     let [r, g, b] = render.tint;
@@ -5798,7 +5991,7 @@ fn render_adjust(render: &settings::RenderOpts) -> (f32, f32, [f32; 4]) {
     )
 }
 
-/// SelectedCaptureAspectRatioKey → ratio — "handler" (or anything
+/// SelectedCaptureAspectRatioKey â†’ ratio â€” "handler" (or anything
 /// unrecognized) means the frame's own aspect (no forced crop).
 /// Pure mapping, needed on all platforms: the display-side aspect
 /// crop consumes it, no window calls involved.
@@ -5815,7 +6008,7 @@ pub(crate) fn aspect_ratio_of(key: &str) -> Option<f64> {
 
 /// How far the frame covers the view (0 = fit, 1 = fill and crop).
 /// UniformToFill / Fill always cover; Uniform snaps to fill when the
-/// frame is within 12% of the view's shape — except a picture whose
+/// frame is within 12% of the view's shape â€” except a picture whose
 /// edges are content (`edges`: the composed 3DS screens, where a snap
 /// cut the small screen off on wide windows).
 pub(crate) fn fill_target(stretch: u8, eff: f32, dst: f32, edges: bool) -> f32 {
@@ -5837,8 +6030,8 @@ pub(crate) fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
 /// The capture presentation layer (Lacrima's
 /// EmulatorCapturePresentationLayer): an opaque black backing + the
 /// latest WGC frame aspect-fit + a centered status line while the
-/// render window resolves. The whole layer paints at `alpha` — the
-/// caller eases it for the list ⇄ game fade. No labels or search
+/// render window resolves. The whole layer paints at `alpha` â€” the
+/// caller eases it for the list â‡„ game fade. No labels or search
 /// chrome draw on top of a live capture.
 fn draw_session(
     ui: &mut egui::Ui,
@@ -5850,13 +6043,19 @@ fn draw_session(
     s: f32,
     letterbox_fill: bool,
 ) {
-    // Opaque backing — never a compositor hole, matching the
+    let arcade_smooth = emu.loaded_key.as_deref() == Some(ARCADE_SECTION) && emu.render.arcade_smooth;
+    let presentation_shader = if arcade_smooth {
+        cap_shader::DC_SMOOTH
+    } else {
+        emu.render.shader.as_str()
+    };
+    // Opaque backing â€” never a compositor hole, matching the
     // #FF000000 Border behind Lacrima's capture host.
     painter.rect_filled(rect, 0.0, Color32::BLACK.gamma_multiply(alpha));
 
     // Back-cover letterbox fill (DrawLetterboxBackground): the ROM's
-    // "Back Cover" `.meta` payload — bar-cropped like the other web
-    // art — UniformToFill'd under the frame so pillarbox/letterbox
+    // "Back Cover" `.meta` payload â€” bar-cropped like the other web
+    // art â€” UniformToFill'd under the frame so pillarbox/letterbox
     // area shows art. Kept through the fade-out once loaded.
     if letterbox_fill {
         if let Some(game) = emu.session.as_ref().map(|s| s.game().to_path_buf()) {
@@ -5867,7 +6066,7 @@ fn draw_session(
                     .as_deref()
                     .and_then(emu_meta::back_cover_path)
                     // `image::open` keys the decoder off the
-                    // extension — `.k0` payloads need content
+                    // extension â€” `.k0` payloads need content
                     // sniffing (load_from_memory) instead.
                     .and_then(|p| std::fs::read(&p).ok())
                     .and_then(|b| image::load_from_memory(&b).ok())
@@ -5911,7 +6110,7 @@ fn draw_session(
 
     let Some(session) = &emu.session else {
         emu.tun_map = None;
-        // Session ended — the last frame (if any) still fades out.
+        // Session ended â€” the last frame (if any) still fades out.
         // The imported GPU ring stays alive (its wgpu textures hold
         // the shared allocation) so the zero-copy path fades too.
         let (fw, fh) = if let Some(g) = &emu.gpu_cap {
@@ -5923,7 +6122,7 @@ fn draw_session(
         } else {
             return;
         };
-        // Session gone — keep the last client crop so the fade doesn't
+        // Session gone â€” keep the last client crop so the fade doesn't
         // flash window chrome back for a few frames.
         let (cw, ch, cu) = emu
             .client_uv
@@ -5961,7 +6160,7 @@ fn draw_session(
             .and_then(|(bg, fence, size)| {
                 emu.cap_shader.as_mut().and_then(|cs| {
                     cs.callback_gpu(
-                        &emu.render.shader,
+                        presentation_shader,
                         dest,
                         uv,
                         alpha,
@@ -5969,7 +6168,7 @@ fn draw_session(
                         seq as f32,
                         ui.ctx().pixels_per_point(),
                         bg,
-                        // The writer is gone — the fence was already
+                        // The writer is gone â€” the fence was already
                         // signaled, but the wait is cheap + strictly
                         // correct cross-API ordering.
                         Some((fence, seq)),
@@ -5979,7 +6178,7 @@ fn draw_session(
             }).or_else(|| {
                 let (w, h) = emu.direct_size?;
                 let cs = emu.cap_shader.as_mut()?;
-                cs.callback_gpu(&emu.render.shader, dest, uv, alpha, [w as u32, h as u32],
+                cs.callback_gpu(presentation_shader, dest, uv, alpha, [w as u32, h as u32],
                     seq as f32, ui.ctx().pixels_per_point(), cs.frame_binding()?, None, adjust)
             });
         match cb {
@@ -6001,7 +6200,7 @@ fn draw_session(
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_else(|| "game".into());
 
-    // Zero-copy import — the capture publishes a new ring generation
+    // Zero-copy import â€” the capture publishes a new ring generation
     // on every size change; a failed import pins the session to the
     // CPU mirror until a new generation appears. The capture side's
     // own failure (no ring at all) surfaces the same way.
@@ -6043,14 +6242,14 @@ fn draw_session(
         }
     }
     // The capture's CPU readback only earns its keep when something
-    // actually needs pixels there — display on the mirror path, or
+    // actually needs pixels there â€” display on the mirror path, or
     // pillarbox detection.
     session
         .render()
         .want_cpu
         .store(pillar_active || emu.gpu_cap.is_none(), Ordering::Relaxed);
 
-    // Pull the newest captured frame — on the zero-copy path only the
+    // Pull the newest captured frame â€” on the zero-copy path only the
     // ring seq matters (stats + shader FrameCount); on the CPU mirror
     // path the slot's pixels are swapped in and uploaded. Skipped
     // while the layer is fully faded out so hidden sessions don't
@@ -6058,7 +6257,7 @@ fn draw_session(
     if alpha > 0.02 {
         let gpu_live = emu.gpu_cap.is_some();
         let mut new_seq: Option<u64> = None;
-        // Embedded-PSX host-GPU path — the worker publishes an op
+        // Embedded-PSX host-GPU path â€” the worker publishes an op
         // stream instead of CPU pixels while `hw_render` is engaged;
         // the latest merged batch moves to the view and the
         // `psx_gpu` renderer replays it into its scaled target.
@@ -6072,7 +6271,7 @@ fn draw_session(
         // The CPU slot is consumed when the display needs its pixels
         // (mirror path) or pillarbox detection does.
         if !gpu_live || pillar_active {
-            // Swap the frame into `frame_buf` — the slot gets the old
+            // Swap the frame into `frame_buf` â€” the slot gets the old
             // buffer back so the capture thread's scratch<->slot
             // ping-pong stays allocation-free.
             let mut slot = session.frames().lock().unwrap_or_else(|p| p.into_inner());
@@ -6106,7 +6305,7 @@ fn draw_session(
                     let img = egui::ColorImage {
                         size: [w, h],
                         source_size: Vec2::new(w as f32, h as f32),
-                        // Opaque frames — premult == unmult.
+                        // Opaque frames â€” premult == unmult.
                         pixels: bytemuck::cast_slice::<u8, egui::Color32>(&emu.frame_buf).to_vec(),
                     };
                     match &mut emu.frame_tex {
@@ -6122,10 +6321,10 @@ fn draw_session(
                             ));
                         }
                     }
-                    // The GPU shader path samples its own texture —
+                    // The GPU shader path samples its own texture â€”
                     // upload the same frame straight from the staging
                     // buffer (dedup'd by seq inside).
-                    if !emu.render.shader.is_empty() {
+                    if !presentation_shader.is_empty() {
                         if let Some(cs) = &mut emu.cap_shader {
                             cs.upload_frame(seq, &emu.frame_buf, w as u32, h as u32);
                         }
@@ -6139,13 +6338,13 @@ fn draw_session(
                 // RemoveArcadePillarboxBars there) + the arcade resolver,
                 // then the 6-stable-frame debounce before retargeting.
                 if pillar_active {
-                    // Locked crops enforce immediately — detection
+                    // Locked crops enforce immediately â€” detection
                     // doesn't run on a locked resolver either.
                     fx_pillar_detect(&mut emu.fx, &emu.frame_buf, w, h);
                 }
             }
         }
-        // Zero-copy path — the ring's signaled seq IS the frame
+        // Zero-copy path â€” the ring's signaled seq IS the frame
         // counter (and the fence value to wait on before sampling).
         if gpu_live {
             let seq = session.gpu_state().seq.load(Ordering::Acquire);
@@ -6154,24 +6353,28 @@ fn draw_session(
             }
         }
         if let Some(seq) = new_seq {
-            // Stats-overlay bookkeeping — capture-side fps and the
+            // Stats-overlay bookkeeping â€” capture-side fps and the
             // rolling frametime ring. The fps delta is measured on
             // the producer's `arrived` counter: it also counts the
             // frames the drain skipped for a newer one, which the
             // displayed seq delta cannot.
-            let a = session.gpu_state().arrived.load(Ordering::Acquire);
-            let arrived = a.saturating_sub(emu.fx.stats_seq).clamp(1, 64);
-            emu.fx.stats_seq = a;
+            // PSP publishes once per completed frame into a latest-frame
+            // slot. Its sequence includes frames coalesced between UI draws.
+            let arrived = frame_arrivals(
+                &mut emu.fx.stats_seq,
+                matches!(session, Session::Psp(_)).then_some(seq),
+                &session.gpu_state().arrived,
+            );
             emu.frame_seq = seq;
             fx_stats_tick(&mut emu.fx, arrived);
         }
     }
 
-    // Ease the aspect-fill blend — the crop/letterbox glides instead
+    // Ease the aspect-fill blend â€” the crop/letterbox glides instead
     // of snapping when the destination aspect crosses the ~12% fill
     // threshold (strip/band resizes, fullscreen transitions).
     // On the host-GPU path the "frame" is the display crop of the
-    // core's scaled render target — report its native dims so the
+    // core's scaled render target â€” report its native dims so the
     // dest/fit math sees the same shape the CPU path published.
     let frame_dims = if session.psx().is_some_and(|s| s.hw_active()) {
         emu.psx_frame.as_ref().map(|f| {
@@ -6188,10 +6391,10 @@ fn draw_session(
     let mut dbg_want_dt = None;
     if let Some((fw, fh)) = frame_dims {
         // The pillar crop replaces the frame's aspect with the
-        // measured content's — the fill decision uses the debounced
+        // measured content's â€” the fill decision uses the debounced
         // TARGET insets so it can't flip mid-tween (crop_t bounce).
         // The display-aspect hint applies the same way it does in
-        // frame_dest_uv — non-square-pixel cores fill/fit against
+        // frame_dest_uv â€” non-square-pixel cores fill/fit against
         // their display shape, not the pixel aspect.
         let par = if emu.frame_aspect > 0.0 {
             emu.frame_aspect * fh as f32 / fw as f32
@@ -6201,17 +6404,17 @@ fn draw_session(
         let eff =
             ((fw as f32 - emu.fx.pillar_tgt.0 as f32 - emu.fx.pillar_tgt.1 as f32).max(1.0)) / fh as f32
                 * par;
-        // `want` uses the TARGET aspect, not the animating rect's —
+        // `want` uses the TARGET aspect, not the animating rect's â€”
         // otherwise it flips as the easing aspect sweeps through the
         // fill band mid-transition and crop_t reverses (the bounce).
         let dst = target.width() / target.height();
         let edges = emu.session.as_ref().is_some_and(|s| matches!(s, Session::N3ds(_)));
         let want = fill_target(emu.render.stretch, eff, dst, edges);
         let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
-        // Tween the pillar insets toward the debounced target — off
+        // Tween the pillar insets toward the debounced target â€” off
         // tweens back to (0,0) so the bars slide back in.
         fx_pillar_tween(&mut emu.fx, pillar_active, dt, ui.ctx());
-        // Fixed-duration cubic tween — same easing + duration as the
+        // Fixed-duration cubic tween â€” same easing + duration as the
         // strip slide so the blend and the rect move in concert
         // (an exponential ease races ahead mid-transition and reads
         // as the two animations fighting).
@@ -6252,16 +6455,16 @@ fn draw_session(
         );
         let uv = cu.map(|sub| uv_in_frame(sub, uv0)).unwrap_or(uv0);
         emu.client_uv = cu;
-        // The tunnel maps screen → frame → client through this same
-        // transform — refresh it wherever the draw moved to.
+        // The tunnel maps screen â†’ frame â†’ client through this same
+        // transform â€” refresh it wherever the draw moved to.
         emu.tun_map = Some((dest, uv));
-        // The zero-copy ring drives the draw when imported — the
+        // The zero-copy ring drives the draw when imported â€” the
         // newest signaled slot is sampled in place after the D3D12
         // queue waits on the cross-API fence. Otherwise the CPU
         // mirror path: named shader via PaintCallback or plain blit.
         let seq = emu.frame_seq;
         let adjust = render_adjust(&emu.render);
-        // Embedded-PSX host-GPU path — replay the published op stream
+        // Embedded-PSX host-GPU path â€” replay the published op stream
         // into the scaled target and scanout the display crop, all
         // inside the paint callback. The CPU mirror/shader paths
         // below handle external captures and the PSX's own
@@ -6271,21 +6474,23 @@ fn draw_session(
                 let cs = emu.cap_shader.as_mut()?;
                 let (dev, queue, fmt) = cs.wgpu_parts();
                 // Recreate the renderer when the requested internal
-                // scale changed — the scaled target's size is fixed
+                // scale changed â€” the scaled target's size is fixed
                 // at construction.
                 let want = frame.scale;
+                let rows = (frame.vram.len() / 1024) as u32;
                 let stale = emu.psx_hw.as_ref().is_none_or(|r| {
-                    r.lock().unwrap_or_else(|p| p.into_inner()).scale() != want
+                    let renderer = r.lock().unwrap_or_else(|p| p.into_inner());
+                    renderer.scale() != want || renderer.rows != rows
                 });
                 if stale {
-                    emu.psx_hw = Some(Arc::new(Mutex::new(psx_gpu::HwRenderer::new(
-                        dev, queue, want, fmt,
+                    emu.psx_hw = Some(Arc::new(Mutex::new(psx_gpu::HwRenderer::with_rows(
+                        dev, queue, want, fmt, rows,
                     ))));
                 }
                 emu.psx_hw.clone().and_then(|r| {
                     // A selected overlay shader samples a texture
                     // holding ONLY the display crop (opaque, filled
-                    // in prepare) over uv 0..1 — the shaders'
+                    // in prepare) over uv 0..1 â€” the shaders'
                     // coordinate space must span the image itself,
                     // not a window into VRAM that moves with every
                     // buffer flip (see `HwRenderer::display_view`).
@@ -6302,7 +6507,7 @@ fn draw_session(
                         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                         let bg = cs.view_bind_group(&view);
                         cs.callback_tex(
-                            &emu.render.shader,
+                            presentation_shader,
                             dest,
                             uv,
                             alpha,
@@ -6345,7 +6550,7 @@ fn draw_session(
         }) { Some((bg, fence, size)) => {
             emu.cap_shader.as_mut().and_then(|cs| {
                 cs.callback_gpu(
-                    &emu.render.shader,
+                    presentation_shader,
                     dest,
                     uv,
                     alpha,
@@ -6360,7 +6565,7 @@ fn draw_session(
         } _ => {
             emu.cap_shader.as_mut().and_then(|cs| {
                 let sat_filter = session.sat().is_some() && emu.render.saturn_smooth;
-                let shader = if sat_filter || (session.dc().is_some() && emu.render.dc_smooth) {
+                let shader = if arcade_smooth || sat_filter || (session.dc().is_some() && emu.loaded_key.as_deref() != Some(ARCADE_SECTION) && emu.render.dc_smooth) {
                     // Also upload on a paused toggle. Unchanged sequences
                     // are cheap and do not transfer the picture again.
                     if emu.direct_size.is_none() {
@@ -6368,7 +6573,7 @@ fn draw_session(
                     }
                     if sat_filter { cap_shader::SAT_SMOOTH } else { cap_shader::DC_SMOOTH }
                 } else {
-                    &emu.render.shader
+                    presentation_shader
                 };
                 if emu.direct_size.is_some() {
                     return cs.callback_gpu(shader, dest, uv, alpha, [fw as u32, fh as u32],
@@ -6387,7 +6592,7 @@ fn draw_session(
         }};
         match cb {
             Some(cb) => {
-                // Must be the egui_wgpu::Callback wrapper — the
+                // Must be the egui_wgpu::Callback wrapper â€” the
                 // renderer downcasts the Arc to that exact type; a
                 // bare PaintCallback shape is silently culled.
                 painter.add(eframe::egui_wgpu::Callback::new_paint_callback(dest, cb));
@@ -6397,14 +6602,14 @@ fn draw_session(
                     painter.image(tex.id(), dest, uv, Color32::WHITE.gamma_multiply(alpha));
                 } else if emu.gpu_cap.is_some() {
                     // The interop path is live but its pipeline failed
-                    // — surface it instead of a silent black frame.
+                    // â€” surface it instead of a silent black frame.
                     emu.gpu_err = Some("capture pipeline build failed".to_string());
                 }
             }
         }
         }
         if session.is_paused()
-            && (session.cps().is_some() || session.dc().is_some_and(dc::Session::is_arcade))
+            && (session.cps().is_some() || session.psx().is_some_and(|s| s.namco) || session.dc().is_some_and(dc::Session::is_arcade))
             && matches!(status, xenia::Status::Capturing)
         {
             arcade_controls::draw_pause(painter, dest.intersect(rect), alpha);
@@ -6426,7 +6631,7 @@ fn draw_session(
     }
 
     // First launch of a QSound set / Pang! 3: the worker is recovering
-    // the sound or game program's key — a progress card over the (still black)
+    // the sound or game program's key â€” a progress card over the (still black)
     // game screen instead of the generic launch text.
     let preparing = session.cps().and_then(|c| c.preparing());
     if let Some(p) = preparing {
@@ -6434,18 +6639,18 @@ fn draw_session(
         draw_preparing_card(painter, rect, &game_name, what, p, alpha, s);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
-    // Centered status — the launch gate while resolving, failure/
+    // Centered status â€” the launch gate while resolving, failure/
     // exit notices; nothing overlays a live capture.
     let msg = if preparing.is_some() { None } else { match &status {
-        xenia::Status::Resolving => Some(format!("Launching {game_name}…")),
+        xenia::Status::Resolving => Some(format!("Launching {game_name}â€¦")),
         xenia::Status::Failed(e) => Some(format!("Capture failed: {e}")),
         xenia::Status::Exited => Some("Emulator exited".into()),
         xenia::Status::Capturing => {
             if cfg!(windows) {
-                (emu.frame_seq == 0).then(|| format!("Waiting for frames — {game_name}"))
+                (emu.frame_seq == 0).then(|| format!("Waiting for frames â€” {game_name}"))
             } else if session.embedded() {
                 (emu.frame_tex.is_none())
-                    .then(|| format!("Waiting for frames — {game_name}"))
+                    .then(|| format!("Waiting for frames â€” {game_name}"))
             } else {
                 Some(format!("{game_name} is running in its own window"))
             }
@@ -6461,7 +6666,7 @@ fn draw_session(
         );
     }
 
-    // Statistics overlay (Lacrima's PortalCaptureStatsOverlay) — a
+    // Statistics overlay (Lacrima's PortalCaptureStatsOverlay) â€” a
     // bottom-left panel at RenderOverlayOpacity with capture fps /
     // frametime, optional GPU info, and the frametime graph.
     if emu.render.stats_overlay && matches!(session.status(), xenia::Status::Capturing) {
@@ -6472,13 +6677,13 @@ fn draw_session(
         draw_stats_overlay(painter, rect, &mut emu.fx, &emu.render, source, alpha, s);
     }
 
-    // Input-tunnel state badge — bottom-right, doubles as the
+    // Input-tunnel state badge â€” bottom-right, doubles as the
     // diagnostic (the counter must rise on input; if it doesn't, our
     // side is dead; if it does, the emulator side ignores them).
     if emu.input_tun {
         let label = match &emu.tun_dbg {
-            Some(e) => format!("INPUT → EMULATOR — {e}"),
-            None => format!("INPUT → EMULATOR — {} msgs", emu.tun_sent),
+            Some(e) => format!("INPUT â†’ EMULATOR â€” {e}"),
+            None => format!("INPUT â†’ EMULATOR â€” {} msgs", emu.tun_sent),
         };
         let pos = Pos2::new(rect.max.x - 16.0 * s, rect.max.y - 16.0 * s);
         painter.text(
@@ -6490,12 +6695,12 @@ fn draw_session(
         );
     }
 
-    // Gamepad hot-plug note — bottom-left mirror of the tunnel badge;
+    // Gamepad hot-plug note â€” bottom-left mirror of the tunnel badge;
     // holds for PAD_NOTE_HOLD s then fades over PAD_NOTE_FADE s.
     if let Some((text, t0)) = &emu.pad_note {
         let dt = t0.elapsed().as_secs_f32();
         if let Some(a) = pad_note_alpha(dt) {
-            // The fade animates — egui repaints on demand, so keep a
+            // The fade animates â€” egui repaints on demand, so keep a
             // repaint requested or the note freezes mid-fade.
             painter.ctx().request_repaint();
             let pos = Pos2::new(rect.min.x + 16.0 * s, rect.max.y - 16.0 * s);
@@ -6512,8 +6717,8 @@ fn draw_session(
     }
 }
 
-/// Pad-note lifecycle: `Some(opacity 0..=1)` while shown — full
-/// opacity for HOLD seconds, linear fade over FADE — then `None`
+/// Pad-note lifecycle: `Some(opacity 0..=1)` while shown â€” full
+/// opacity for HOLD seconds, linear fade over FADE â€” then `None`
 /// (expired; the caller drops the note).
 fn pad_note_alpha(dt: f32) -> Option<f32> {
     const HOLD: f32 = 4.0;
@@ -6527,7 +6732,7 @@ fn pad_note_alpha(dt: f32) -> Option<f32> {
     }
 }
 
-/// Lacrima's PortalCaptureStatsOverlay — a #C0000000 rounded panel
+/// Lacrima's PortalCaptureStatsOverlay â€” a #C0000000 rounded panel
 /// anchored bottom-left of the capture (Margin 16,16,16,24), whole
 /// panel at RenderOverlayOpacity. Content: capture fps + frametime,
 /// a status line, optional GPU renderer/vendor, and the 520x40
@@ -6588,7 +6793,7 @@ pub(crate) enum StatsSource<'a> {
     /// interop when `gpu_live`, else the CPU mirror, with the interop
     /// failure if there was one).
     Capture { gpu_live: bool, gpu_err: Option<&'a str> },
-    /// A built-in core drawing in-process: nothing is captured — its
+    /// A built-in core drawing in-process: nothing is captured â€” its
     /// frames are handed over directly (CPU-rendered, or on the GPU for
     /// AruanPSX's hardware renderer).
     Builtin { core: &'static str, gpu: bool },
@@ -6598,9 +6803,9 @@ impl StatsSource<'_> {
     /// The overlay's three labels: frame rate, frame time, source.
     fn labels(&self) -> (&'static str, &'static str, String) {
         match *self {
-            Self::Capture { gpu_live: true, .. } => ("Capture FPS", "Capture frame time", "WGC — DX12 interop".into()),
-            Self::Capture { gpu_err: Some(e), .. } => ("Capture FPS", "Capture frame time", format!("WGC — CPU capture ({e})")),
-            Self::Capture { .. } => ("Capture FPS", "Capture frame time", "WGC — CPU capture".into()),
+            Self::Capture { gpu_live: true, .. } => ("Capture FPS", "Capture frame time", "WGC â€” DX12 interop".into()),
+            Self::Capture { gpu_err: Some(e), .. } => ("Capture FPS", "Capture frame time", format!("WGC â€” CPU capture ({e})")),
+            Self::Capture { .. } => ("Capture FPS", "Capture frame time", "WGC â€” CPU capture".into()),
             Self::Builtin { core, gpu } => (
                 "FPS",
                 "Frame time",
@@ -6699,7 +6904,7 @@ pub(crate) fn draw_stats_overlay(
         }
         let n = fx.frametimes.len();
         let ft: Vec<f32> = fx.frametimes.iter().copied().collect();
-        // 2-tap smoothing — a raw per-frame polyline visibly
+        // 2-tap smoothing â€” a raw per-frame polyline visibly
         // flickers; Lacrima's geometry is smoothed the same way.
         let sm = |i: usize| -> f32 {
             if i == 0 {
@@ -6727,7 +6932,7 @@ pub(crate) fn draw_stats_overlay(
 }
 
 /// The item area with a section loaded and no session: the shared
-/// `Carousel` widget in ROM mode — the audio view's exact list (the
+/// `Carousel` widget in ROM mode â€” the audio view's exact list (the
 /// band's layout icon drives Emulation.CoverLayoutMode, so carousel /
 /// vertical / horizontal grids all work). Menus speak emulation:
 /// Add Roms / Scan Folder / Play / Remove / Clear Section.
@@ -6787,7 +6992,7 @@ fn draw_items(
             Color32::from_rgb(0xE0, 0x9A, 0x5A).gamma_multiply(alpha),
         );
     }
-    // Covers stream in on resolver threads — a rotating arc plus a
+    // Covers stream in on resolver threads â€” a rotating arc plus a
     // one-line label (Lacrima's LoadingControl idiom) at the item
     // area's bottom edge while fetches are still in flight.
     if !emu.meta_rxs.is_empty() {
@@ -6808,7 +7013,7 @@ fn draw_items(
         ui.painter().text(
             Pos2::new(cx + r + 8.0 * s, cy),
             Align2::LEFT_CENTER,
-            "Fetching covers…",
+            "Fetching coversâ€¦",
             FontId::proportional(13.0 * s),
             col,
         );
@@ -6816,11 +7021,11 @@ fn draw_items(
     match action {
         // One session at a time. Play on the RUNNING game just brings
         // the capture viewport back; Play on a different game is
-        // Lacrima's RequestEmulatorLaunch — queue the request and
+        // Lacrima's RequestEmulatorLaunch â€” queue the request and
         // close the running emulator first, the new launch fires
         // once the old session reports finished.
         carousel::Action::Play(p) => emu.play_card(&p, cfg),
-        // "Edit Metadata" — the EmulationMetadataOverlay port.
+        // "Edit Metadata" â€” the EmulationMetadataOverlay port.
         carousel::Action::Edit(p) => {
             let platform = emu
                 .sections
@@ -6830,8 +7035,8 @@ fn draw_items(
                 .unwrap_or_default();
             emu.editor.open(ui.ctx(), p, platform, key == XENIA_SECTION);
         }
-        // Xenia per-game overlays — the storage root resolves the
-        // same way a launch does (launcher dir ⇄ managed install).
+        // Xenia per-game overlays â€” the storage root resolves the
+        // same way a launch does (launcher dir â‡„ managed install).
         carousel::Action::Patches(p) => {
             let handler = emu.active_handler(cfg);
             if key == PS3_SECTION && handler.as_deref() == Some(RPCS3_HANDLER) {
@@ -6855,14 +7060,14 @@ fn draw_items(
         carousel::Action::CustomConfig(p) => {
             emu.cfg_ov.open(&p, &rom_title(&p), xenia_storage(cfg));
         }
-        // WIIU + cemu — the CemuGraphicPacksOverlay (Lacrima's
+        // WIIU + cemu â€” the CemuGraphicPacksOverlay (Lacrima's
         // CemuGraphicPacksMenuItem).
         carousel::Action::GraphicPacks(p) => {
             if key == WIIU_SECTION && emu.active_handler(cfg).as_deref() == Some(CEMU_HANDLER) {
                 emu.cemu_packs.open(&p, &rom_title(&p), cemu_storage(cfg));
             }
         }
-        // Confirmed deletes come back through `pending_delete` —
+        // Confirmed deletes come back through `pending_delete` â€”
         // main.rs runs them through the shared dialog.
         carousel::Action::Delete(paths) => emu.pending_delete = Some(paths),
         carousel::Action::Clear => emu.clear_games(cfg),
@@ -6885,14 +7090,14 @@ fn draw_items(
                 .set_title("Scan folder for ROMs")
                 .pick_folder()
             {
-                // The recursive walk can take seconds on a big tree —
+                // The recursive walk can take seconds on a big tree â€”
                 // run it off-thread, the results drain in view().
                 let key2 = key.clone();
                 let (tx, rx) = mpsc::channel();
                 std::thread::spawn(move || {
                     // A panic mid-walk (a weird filename anywhere in
-                    // the tree) must still deliver a result — a dead
-                    // sender leaves the UI spinning on "Scanning…".
+                    // the tree) must still deliver a result â€” a dead
+                    // sender leaves the UI spinning on "Scanningâ€¦".
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         scan_rom_folder(&dir, &key2)
                     }))
@@ -6900,30 +7105,30 @@ fn draw_items(
                     let _ = tx.send(res);
                 });
                 emu.scan_rx = Some(rx);
-                emu.notice = Some("Scanning folder…".into());
+                emu.notice = Some("Scanning folderâ€¦".into());
             }
         }
         _ => {}
     }
 }
 
-/// ScanFolder — Lacrima's `ScanFolderForRomPaths`: depth-first walk
+/// ScanFolder â€” Lacrima's `ScanFolderForRomPaths`: depth-first walk
 /// for the section's handler patterns (plus the archive extensions
 /// Lacrima always adds), dot-files skipped. For PS3/PS4 an installed-
 /// game folder (`Ps3InstalledGameHelper.IsInstalledGameFolder`) is
-/// added whole as ONE rom and never descended into — its inner
+/// added whole as ONE rom and never descended into â€” its inner
 /// .pkg/.bin files are never scanned. Runs on a worker; the caller
 /// drains the result off the UI thread.
 fn scan_rom_folder(root: &Path, key: &str) -> Vec<PathBuf> {
     let pats = section_patterns(key);
-    // EmulationConsoleCatalog.SupportsFolderImport — PS3/PS4 each get
+    // EmulationConsoleCatalog.SupportsFolderImport â€” PS3/PS4 each get
     // their own installed-folder check.
     let accept = |ext: &str| {
         pats.iter().any(|p| p.eq_ignore_ascii_case(ext)) || ARCHIVE_EXTS.contains(&ext)
     };
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
-    // Canonical dedup — a directory junction pointing back at an
+    // Canonical dedup â€” a directory junction pointing back at an
     // ancestor would loop the DFS forever.
     let mut visited = HashSet::new();
     while let Some(dir) = stack.pop() {
@@ -6944,7 +7149,7 @@ fn scan_rom_folder(root: &Path, key: &str) -> Vec<PathBuf> {
             continue;
         };
         for e in rd.flatten() {
-            // ShouldSkipFilesystemEntry — dot/hidden + macOS `._`.
+            // ShouldSkipFilesystemEntry â€” dot/hidden + macOS `._`.
             if e.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
@@ -6961,7 +7166,7 @@ fn scan_rom_folder(root: &Path, key: &str) -> Vec<PathBuf> {
             }
         }
     }
-    // CollapseDiscImageArtifacts — a cue/gdi/m3u descriptor owns its
+    // CollapseDiscImageArtifacts â€” a cue/gdi/m3u descriptor owns its
     // track files; they aren't separate roms.
     let desc = |p: &Path| {
         matches!(
@@ -6986,8 +7191,8 @@ fn scan_rom_folder(root: &Path, key: &str) -> Vec<PathBuf> {
     out
 }
 
-/// Strip position of a section: its index in the saved drag order, or —
-/// for a section the save doesn't know (one added by a newer build) —
+/// Strip position of a section: its index in the saved drag order, or â€”
+/// for a section the save doesn't know (one added by a newer build) â€”
 /// right after the nearest catalog predecessor the save does know, so a
 /// new console lands beside its relatives (32X next to Genesis) instead
 /// of trailing the strip. With no saved order this is the catalog order.
@@ -7020,7 +7225,7 @@ fn scan_claims_by_header(key: &str, p: &Path) -> bool {
 /// The Settings-overlay Emulation tab (Lacrima's SettingsOverlay
 /// "Emulation" TabItem): Miscellaneous toggles, the Gameplay
 /// Recording output folder, and the expandable Consoles cards.
-/// Handler controls render as placeholders — wiring lands with the
+/// Handler controls render as placeholders â€” wiring lands with the
 /// emulator-session work.
 pub fn settings_tab(
     ui: &mut egui::Ui,
@@ -7033,7 +7238,7 @@ pub fn settings_tab(
     // Same scrollable-body pattern as the Audio tab: paint into the
     // panel, clip to the band between the tab strip and the footer,
     // track the offset in persisted data.
-    // Clip ends just above the footer separator (-70s) — content must
+    // Clip ends just above the footer separator (-70s) â€” content must
     // never underlap the "Open AES Directory" row.
     let body = Rect::from_min_max(
         Pos2::new(panel.min.x, panel.min.y + 78.0 * s),
@@ -7184,8 +7389,8 @@ pub fn settings_tab(
     y += 40.0 * s;
 
     // Section cards: #151515 fill, #343434 border, radius 8, 12px gap
-    // — Lacrima's EmulationSectionItem template. The cards mirror the
-    // Emulation view's strip order — both render `emu.sections`, so a
+    // â€” Lacrima's EmulationSectionItem template. The cards mirror the
+    // Emulation view's strip order â€” both render `emu.sections`, so a
     // persisted or just-dragged order shows identically here.
     let ordered: Vec<(String, String, String)> = emu
         .sections
@@ -7204,7 +7409,7 @@ pub fn settings_tab(
         let key = key.as_str();
         let open = emu.expanded.contains(key);
         let head_h = 88.0 * s;
-        // Sections with a wired handler host the handler row — a bit
+        // Sections with a wired handler host the handler row â€” a bit
         // taller than the empty-state cards. RetroArch cards get one
         // more row (the core selector pushes the buttons + status
         // slot down ~32px), so their body grows to match.
@@ -7302,7 +7507,7 @@ pub fn settings_tab(
                 StrokeKind::Inside,
             );
             if let Some(spec) = handler_spec(key) {
-                // Handler row — Lacrima's EmulationHandlerAppItem:
+                // Handler row â€” Lacrima's EmulationHandlerAppItem:
                 // name, launcher path, then the right-aligned
                 // Set-default/Browse/Clear/Download row, with the
                 // download progress block underneath.
@@ -7310,12 +7515,12 @@ pub fn settings_tab(
                 let mut ry = inner.min.y + m;
                 // RetroArch-backed sections (3DS, N64) get a second
                 // row: the core selector beneath the retroarch.exe
-                // path box — listing only THAT section's cores.
+                // path box â€” listing only THAT section's cores.
                 let core_section = libretro::Section::from_key(key);
                 let core_select = spec.handler == RETROARCH_HANDLER && core_section.is_some();
                 let font14 = FontId::proportional(14.0 * s);
                 let name_font = FontId::proportional(18.0 * s);
-                // The embedded core's row sits above the managed one —
+                // The embedded core's row sits above the managed one â€”
                 // same layout, but the path box holds the core's
                 // firmware image and there's no Download (it ships
                 // inside the app).
@@ -7462,7 +7667,7 @@ pub fn settings_tab(
                         painter.text(
                             Pos2::new(bbox.max.x - 10.0 * s, bbox.center().y),
                             Align2::RIGHT_CENTER,
-                            "▾",
+                            "â–¾",
                             font14.clone(),
                             Color32::from_gray(170).gamma_multiply(t),
                         );
@@ -7511,7 +7716,7 @@ pub fn settings_tab(
                             painter.text(
                                 Pos2::new(lbox.max.x - 10.0 * s, lbox.center().y),
                                 Align2::RIGHT_CENTER,
-                                "▾",
+                                "â–¾",
                                 font14.clone(),
                                 Color32::from_gray(170).gamma_multiply(t),
                             );
@@ -7573,7 +7778,7 @@ pub fn settings_tab(
                         painter.text(
                             Pos2::new(ebox.max.x - 10.0 * s, ebox.center().y),
                             Align2::RIGHT_CENTER,
-                            "▾",
+                            "â–¾",
                             font14.clone(),
                             Color32::from_gray(170).gamma_multiply(t),
                         );
@@ -7581,7 +7786,11 @@ pub fn settings_tab(
                         painter.with_clip_rect(ebox).text(
                             Pos2::new(ebox.min.x, ebox.center().y),
                             Align2::LEFT_CENTER,
-                            if ehandler == ARUANNEX_HANDLER && key == N64_SECTION {
+                            if ehandler == ARUANPSP_HANDLER {
+                                "Native PSP emulation with automatic GPU scaling. No firmware required. Commercial game support is experimental."
+                            } else if ehandler == ARUANARCADE_HANDLER {
+                                "Runs supported CPS-1/2/3, NAOMI and Atomiswave sets. Other boards use RetroArch when this handler is unpinned."
+                            } else if ehandler == ARUANNEX_HANDLER && key == N64_SECTION {
                                 "Runs N64 games in-process. As the unpinned default, games it can't run launch through RetroArch."
                             } else if ehandler == ARUANNEX_HANDLER && key == THREE_DS_SECTION {
                                 "Runs decrypted 3DS games in-process. As the unpinned default, games it can't run launch through RetroArch."
@@ -7590,7 +7799,7 @@ pub fn settings_tab(
                             } else if ehandler == ARUANNEX_HANDLER && key == SNES_SECTION {
                                 "Runs SNES games in-process. As the unpinned default, coprocessor carts it can't run yet launch through RetroArch."
                             } else if ehandler == ARUANGEN_HANDLER && key == DC_SECTION {
-                                "Runs Dreamcast GDI / CDI discs and supported Atomiswave / NAOMI cartridge ZIPs in-process. Hardware is detected automatically. Arcade games use the D-pad or left stick. Insert a coin with Select (Backspace or 5 on the keyboard), then press Start. Start pauses and resumes during play. Keyboard 1 always sends Start to the game. No BIOS needed. As the unpinned default, discs it can't run launch through Flycast."
+                                "Runs Dreamcast GDI / CDI discs and supported Atomiswave / NAOMI cartridge ZIPs in-process. Hardware is detected automatically. Arcade games use the D-pad or left stick. Insert a coin with Select (Backspace or 5 on the keyboard), then press Start. Start, Enter and 1 always send Start to the game. Click the right stick or press P to pause or resume. No BIOS needed. As the unpinned default, discs it can't run launch through Flycast."
                             } else if ehandler == ARUANGEN_HANDLER && key == SEGA_CD_SECTION {
                                 "Runs Sega CD / Mega-CD games in-process from CHD, CUE or ISO images. No BIOS required. Game compatibility varies."
                             } else if ehandler == ARUANGEN_HANDLER {
@@ -7598,13 +7807,13 @@ pub fn settings_tab(
                             } else if ehandler == ARUANNEX_HANDLER {
                                 "Runs NES games in-process. As the unpinned default, games it can't run launch through RetroArch."
                             } else {
-                                "Runs CPS-1/2/3 sets in-process. Use the D-pad or left stick. Insert a coin with Select, then press Start. Start pauses and resumes during play. Keyboard 1 always sends Start to the game. As the unpinned default, other sets launch through RetroArch."
+                                "Runs CPS-1/2/3 sets in-process. Use the D-pad or left stick. Insert a coin with Select, then press Start. Start, Enter and 1 always send Start to the game. Click the right stick or press P to pause or resume. As the unpinned default, other sets launch through RetroArch."
                             },
                             font14.clone(),
                             darkgray.gamma_multiply(t),
                         );
                     }
-                    // Right-aligned buttons — Set default | Clear |
+                    // Right-aligned buttons â€” Set default | Clear |
                     // Browse (the managed row minus Download).
                     let btn_font = FontId::proportional(14.0 * s);
                     let measure = |p: &egui::Painter, text: &str| {
@@ -7704,7 +7913,7 @@ pub fn settings_tab(
                         bx -= 12.0 * s;
                     }
                     // The pinned choice wins; unpinned, the section's
-                    // fallback IS the default — which for PSX is this
+                    // fallback IS the default â€” which for PSX is this
                     // built-in row.
                     let eff_default = cfg
                         .default_handlers
@@ -7747,7 +7956,7 @@ pub fn settings_tab(
                     name_font.clone(),
                     whitesmoke.gamma_multiply(t),
                 );
-                // Installed/version hint next to the name — offset by
+                // Installed/version hint next to the name â€” offset by
                 // the name's real width (a fixed 64px underlaps
                 // "RetroArch" at 18pt) and clipped to the card so a
                 // long path can't run off the right edge.
@@ -7782,7 +7991,7 @@ pub fn settings_tab(
                     }
                 }
 
-                // Path TextBox — Lacrima shows the launcher path; ours
+                // Path TextBox â€” Lacrima shows the launcher path; ours
                 // is directly editable too.
                 let box_rect = Rect::from_min_size(
                     Pos2::new(inner.min.x + m, ry + 32.0 * s),
@@ -7952,9 +8161,9 @@ pub fn settings_tab(
                     }
                 }
 
-                // Right-aligned button row — Lacrima's
+                // Right-aligned button row â€” Lacrima's
                 // Set default | Browse | Clear | Download. A job
-                // under a sibling section's key counts too — shared
+                // under a sibling section's key counts too â€” shared
                 // handlers (RetroArch, Dolphin) install into one
                 // directory, so only one can run at a time.
                 let downloading = emu.dl.values().any(|j| j.handler == spec.handler);
@@ -7978,9 +8187,9 @@ pub fn settings_tab(
                 let by = ry + if core_select { 96.0 } else { 68.0 } * s;
                 let mut bx = inner.max.x - m;
 
-                // Download (green #1E6B3A) — reads "Update" once a
+                // Download (green #1E6B3A) â€” reads "Update" once a
                 // managed install exists; the worker path is the same
-                // (fetch newest release → overwrite the managed dir).
+                // (fetch newest release â†’ overwrite the managed dir).
                 let dl_label =
                     if emu.installed_hint.get(spec.handler).is_some_and(|(_, p)| p.is_some()) {
                         "Update"
@@ -8014,7 +8223,7 @@ pub fn settings_tab(
                 bx -= 12.0 * s;
 
                 // RetroArch-backed sections: the Libretro core
-                // packages download separately from the frontend —
+                // packages download separately from the frontend â€”
                 // and only the cores matching THIS section's filter.
                 if let Some(core_section) = core_section.filter(|_| core_select) {
                     let w = measure(&painter, "Download all cores");
@@ -8044,7 +8253,7 @@ pub fn settings_tab(
                     bx -= 12.0 * s;
                 }
 
-                // Clear (dark red #3A2020 — Lacrima shows it only when
+                // Clear (dark red #3A2020 â€” Lacrima shows it only when
                 // a path is set).
                 if has_path {
                     let w = measure(&painter, "Clear");
@@ -8125,7 +8334,7 @@ pub fn settings_tab(
 
                 // Progress block (Lacrima's IsDownloading row) + the
                 // last result line. Finished jobs are released by
-                // whichever card renders first — the result is keyed
+                // whichever card renders first â€” the result is keyed
                 // to the owner so the right card shows the message
                 // and refreshes the right core list.
                 let py = by + 38.0 * s;
@@ -8154,7 +8363,7 @@ pub fn settings_tab(
                             Ok(result) => {
                                 if let Some(core_section) = job.cores {
                                     // The core pack returns a summary,
-                                    // not a path — re-default the
+                                    // not a path â€” re-default the
                                     // selection to the first install
                                     // when the stored id is gone.
                                     let cores = libretro::installed_cores(core_section);
@@ -8188,7 +8397,7 @@ pub fn settings_tab(
                         let p = job.shared.lock().unwrap_or_else(|e| e.into_inner());
                         (p.stage.clone(), p.frac)
                     };
-                    // Keep repainting while the download runs —
+                    // Keep repainting while the download runs â€”
                     // egui is reactive, so without this the bar
                     // only moves on input events.
                     ui.ctx().request_repaint();
@@ -8211,7 +8420,7 @@ pub fn settings_tab(
                     );
                     status_line = Some(stage);
                 }
-                // Status + hint share the card's inner width — clip
+                // Status + hint share the card's inner width â€” clip
                 // both so a long download summary can't spill past
                 // the right edge and over the next card.
                 let foot_clip = Rect::from_min_max(
@@ -8220,7 +8429,7 @@ pub fn settings_tab(
                 );
                 let foot_painter = painter.with_clip_rect(foot_clip);
                 if let Some(msg) = status_line {
-                    // Fixed slot above the hint — ~14px of clear
+                    // Fixed slot above the hint â€” ~14px of clear
                     // margin between the status and the hint text.
                     foot_painter.text(
                         Pos2::new(inner.min.x + m, inner.max.y - 36.0 * s),
@@ -8230,11 +8439,11 @@ pub fn settings_tab(
                         Color32::from_gray(0xCC).gamma_multiply(t),
                     );
                 }
-                // Launch hint — where games come from.
+                // Launch hint â€” where games come from.
                 foot_painter.text(
                     Pos2::new(inner.min.x + 12.0 * s, inner.max.y - 10.0 * s),
                     Align2::LEFT_BOTTOM,
-                    "Add games in the Emulation view (right-click → Add Roms), then double-click a card to play.",
+                    "Add games in the Emulation view (right-click â†’ Add Roms), then double-click a card to play.",
                     FontId::proportional(13.0 * s),
                     darkgray.gamma_multiply(t),
                 );
@@ -8272,11 +8481,11 @@ pub fn settings_tab(
     }
 }
 
-/// Lacrima's RenderOptionsOverlay — a right-side panel covering the
+/// Lacrima's RenderOptionsOverlay â€” a right-side panel covering the
 /// item area only (the band and section strip stay visible). Only
 /// the first ("Rendering") tab is implemented; every control writes
 /// the live RenderOpts, which the caller writes through to its
-/// `cfg.render` slot per change — Lacrima's SectionSettings
+/// `cfg.render` slot per change â€” Lacrima's SectionSettings
 /// AutoSave. Shared by the Emulation and Re/Decomp views; returns
 /// true when the opts changed (the caller owns the dirty flag).
 pub(crate) fn render_panel(
@@ -8291,12 +8500,12 @@ pub(crate) fn render_panel(
     interactive: bool,
     s: f32,
 ) -> bool {
-    // The panel only exists while a capture runs — a session ending
+    // The panel only exists while a capture runs â€” a session ending
     // slides it closed instead of leaving a floating settings slab.
     if !live {
         *open = false;
     }
-    // Same slide as the global settings overlay — 0.3s wall-clock
+    // Same slide as the global settings overlay â€” 0.3s wall-clock
     // animate_bool + ease_out_cubic; the panel just slides out and
     // back over the content.
     let slide =
@@ -8306,7 +8515,7 @@ pub(crate) fn render_panel(
     if t <= 0.001 {
         return false;
     }
-    // The view scale `s` shrinks with the window — panel contents
+    // The view scale `s` shrinks with the window â€” panel contents
     // stay readable via a floor; geometry matches the settings
     // overlay (38% slab over the full content height).
     let ps = s.clamp(0.56, 0.82);
@@ -8319,7 +8528,7 @@ pub(crate) fn render_panel(
         panel.y_range(),
         Stroke::new(s.max(1.0), Color32::from_white_alpha((51.0 * alpha) as u8)),
     );
-    // Clicking the exposed content left of the panel closes it —
+    // Clicking the exposed content left of the panel closes it â€”
     // the panel itself swallows clicks (settings overlay pattern).
     let outside = Rect::from_min_max(area.min, Pos2::new(panel.min.x, area.max.y));
     if ui
@@ -8335,7 +8544,7 @@ pub(crate) fn render_panel(
     // contents are laid out once at full width and translate with
     // the panel). If `inner` were derived from the visible `panel`
     // sliver, its width would grow during the slide and egui would
-    // reflow the rows every frame — the "area shrinking" look.
+    // reflow the rows every frame â€” the "area shrinking" look.
     let inner = Rect::from_min_max(
         panel.min + Vec2::new(28.0 * ps, 18.0 * ps),
         Pos2::new(panel.min.x + w - 28.0 * ps, area.max.y - 18.0 * ps),
@@ -8353,8 +8562,8 @@ pub(crate) fn render_panel(
     let before = render.clone();
     let accent = Color32::from_rgb(0x12, 0xC0, 0xF0);
 
-    // Header — the tab name at title size + a painted X close
-    // (the "✕" char isn't in the UI font — it rendered as a
+    // Header â€” the tab name at title size + a painted X close
+    // (the "âœ•" char isn't in the UI font â€” it rendered as a
     // checkbox-like tofu box).
     let mut close = false;
     pui.horizontal(|ui| {
@@ -8364,7 +8573,7 @@ pub(crate) fn render_panel(
                 .strong()
                 .color(Color32::WHITE),
         );
-        // Accent underline marks it as the selected tab — future
+        // Accent underline marks it as the selected tab â€” future
         // tabs render at the same title size.
         ui.painter().hline(
             r.rect.min.x..=r.rect.max.x,
@@ -8407,7 +8616,7 @@ pub(crate) fn render_panel(
     );
     pui.add_space(14.0 * ps);
 
-    // Rows — scrollable if the item area is shorter than the list.
+    // Rows â€” scrollable if the item area is shorter than the list.
     egui::ScrollArea::vertical()
         .auto_shrink([false; 2])
         .show(&mut pui, |pui| {
@@ -8426,6 +8635,7 @@ pub(crate) struct PanelRows {
     pub dc: bool,
     /// Saturn: the internal resolution.
     pub sat: bool,
+    pub psp: bool,
 }
 
 /// The Dreamcast's internal-resolution choices (`RenderOpts::dc_upscale`):
@@ -8438,9 +8648,26 @@ fn render_panel_rows(
     pui: &mut egui::Ui,
     render: &mut settings::RenderOpts,
     cap_shader: Option<&cap_shader::CaptureShader>,
-    PanelRows { n64, dc, sat }: PanelRows,
+    PanelRows { n64, dc, sat, psp }: PanelRows,
     ps: f32,
 ) {
+    if psp {
+        pui.horizontal(|ui| {
+            row_label(ui, "Internal Resolution", ps);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let choices = dc_upscale_choices("Auto");
+                let current = choices.iter().find(|c| c.0 == render.psp_upscale).map_or("Auto", |c| c.1);
+                egui::ComboBox::from_id_salt("render-psp-upscale")
+                    .selected_text(current)
+                    .width(170.0 * ps)
+                    .show_ui(ui, |ui| {
+                        for (v, label) in choices {
+                            ui.selectable_value(&mut render.psp_upscale, v, label);
+                        }
+                    });
+            });
+        });
+    }
     // Saturn section: VDP1 / VDP2's internal resolution on the GPU (also
     // in the capture menu).
     if sat {
@@ -8509,7 +8736,7 @@ fn render_panel_rows(
         render_slider(pui, "Rumble Strength", &mut render.n64_rumble_strength, 0.0, 1.0, 1.0, ps);
         pui.add_space(6.0 * ps);
     }
-    // SelectedStretch — Uniform / UniformToFill / Fill.
+    // SelectedStretch â€” Uniform / UniformToFill / Fill.
     pui.horizontal(|ui| {
         row_label(ui, "Stretch", ps);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -8573,7 +8800,7 @@ fn render_panel_rows(
     render_toggle(pui, "Show GPU Info", &mut render.gpu_info, ps);
     pui.add_space(6.0 * ps);
 
-    // PortalCaptureTint — an RGB multiply over the capture.
+    // PortalCaptureTint â€” an RGB multiply over the capture.
     pui.horizontal(|ui| {
         row_label(ui, "Color Tint", ps);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -8593,7 +8820,7 @@ fn render_panel_rows(
     });
     pui.add_space(6.0 * ps);
 
-    // SelectedShaderPath — the bundled capture post-process shaders
+    // SelectedShaderPath â€” the bundled capture post-process shaders
     // (Lacrima's "Shader file" ComboBox); hidden when the GPU path
     // isn't available.
     if let Some(cs) = cap_shader {
@@ -8619,7 +8846,7 @@ fn render_panel_rows(
     }
 }
 
-/// The row label — Lacrima's rows are a left-hand label with the
+/// The row label â€” Lacrima's rows are a left-hand label with the
 /// control right-aligned on the same line.
 fn row_label(ui: &mut egui::Ui, text: &str, ps: f32) {
     ui.label(
@@ -8629,7 +8856,7 @@ fn row_label(ui: &mut egui::Ui, text: &str, ps: f32) {
     );
 }
 
-/// Label | slider | "1.00" — Lacrima's Slider + value TextBlock row.
+/// Label | slider | "1.00" â€” Lacrima's Slider + value TextBlock row.
 /// Double-click resets to `default` (Lacrima's DoubleTapped reset),
 /// handled inside pill_slider's own interact so keyboard focus and
 /// arrow-key nudging work exactly like the settings-page sliders.
@@ -8669,7 +8896,7 @@ fn render_slider(
     ui.add_space(12.0 * ps);
 }
 
-/// Label | switch + "On"/"Off" — Lacrima's ToggleSwitch row with the
+/// Label | switch + "On"/"Off" â€” Lacrima's ToggleSwitch row with the
 /// state text beside the switch.
 fn render_toggle(ui: &mut egui::Ui, label: &str, on: &mut bool, ps: f32) {
     ui.horizontal(|ui| {
@@ -8691,8 +8918,56 @@ fn render_toggle(ui: &mut egui::Ui, label: &str, on: &mut bool, ps: f32) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn psp_analog_and_face_buttons_are_independent() {
+        use aruanpsx::buttons as b;
+        use egui::Key::{A, D, E, R, S, T, W};
+        for (key, bits, stick) in [
+            (W, 0, [0., 1.]), (A, 0, [-1., 0.]),
+            (S, 0, [0., -1.]), (D, 0, [1., 0.]),
+            (E, b::SQUARE, [0.; 2]), (R, b::TRIANGLE, [0.; 2]), (T, b::R1, [0.; 2]),
+        ] {
+            let ctx = egui::Context::default();
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::Key {
+                key, physical_key: None, pressed: true, repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run_ui(raw, |ui| {
+                assert_eq!(psp_pad_keys(ui, [0.; 2]), (bits, stick));
+                assert!(!ui.input(|i| i.key_pressed(key)));
+            });
+        }
+    }
+
+    #[test]
+    fn psp_pad_does_not_navigate_the_library() {
+        use aruanpsx::buttons as b;
+        use egui::Key::{ArrowLeft, Enter, Escape};
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        for key in [ArrowLeft, Enter, Escape, egui::Key::W] {
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run_ui(raw, |ui| {
+            assert_eq!(psp_pad_keys(ui, [0.; 2]), (b::LEFT | b::START, [0., 1.]));
+            assert!(!ui.input(|i| i.key_pressed(egui::Key::W)));
+            ui.input(|i| {
+                assert!(!i.key_pressed(ArrowLeft));
+                assert!(!i.key_pressed(Enter));
+                assert!(i.key_pressed(Escape));
+            });
+        });
+    }
+
     /// Scan Folder over a PS4 tree: the installed dump is added
-    /// whole (never descended into), loose .pkg files are found —
+    /// whole (never descended into), loose .pkg files are found â€”
     /// and a short alpha dir name ("Games") must not panic the
     /// worker via the title-id token scanner.
     #[test]
@@ -8769,12 +9044,12 @@ mod tests {
     }
 
     /// A window that keeps its chrome (cloak-path kinds: Decomp,
-    /// Dolphin, Cemu, Eden) captures the title bar in the frame —
+    /// Dolphin, Cemu, Eden) captures the title bar in the frame â€”
     /// the fit must use the client size and the sub-rect must crop
     /// the non-client area. Borderless geometry is an identity.
     #[test]
     fn client_frame_fit_crops_chrome() {
-        // 1600x932 window: 8px side/bottom borders + 32px caption →
+        // 1600x932 window: 8px side/bottom borders + 32px caption â†’
         // 1584x900 client.
         let cf = (1600.0, 932.0, 8.0, 32.0, 1584.0, 900.0);
         let (cw, ch, (pl, pr), sub) = client_frame_fit_of(cf, 1600, 932, (0.0, 0.0));
@@ -8785,17 +9060,17 @@ mod tests {
         assert!((sub.width() - 1584.0 / 1600.0).abs() < 1e-6);
         assert_eq!((pl, pr), (0.0, 0.0));
         // Pillar insets shift from frame space into client space:
-        // 100px left bar → 92px in client px; right bar measured
+        // 100px left bar â†’ 92px in client px; right bar measured
         // from the frame edge loses the trailing 8px border.
         let (_, _, (pl, pr), _) = client_frame_fit_of(cf, 1600, 932, (100.0, 50.0));
         assert_eq!((pl, pr), (92.0, 42.0));
-        // Borderless (off 0, client == frame) → identity, no sub-rect.
+        // Borderless (off 0, client == frame) â†’ identity, no sub-rect.
         let (cw, ch, p, sub) =
             client_frame_fit_of((1920.0, 1080.0, 0.0, 0.0, 1920.0, 1080.0), 1920, 1080, (9.0, 9.0));
         assert_eq!((cw, ch), (1920, 1080));
         assert_eq!(p, (9.0, 9.0));
         assert!(sub.is_none());
-        // Broken containment (mid-resize) → identity fallback.
+        // Broken containment (mid-resize) â†’ identity fallback.
         let (cw, ch, _, sub) =
             client_frame_fit_of((800.0, 600.0, -10.0, 0.0, 900.0, 600.0), 800, 600, (0.0, 0.0));
         assert_eq!((cw, ch), (800, 600));
@@ -8803,7 +9078,7 @@ mod tests {
     }
 
     /// A content-space uv composed through the client sub-rect lands
-    /// inside the frame's client area — the tunnel maps clicks and
+    /// inside the frame's client area â€” the tunnel maps clicks and
     /// the draw samples pixels through this same transform, so
     /// window chrome can never shift them.
     #[test]
@@ -8818,14 +9093,14 @@ mod tests {
     }
 
     /// Forced aspect is display-side only: `dest` takes the forced
-    /// aspect while the uv center-crops the same slice of the frame —
+    /// aspect while the uv center-crops the same slice of the frame â€”
     /// no window resize, and `None` reverts to the frame's own
     /// aspect instantly (the old SetWindowPos path blacked the
     /// capture permanently once the hidden renderer died).
     #[test]
     fn frame_dest_uv_forced_aspect_crops_not_resizes() {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0));
-        // 16:9 frame forced to 4:3 → dest is the centered 4:3 region
+        // 16:9 frame forced to 4:3 â†’ dest is the centered 4:3 region
         // (1200x900) and the uv keeps full height over the middle
         // 75% of the width.
         let (dest, uv) =
@@ -8835,12 +9110,12 @@ mod tests {
         assert!((uv.min.x - 0.125).abs() < 0.01);
         assert!((uv.width() - 0.75).abs() < 0.01);
         assert!(uv.min.y.abs() < 1e-6 && (uv.height() - 1.0).abs() < 1e-6);
-        // No force → frame's own aspect, full-frame uv.
+        // No force â†’ frame's own aspect, full-frame uv.
         let (dest2, uv2) =
             frame_dest_uv(rect, 1920, 1080, 0.0, 0, (0.0, 0.0), None, 0.0);
         assert!((dest2.width() / dest2.height() - 16.0 / 9.0).abs() < 0.01);
         assert!((uv2.width() - 1.0).abs() < 1e-6);
-        // Wider force (32:9) → full width, top/bottom crop.
+        // Wider force (32:9) â†’ full width, top/bottom crop.
         let (_, uv3) = frame_dest_uv(
             rect,
             1920,
@@ -8855,19 +9130,19 @@ mod tests {
         assert!(uv3.height() < 0.6);
     }
 
-    /// The display-aspect hint (FrameSlot::aspect) — PSX native modes
+    /// The display-aspect hint (FrameSlot::aspect) â€” PSX native modes
     /// have non-square pixels: a 640x240 framebuffer displays at 4:3.
-    /// The dest must fit 4:3 while the uv samples the WHOLE frame —
+    /// The dest must fit 4:3 while the uv samples the WHOLE frame â€”
     /// forcing the same shape through `force` would center-crop the
     /// sides away instead.
     #[test]
     fn frame_dest_uv_display_aspect_stretches_not_crops() {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 900.0));
-        // 640x240 in a 16:9-ish rect → 4:3 dest (1200x900), full uv.
+        // 640x240 in a 16:9-ish rect â†’ 4:3 dest (1200x900), full uv.
         let (dest, uv) = frame_dest_uv(rect, 640, 240, 0.0, 0, (0.0, 0.0), None, 4.0 / 3.0);
         assert!((dest.width() / dest.height() - 4.0 / 3.0).abs() < 0.01);
         assert!((uv.width() - 1.0).abs() < 1e-6 && (uv.height() - 1.0).abs() < 1e-6);
-        // 320x240 (already 4:3 pixels) is unaffected — par == 1.
+        // 320x240 (already 4:3 pixels) is unaffected â€” par == 1.
         let (dest2, uv2) = frame_dest_uv(rect, 320, 240, 0.0, 0, (0.0, 0.0), None, 4.0 / 3.0);
         assert!((dest2.width() - dest.width()).abs() < 0.01);
         assert!((uv2.width() - 1.0).abs() < 1e-6);
@@ -8906,7 +9181,7 @@ mod tests {
 
     /// Play routing: the running game un-dismisses the viewport, a
     /// different game while a session runs queues the pending
-    /// launch + close, and with no session Play launches directly —
+    /// launch + close, and with no session Play launches directly â€”
     /// a double-click during capture must never just re-show the
     /// running game's viewport when the target differs.
     #[test]
@@ -8916,7 +9191,7 @@ mod tests {
         assert_eq!(play_route(false, false), PlayRoute::Launch);
     }
 
-    /// The emulation band's cover-layout cycles its own persisted key —
+    /// The emulation band's cover-layout cycles its own persisted key â€”
     /// the shared CoverLayoutMode regression: cycling one view used to
     /// switch the other. Emulation.CoverLayoutMode and
     /// Carousel.LayoutMode must serialize and round-trip independently.
@@ -8935,9 +9210,9 @@ mod tests {
         assert_eq!(back.carousel.layout_mode, 1);
     }
 
-    /// Dismissing the capture viewport — the ⇄ switch's hide half,
+    /// Dismissing the capture viewport â€” the â‡„ switch's hide half,
     /// shared by the band button, Tab-to-cards during capture and
-    /// Enter-opening another section mid-session — must drop
+    /// Enter-opening another section mid-session â€” must drop
     /// game-fullscreen and the input tunnel: with no capture on
     /// screen both have nothing to drive.
     #[test]
@@ -8952,7 +9227,7 @@ mod tests {
         assert!(!emu.input_tun);
     }
 
-    /// The ⇄ switch shared by the band button and Ctrl+S: hide
+    /// The â‡„ switch shared by the band button and Ctrl+S: hide
     /// clears fullscreen + tunnel, show just restores the capture.
     #[test]
     fn toggle_viewport_round_trips() {
@@ -8971,7 +9246,7 @@ mod tests {
 
     /// Capture fullscreen (double-click / context menu / Ctrl+E):
     /// entering while the list is showing jumps straight into the
-    /// fullscreen capture — the flag alone does nothing while the
+    /// fullscreen capture â€” the flag alone does nothing while the
     /// viewport is dismissed. Exiting stays on the current surface.
     #[test]
     fn fullscreen_enter_unhides_viewport() {
@@ -8985,7 +9260,7 @@ mod tests {
         assert!(!emu.viewport_dismissed);
     }
 
-    /// The input tunnel (mouse emulation) — the band's pointer icon
+    /// The input tunnel (mouse emulation) â€” the band's pointer icon
     /// and Ctrl+M share this flip; the capture dismiss path (Esc
     /// aside) is what force-clears it.
     #[test]
@@ -8997,9 +9272,9 @@ mod tests {
         assert!(!emu.input_tun);
     }
 
-    /// The embedded PSX core has no window to tunnel into — its pad
+    /// The embedded PSX core has no window to tunnel into â€” its pad
     /// reads egui key state directly, so the tunnel flag must never
-    /// engage for it. If it did, the INPUT→EMULATOR badge shows on
+    /// engage for it. If it did, the INPUTâ†’EMULATOR badge shows on
     /// every launch, the first Esc gets eaten as "release tunnel",
     /// and double-click fullscreen stops working.
     #[test]
@@ -9015,12 +9290,12 @@ mod tests {
     }
 
     /// Ctrl+Q / Esc's session branch: stopping with no session must be
-    /// a clean no-op — the guard in `stop_session` is what keeps a
+    /// a clean no-op â€” the guard in `stop_session` is what keeps a
     /// stray keypress between teardown and relaunch from touching
     /// `pending_launch` or panicking on the absent session.
     /// A built-in core (AruanPSX) has no executable: its configured
     /// "path" is the PSX BIOS, which used to resolve as the setup exe
-    /// (no icon; a click launched the BIOS file). It now never does —
+    /// (no icon; a click launched the BIOS file). It now never does â€”
     /// the tile shows the AES icon and opens AES's own settings.
     #[test]
     fn builtin_handler_uses_aes_icon_not_its_firmware() {
@@ -9041,17 +9316,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// FBN defaults to the embedded AruanCPSX core when no handler
-    /// is pinned. Unpinned, a launch arms the RetroArch fallback (the
-    /// core only runs CPS-1 sets); pinned, it doesn't — the core's
-    /// error is shown instead. Either way there's no exe to resolve.
+    #[test]
+    fn aruanarcade_launch_surfaces_native_errors_without_fallback() {
+        let cfg = settings::Emulation::default();
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(ARCADE_SECTION.into());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANARCADE_HANDLER));
+        emu.launch(&cfg, Path::new("unsupported-arcade-format.test"));
+        assert!(emu.embedded_fallback.is_none());
+        let error = emu
+            .launch_rx
+            .take()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .err()
+            .expect("unsupported set reports a native error");
+        emu.load_failed(&cfg, error);
+        assert!(emu.notice.unwrap().starts_with("AruanArcade"));
+    }
+
+    /// The separate CPS section keeps its existing handler selection.
     #[test]
     fn fbn_defaults_to_embedded_cps_with_retroarch_fallback() {
         assert!(is_builtin_handler(ARUANCPSX_HANDLER));
         assert_eq!(fallback_handler(FBN_SECTION), Some(ARUANCPSX_HANDLER));
         assert_eq!(embedded_handler(FBN_SECTION).map(|e| e.0), Some(ARUANCPSX_HANDLER));
-        // ARCADE stays on RetroArch.
-        assert_eq!(fallback_handler(ARCADE_SECTION), Some(RETROARCH_HANDLER));
 
         let dir = std::env::temp_dir().join(format!("aes_cps_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -9066,7 +9356,7 @@ mod tests {
         emu.launch(&cfg, &game);
         assert_eq!(emu.embedded_fallback.as_deref(), Some(game.as_path()));
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
-        assert!(res.is_err(), "a non-CPS file must be refused (→ RetroArch)");
+        assert!(res.is_err(), "a non-CPS file must be refused (â†’ RetroArch)");
 
         cfg.default_handlers.insert(FBN_SECTION.into(), ARUANCPSX_HANDLER.into());
         emu.launch(&cfg, &game);
@@ -9099,7 +9389,7 @@ mod tests {
         emu.launch(&cfg, &game);
         assert_eq!(emu.embedded_fallback.as_deref(), Some(game.as_path()));
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
-        assert!(res.is_err(), "a non-NES file must be refused (→ RetroArch)");
+        assert!(res.is_err(), "a non-NES file must be refused (â†’ RetroArch)");
 
         cfg.default_handlers.insert(NES_SECTION.into(), ARUANNEX_HANDLER.into());
         emu.launch(&cfg, &game);
@@ -9127,7 +9417,7 @@ mod tests {
         emu.launch(&cfg, &game);
         assert_eq!(emu.embedded_fallback.as_deref(), Some(game.as_path()));
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
-        assert!(res.is_err(), "a non-SNES file must be refused (→ RetroArch)");
+        assert!(res.is_err(), "a non-SNES file must be refused (â†’ RetroArch)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9224,7 +9514,7 @@ mod tests {
         out.textures_delta.clear();
         let painter = egui::Painter::new(ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
         let fid = FontId::monospace(15.0);
-        let long = "WGC — CPU capture (a long interop failure message that goes on and on)".to_string();
+        let long = "WGC â€” CPU capture (a long interop failure message that goes on and on)".to_string();
         let measured = painter.layout_no_wrap(long.clone(), fid.clone(), Color32::WHITE).rect.width();
         let w = stats_panel_width(&painter, &["FPS: 60.0".into(), long], &fid, 330.0, 1.0);
         assert!(w >= measured + 20.0, "panel {w} narrower than line {measured} + padding");
@@ -9233,7 +9523,7 @@ mod tests {
     }
 
     /// The stats overlay names a built-in core instead of claiming a WGC
-    /// capture (internal cores were all labelled "WGC — CPU capture");
+    /// capture (internal cores were all labelled "WGC â€” CPU capture");
     /// external emulators keep the capture wording.
     #[test]
     fn stats_overlay_labels_follow_the_frame_source() {
@@ -9244,9 +9534,9 @@ mod tests {
         let (_, _, src) = StatsSource::Builtin { core: "AruanPSX", gpu: true }.labels();
         assert_eq!(src, "AruanPSX (GPU Renderer)");
         let (fps, _, src) = StatsSource::Capture { gpu_live: false, gpu_err: Some("no adapter") }.labels();
-        assert_eq!((fps, src.as_str()), ("Capture FPS", "WGC — CPU capture (no adapter)"));
+        assert_eq!((fps, src.as_str()), ("Capture FPS", "WGC â€” CPU capture (no adapter)"));
         let (_, _, src) = StatsSource::Capture { gpu_live: true, gpu_err: None }.labels();
-        assert_eq!(src, "WGC — DX12 interop");
+        assert_eq!(src, "WGC â€” DX12 interop");
     }
 
     /// The viewport maps the mouse into the drawn picture (its rect and
@@ -9365,7 +9655,7 @@ mod tests {
     }
 
     /// A built-in core is the default for its section until the user
-    /// picks an external emulator — 3DS included now that AruanNEX runs
+    /// picks an external emulator â€” 3DS included now that AruanNEX runs
     /// its games; a pinned external handler still wins.
     #[test]
     fn built_in_cores_are_the_default_until_an_external_is_picked() {
@@ -9392,10 +9682,17 @@ mod tests {
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER), "DC: AruanGEN");
         cfg.default_handlers.insert(DC_SECTION.to_string(), FLYCAST_HANDLER.to_string());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(FLYCAST_HANDLER));
-        assert_eq!(fallback_handler(PSP_SECTION), Some(RETROARCH_HANDLER), "no built-in core");
+        assert_eq!(fallback_handler(PSP_SECTION), Some(ARUANPSP_HANDLER));
+        assert!(is_builtin_handler(ARUANPSP_HANDLER));
+        assert_eq!(embedded_handler(PSP_SECTION).unwrap().0, ARUANPSP_HANDLER);
+        emu.loaded_key = Some(PSP_SECTION.into());
+
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANPSP_HANDLER));
+        cfg.default_handlers.insert(PSP_SECTION.into(), RETROARCH_HANDLER.into());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(RETROARCH_HANDLER));
     }
 
-    /// "Section cache cleared — refetching…" leaves once the refetch is
+    /// "Section cache cleared â€” refetchingâ€¦" leaves once the refetch is
     /// done; other notices (errors) are not touched.
     #[test]
     fn refetch_notice_clears_when_the_refetch_finishes() {
@@ -9463,7 +9760,7 @@ mod tests {
         emu.launch(&cfg, &game);
         assert_eq!(emu.embedded_fallback.as_deref(), Some(game.as_path()));
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
-        assert!(res.is_err(), "a non-GBA file must be refused (→ RetroArch)");
+        assert!(res.is_err(), "a non-GBA file must be refused (â†’ RetroArch)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9484,9 +9781,9 @@ mod tests {
         emu.loaded_key = Some(GENESIS_SECTION.to_string());
         emu.launch(&cfg, &game);
         assert_eq!(emu.embedded_fallback.as_deref(), Some(game.as_path()));
-        assert_eq!(emu.notice.as_deref(), Some("Preparing AruanGEN…"));
+        assert_eq!(emu.notice.as_deref(), Some("Preparing AruanGENâ€¦"));
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
-        assert!(res.is_err(), "a non-Genesis file must be refused (→ RetroArch)");
+        assert!(res.is_err(), "a non-Genesis file must be refused (â†’ RetroArch)");
         // Pinned to the built-in core: no fallback, the error is shown.
         cfg.default_handlers.insert(GENESIS_SECTION.to_string(), ARUANGEN_HANDLER.to_string());
         emu.launch(&cfg, &game);
@@ -9505,7 +9802,7 @@ mod tests {
     /// The 32X section launches AruanGEN's 32X: a 32X image starts (with
     /// the built-in boot by default, the real-BIOS choice falling back
     /// with a note when its files are missing); a file the 32X core
-    /// refuses — a plain Mega Drive image included — goes to RetroArch
+    /// refuses â€” a plain Mega Drive image included â€” goes to RetroArch
     /// unpinned and shows the error pinned.
     #[test]
     fn sega32x_defaults_to_embedded_gen_with_retroarch_fallback() {
@@ -9521,9 +9818,9 @@ mod tests {
         emu.loaded_key = Some(SEGA32X_SECTION.to_string());
         emu.launch(&cfg, &md);
         assert_eq!(emu.embedded_fallback.as_deref(), Some(md.as_path()));
-        assert_eq!(emu.notice.as_deref(), Some("Preparing AruanGEN…"));
+        assert_eq!(emu.notice.as_deref(), Some("Preparing AruanGENâ€¦"));
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
-        assert!(res.is_err(), "a Mega Drive image is not the 32X core's (→ RetroArch)");
+        assert!(res.is_err(), "a Mega Drive image is not the 32X core's (â†’ RetroArch)");
         // A 32X image runs on the 32X, even with the real BIOS asked for
         // but absent (the test BIOS folder is an empty temp one).
         let x = dir.join("game.32x");
@@ -9592,7 +9889,7 @@ mod tests {
 
     /// DC defaults to AruanGEN's Dreamcast; the card carries the built-in
     /// row above the Flycast one. Unpinned, a disc the core refuses goes
-    /// to Flycast — by name at once (.chd / .cue / .iso), or from the
+    /// to Flycast â€” by name at once (.chd / .cue / .iso), or from the
     /// worker after the viewport opened (a .gdi it can't boot); pinned,
     /// the error shows. The other sections keep falling back to RetroArch.
     #[test]
@@ -9652,7 +9949,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(!s.game_loaded());
-        let e = s.load_error().expect("a broken disc is refused (→ Flycast)");
+        let e = s.load_error().expect("a broken disc is refused (â†’ Flycast)");
         drop(s);
         no_flycast(&mut emu);
         emu.load_failed(&cfg, e);
@@ -9685,13 +9982,14 @@ mod tests {
         let c = dc_upscale_choices("Auto");
         assert_eq!(c.map(|x| x.0), [0, 1, 2, 3, 4]);
         assert_eq!(c[0].1, "Auto");
+        assert_eq!(c[1].1, "1x — Native");
         assert!(c.iter().all(|x| x.0 as u32 <= n3ds::MAX_UPSCALE));
     }
 
     /// N64 defaults to AruanNEX too (the section picks the N64 core);
     /// unpinned, a ROM it refuses falls back to RetroArch. The session
-    /// comes back at once — the viewport opens while the worker reads
-    /// the ROM — and the refusal arrives from the worker afterwards.
+    /// comes back at once â€” the viewport opens while the worker reads
+    /// the ROM â€” and the refusal arrives from the worker afterwards.
     #[test]
     fn n64_defaults_to_embedded_nex_with_retroarch_fallback() {
         assert_eq!(fallback_handler(N64_SECTION), Some(ARUANNEX_HANDLER));
@@ -9721,7 +10019,7 @@ mod tests {
             assert!(t.elapsed() < std::time::Duration::from_secs(10));
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let e = s.load_error().expect("a non-N64 file must be refused (→ RetroArch)");
+        let e = s.load_error().expect("a non-N64 file must be refused (â†’ RetroArch)");
         // Resolve "no RetroArch installed" so the fallback can't spawn a
         // real one on a machine that has it.
         emu.setup_exe_key = format!("{RETROARCH_HANDLER}|");
@@ -9767,7 +10065,7 @@ mod tests {
     }
 
     /// The FBN card hosts BOTH the embedded row and the RetroArch row
-    /// with its core selector — its body must grow by the embedded
+    /// with its core selector â€” its body must grow by the embedded
     /// row or the bottom-pinned status text lands on the buttons.
     #[test]
     fn embedded_row_grows_retroarch_card() {
@@ -9782,7 +10080,7 @@ mod tests {
 
     /// A QSound set's first launch shows a progress card over the game
     /// viewport (the session exists at once; its worker recovers the
-    /// sound key) — the card must fit any viewport, the bar must stay
+    /// sound key) â€” the card must fit any viewport, the bar must stay
     /// on the card, and the session must report its progress.
     #[test]
     fn preparing_card_fits_the_viewport() {
@@ -9800,7 +10098,7 @@ mod tests {
     }
 
     /// Embedded cores never auto-crop (their frames have no bars;
-    /// dark scenes made the width pump) — a per-game locked crop still
+    /// dark scenes made the width pump) â€” a per-game locked crop still
     /// applies; captured emulators keep detection.
     #[test]
     fn embedded_sessions_skip_pillar_detection() {
@@ -9904,6 +10202,17 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_cancels_pending_launch_and_disconnects_worker() {
+        let mut emu = EmuView::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        emu.pending_launch = Some("rom.iso".into());
+        emu.launch_rx = Some(rx);
+        emu.begin_shutdown();
+        assert!(emu.pending_launch.is_none());
+        assert!(tx.send(Err("late launch".into())).is_err());
+    }
+
+    #[test]
     fn stop_session_noops_without_session() {
         let mut emu = EmuView::new();
         emu.pending_launch = Some("rom.iso".into());
@@ -9916,7 +10225,7 @@ mod tests {
     }
 
     /// The power button / "Close Emulator" menu item park a close
-    /// request for the caller's confirm prompt — consumed exactly
+    /// request for the caller's confirm prompt â€” consumed exactly
     /// once so an answered request can't reopen the dialog.
     #[test]
     fn close_request_consumed_once() {
@@ -9928,7 +10237,7 @@ mod tests {
     }
 
     /// The shared pillar bundle (now used by both capture draws): a
-    /// locked crop enforces immediately — no debounce — and the
+    /// locked crop enforces immediately â€” no debounce â€” and the
     /// tween glides `cur` to `tgt`; disabling the option resets the
     /// bars back to full-frame instead of snapping.
     #[test]
@@ -9946,7 +10255,7 @@ mod tests {
         }
         assert_eq!(fx.pillar_prog, 1.0);
         assert_eq!(fx.pillar_cur, (want.0 as f32, want.1 as f32));
-        // Off → the insets reset and `cur` glides back toward
+        // Off â†’ the insets reset and `cur` glides back toward
         // full-frame (the off-reset re-arms the tween each call, so
         // it converges asymptotically instead of snapping to zero).
         for _ in 0..10 {
@@ -9957,11 +10266,11 @@ mod tests {
     }
 
     /// Unlocked detection debounces: one stable result doesn't
-    /// retarget the crop — six consecutive identical reads do.
+    /// retarget the crop â€” six consecutive identical reads do.
     #[test]
     fn capfx_detect_debounces_six_frames() {
         let mut fx = CapFx::default();
-        // A frame with solid black side bars — detect resolves the
+        // A frame with solid black side bars â€” detect resolves the
         // same insets every call.
         let (w, h) = (100usize, 50usize);
         let mut buf = vec![0u8; w * h * 4];
@@ -10011,7 +10320,7 @@ mod tests {
         assert!(fx.stats_fps > 0.0);
     }
 
-    /// Regression — the overlay must report the producer's arrival
+    /// Regression â€” the overlay must report the producer's arrival
     /// rate, not the UI's repaint rate: a 120fps source delivers two
     /// frames per 60Hz UI tick, so `arrived` scales both the fps
     /// estimate and the frametime ring (each arrived frame gets an
@@ -10022,7 +10331,7 @@ mod tests {
         fx_stats_tick(&mut fx, 1); // seed
         std::thread::sleep(std::time::Duration::from_millis(8));
         fx_stats_tick(&mut fx, 2);
-        // 2 arrived frames → 2 ring entries; frametime is the
+        // 2 arrived frames â†’ 2 ring entries; frametime is the
         // interval divided across them, fps the doubled rate.
         assert_eq!(fx.frametimes.len(), 2);
         let expected_ms = fx.frametimes[0];
@@ -10033,7 +10342,7 @@ mod tests {
 
     /// Regression ("FPS 66.9 / frame time 17.26 ms" for a 59.83 Hz 3DS):
     /// frames arriving unevenly on the UI's ticks (two ticks apart, then
-    /// three, at 144 Hz) — the rate is frames over time, and frame rate
+    /// three, at 144 Hz) â€” the rate is frames over time, and frame rate
     /// and frame time agree.
     #[test]
     fn capfx_stats_rate_is_frames_over_time() {
@@ -10057,7 +10366,7 @@ mod tests {
         assert!((fx.stats_fps * fx.stats_ft_ms - 1000.0).abs() < 1.0);
     }
 
-    /// A stalled tick must not flood the ring — the arrival burst is
+    /// A stalled tick must not flood the ring â€” the arrival burst is
     /// capped so the graph still shows real frames, not a wall of
     /// interpolated points.
     #[test]

@@ -136,6 +136,52 @@ fn display_roundtrip() {
         };
     }
     match std::env::var("AES_BENCH_CORE").unwrap().as_str() {
+        "psp" => {
+            let mut core = aruanpsp::Session::open(&path).unwrap();
+            core.set_scale(4);
+            if direct {
+                core.attach_display(&device, &queue).unwrap();
+            }
+            if let Some(s) = &state {
+                core.restore(psx::unpack_state(s).1).unwrap();
+            }
+            let input = std::env::var("AES_BENCH_BUTTONS")
+                .ok().map(|s| u32::from_str_radix(&s, 16).unwrap()).unwrap_or(0);
+            let mut seq = 0;
+            for (warm, count) in [(true, 120), (false, 480)] {
+                let mut hits = 0;
+                let mut frames = 0;
+                let start = Instant::now();
+                for i in 0..count {
+                    let (code, w, h, _) = core.step(0x80800000 | input).unwrap();
+                    assert_ne!(code, 2, "guest exited");
+                    if w > 0 {
+                        frames += 1;
+                        seq += 1;
+                        if let Some(frame) = core.take_display() {
+                            assert_eq!(frame.size(), (w * h * 4) as u64);
+                            assert_eq!(core.pixels_mut().len(), 480 * 272 * 4);
+                            cs.display_buffer(&frame, w as u32, h as u32);
+                            hits += 1;
+                        } else {
+                            assert_eq!(core.pixels_mut().len(), w * h * 4);
+                            cs.upload_frame(seq, core.pixels_mut(), w as u32, h as u32);
+                            queue.submit([]);
+                        }
+                    }
+                    if i % 3 == 2 {
+                        drain();
+                    }
+                }
+                drain();
+                let ms = start.elapsed().as_secs_f64() * 1000. / count as f64;
+                eprintln!("BENCH warm={warm} direct={direct} {ms:.4}ms/step frames={frames} hits={hits}");
+                if !warm {
+                    assert!(frames > 0);
+                    if direct { assert!(hits > 0); }
+                }
+            }
+        }
         "sat" => {
             let mut m = aruangen::saturn::Saturn::load(&path).unwrap();
             restore!(m);
@@ -159,6 +205,6 @@ fn display_roundtrip() {
                 eprintln!("VI fields [shadow, native] {:?}", m.bus.vi.hi_fields);
             });
         }
-        _ => panic!("expected sat, dc or n64"),
+        _ => panic!("expected psp, sat, dc or n64"),
     }
 }

@@ -75,23 +75,7 @@ fn cartridge(game: &Path) -> bool {
 }
 
 fn open_cart(game: &Path) -> Result<dc::arcade::Cart, String> {
-    use std::io::Read;
-    let file = std::fs::File::open(game).map_err(|e| e.to_string())?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    let names: Vec<_> = zip.file_names().flatten().map(|name| name.into_owned()).collect();
-    dc::arcade::Cart::open(&names, |i| {
-        let f = zip.by_name(&names[i]).map_err(|e| e.to_string())?;
-        let size = f.size();
-        if size > 16 << 20 {
-            return Err(format!("Oversized cartridge chip {}", names[i]));
-        }
-        let mut bytes = Vec::with_capacity(size as usize);
-        f.take(size + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        if bytes.len() as u64 != size {
-            return Err(format!("Incorrect size for {}", names[i]));
-        }
-        Ok(bytes)
-    })
+    aruanarcade::load_sega(game)
 }
 
 /// Open the disc and start it through the real BIOS when one is given,
@@ -437,6 +421,12 @@ pub fn pad_from(keys: u16, digital: u16, stick: [f32; 2]) -> Pad {
 
 fn arcade_pad(bits: u16) -> Pad {
     let mut pad = pad_from(0, bits, [0.0; 2]);
+    if bits & b::L1 != 0 {
+        pad.buttons |= button::C;
+    }
+    if bits & b::R1 != 0 {
+        pad.buttons |= button::Z;
+    }
     // Both cartridge boards read the coin switch on the left trigger line.
     pad.lt = if bits & b::SELECT != 0 { 255 } else { 0 };
     pad
@@ -573,6 +563,19 @@ impl Session {
 
     /// `language` = `settings::Emulation::dc_language`.
     pub fn start_lang(game: &Path, real_bios: bool, language: u8) -> Result<Self, String> {
+        Self::start_media(game, real_bios, language, None)
+    }
+
+    pub(super) fn start_cart(game: &Path, cart: dc::arcade::Cart) -> Result<Self, String> {
+        Self::start_media(game, false, 0, Some(cart))
+    }
+
+    fn start_media(
+        game: &Path,
+        real_bios: bool,
+        language: u8,
+        cart: Option<dc::arcade::Cart>,
+    ) -> Result<Self, String> {
         check_file(game)?;
         let copy = flash_copy_path();
         let (bios, bios_note) = resolve_bios(real_bios && !cartridge(game), bios_dir().as_deref(), copy.as_deref());
@@ -637,7 +640,7 @@ impl Session {
         };
         let worker = std::thread::Builder::new()
             .name("aes-dc".into())
-            .spawn(move || match load_with(&w.game, bios) {
+            .spawn(move || match cart.map_or_else(|| load_with(&w.game, bios), Dreamcast::from_cart) {
                 Ok(emu) => run(emu, w),
                 Err(e) => {
                     w.status.lock().unwrap_or_else(|p| p.into_inner()).status =
@@ -772,9 +775,6 @@ impl Session {
     }
 
     pub fn request_state(&self, req: StateReq) {
-        if matches!(req, StateReq::Load(_)) {
-            self.panel.clear_credit();
-        }
         *self.state_req.lock().unwrap_or_else(|p| p.into_inner()) = Some(req);
     }
 
@@ -786,7 +786,6 @@ impl Session {
 
     /// Reset: the program starts over from the disc (the VMU is kept).
     pub fn request_reset(&self) {
-        self.panel.clear_credit();
         self.reset_req.store(true, Ordering::Relaxed);
     }
 
@@ -1442,8 +1441,10 @@ mod tests {
     #[test]
     fn arcade_stick_and_pause_leave_disc_start_alone() {
         let mut game = Session::dummy("game.ZIP".into());
-        game.controls(0, b::L1 | b::L2, [0.0; 2], false);
-        assert_eq!(unpack_pad(game.pad.load(Ordering::Relaxed)).lt, 0);
+        game.controls(0, b::L1 | b::R1, [0.0; 2], false);
+        let pad = unpack_pad(game.pad.load(Ordering::Relaxed));
+        assert_eq!(pad.buttons, button::C | button::Z);
+        assert_eq!(pad.lt, 0);
         game.controls(0, b::SELECT, [0.0; 2], false);
         assert_eq!(unpack_pad(game.pad.load(Ordering::Relaxed)).lt, 255);
         game.controls(0, 0, [0.0; 2], false);
@@ -1454,13 +1455,13 @@ mod tests {
         game.controls(0, 0, [-0.7, 0.7], false);
         let pad = unpack_pad(game.pad.load(Ordering::Relaxed));
         assert_eq!(pad.buttons, button::LEFT | button::UP);
-        game.controls(0, b::START, [0.0; 2], false);
+        game.controls(0, crate::emulation::arcade_controls::PAUSE, [0.0; 2], false);
         assert!(game.is_paused());
         assert_eq!(unpack_pad(game.pad.load(Ordering::Relaxed)).buttons, 0);
-        game.controls(0, b::START, [0.0; 2], false);
+        game.controls(0, crate::emulation::arcade_controls::PAUSE, [0.0; 2], false);
         assert!(game.is_paused());
         game.controls(0, 0, [0.0; 2], false);
-        game.controls(b::START, 0, [0.0; 2], false);
+        game.controls(crate::emulation::arcade_controls::PAUSE, 0, [0.0; 2], false);
         assert!(!game.is_paused());
         assert_eq!(unpack_pad(game.pad.load(Ordering::Relaxed)).buttons, 0);
 

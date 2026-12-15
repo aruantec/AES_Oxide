@@ -19,12 +19,11 @@ use std::time::Duration;
 
 use aruancpsx::cps1::{self, Cps1};
 use aruancpsx::cps2::{Cps2, Inputs};
-use aruancpsx::cps2rom::{self, Cps2Roms};
 use aruancpsx::cps3::Cps3;
-use aruancpsx::cps3rom::{self, Cps3Roms};
-use aruancpsx::machine::{self, Machine};
+use aruancpsx::machine::Machine;
 use aruancpsx::{kabuki, lowcipher};
-use aruancpsx::rom::{self, Cps1Roms};
+use aruancpsx::rom::Cps1Roms;
+pub use aruanarcade::CpsRoms as Roms;
 use aruanpsx::buttons as b;
 
 use crate::emulation::emu_meta::{self, ROTATION_AUTO, ROTATION_H, ROTATION_V};
@@ -37,28 +36,7 @@ use crate::emulation::{wgc, xenia};
 /// none and the session worker recovers it (`prepare_kabuki`) while
 /// the viewport shows its progress.
 pub fn load(game: &Path) -> Result<Roms, String> {
-    // A CPS-3 set: the board BIOS plus the cartridge's flash SIMMs.
-    if machine::is_cps3(game) {
-        return cps3rom::load_cps3(game).map(|r| Roms::Cps3(Box::new(r))).map_err(|e| format!("AruanCPSX can't run this set: {e}"));
-    }
-    // A CPS-2 set carries its board's key file.
-    if machine::is_cps2(game) {
-        return cps2rom::load_cps2(game).map(Roms::Cps2).map_err(|e| format!("AruanCPSX can't run this set: {e}"));
-    }
-    let mut roms = rom::load_cps1(game).map_err(|e| format!("AruanCPSX can't run this set: {e}"))?;
-    if roms.is_qsound() {
-        roms.kabuki = core_file("kabuki", &roms.z80, "key")
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| kabuki::Key::parse(&s));
-    }
-    Ok(Roms::Cps1(Box::new(roms)))
-}
-
-/// A loaded romset of either board.
-pub enum Roms {
-    Cps1(Box<Cps1Roms>),
-    Cps2(Cps2Roms),
-    Cps3(Box<Cps3Roms>),
+    aruanarcade::load_cps(game).map_err(|e| format!("AruanCPSX can't run this set: {e}"))
 }
 
 /// Text of the first-launch preparation card (QSound key recovery).
@@ -224,6 +202,7 @@ struct Shared {
 
 /// A running embedded CPS-1 board.
 pub struct Session {
+    pub(super) native_arcade: bool,
     pub game: PathBuf,
     status: Arc<Mutex<Shared>>,
     frames: Arc<Mutex<wgc::FrameSlot>>,
@@ -253,7 +232,100 @@ pub struct Session {
 impl Session {
     /// Load the set and start the emulation worker.
     pub fn start(game: &Path) -> Result<Self, String> {
-        let roms = load(game)?;
+        Self::start_roms(game, load(game)?)
+    }
+
+    pub(super) fn start_roms(game: &Path, mut roms: Roms) -> Result<Self, String> {
+        if let Roms::Cps1(roms) = &mut roms
+            && roms.is_qsound()
+        {
+            roms.kabuki = core_file("kabuki", &roms.z80, "key")
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .and_then(|text| kabuki::Key::parse(&text));
+        }
+        Self::start_worker(game, false, move |w| run(roms, w))
+    }
+
+    pub(super) fn start_ssv(game: &Path, roms: aruanarcade::ssv::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::ssv::Machine::new(&roms), w))
+    }
+
+    pub(super) fn start_cave(game: &Path, roms: aruanarcade::cave::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::cave::Machine::new(&roms), w))
+    }
+
+    pub(super) fn start_seta(game: &Path, roms: aruanarcade::seta::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::seta::Machine::new(&roms), w))
+    }
+    pub(super) fn start_k963(game: &Path, roms: aruanarcade::k963::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::k963::Machine::new(&roms), w))
+    }
+    pub(super) fn start_m84(game: &Path, roms: aruanarcade::irem::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::m84::Machine::new(&roms), w))
+    }
+    pub(super) fn start_irem(game: &Path, roms: aruanarcade::irem::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::irem::Machine::new(&roms), w))
+    }
+    pub(super) fn start_technos(game: &Path, roms: aruanarcade::technos::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::technos::Machine::new(&roms), w))
+    }
+    pub(super) fn start_system32(game: &Path, roms: aruanarcade::system32::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::system32::Machine::new(&roms), w))
+    }
+    pub(super) fn start_k224(game: &Path, roms: aruanarcade::k224::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::k224::Machine::new(&roms), w))
+    }
+    pub(super) fn start_k775(game: &Path, roms: aruanarcade::k775::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::k775::Machine::new(&roms), w))
+    }
+    pub(super) fn start_ti<const R: bool>(game: &Path, roms: aruanarcade::ti_board::Roms<R>) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| {
+            let mut board = aruanarcade::ti_board::Machine::new(&roms);
+            if let Err(e) = board.prepare_video(|| w.stop.load(Ordering::Relaxed)) {
+                w.status.lock().unwrap_or_else(|e| e.into_inner()).status =
+                    xenia::Status::Failed(format!("Arcade: {e}"));
+                return;
+            }
+            run_native(board, w)
+        })
+    }
+
+    pub(super) fn start_rohga(game: &Path, roms: aruanarcade::rohga::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::rohga::Machine::new(&roms), w))
+    }
+    pub(super) fn start_barrier(game: &Path, roms: aruanarcade::barrier::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::barrier::Machine::new(&roms), w))
+    }
+    pub(super) fn start_pgm(game: &Path, roms: aruanarcade::pgm::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::pgm::Machine::new(&roms), w))
+    }
+    pub(super) fn start_f3(game: &Path, roms: aruanarcade::f3::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::f3::Machine::new(&roms), w))
+    }
+    pub(super) fn start_f2(game: &Path, roms: aruanarcade::f2::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::f2::Machine::new(&roms), w))
+    }
+    pub(super) fn start_segasys(game: &Path, roms: aruanarcade::segasys::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::segasys::Machine::new(&roms), w))
+    }
+
+    pub(super) fn start_boxing(game: &Path, roms: aruanarcade::boxing::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::boxing::Machine::new(&roms), w))
+    }
+
+    pub(super) fn start_tnzs(game: &Path, roms: aruanarcade::tnzs::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::tnzs::Machine::new(&roms), w))
+    }
+
+    pub(super) fn start_konami(game: &Path, roms: aruanarcade::konami::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::konami::Machine::new(&roms), w))
+    }
+
+    pub(super) fn start_mvs(game: &Path, roms: aruanarcade::mvs::Roms) -> Result<Self, String> {
+        Self::start_worker(game, true, move |w| run_native(aruanarcade::mvs::Machine::new(&roms), w))
+    }
+
+    fn start_worker(game: &Path, native_arcade: bool, runner: impl FnOnce(Worker) + Send + 'static) -> Result<Self, String> {
         let status = Arc::new(Mutex::new(Shared {
             status: xenia::Status::Resolving,
             preparing: None,
@@ -290,11 +362,12 @@ impl Session {
                 detected: detected.clone(),
             };
             std::thread::Builder::new()
-                .name("aes-cps".into())
-                .spawn(move || run(roms, w))
-                .map_err(|e| format!("CPS worker spawn failed: {e}"))?
+                .name(if native_arcade { "aes-arcade" } else { "aes-cps" }.into())
+                .spawn(move || runner(w))
+                .map_err(|e| format!("Arcade worker spawn failed: {e}"))?
         };
         Ok(Self {
+            native_arcade,
             game: game.to_path_buf(),
             status,
             frames,
@@ -387,9 +460,6 @@ impl Session {
     }
 
     pub fn request_state(&self, req: StateReq) {
-        if matches!(req, StateReq::Load(_)) {
-            self.panel.clear_credit();
-        }
         *self.state_req.lock().unwrap_or_else(|p| p.into_inner()) = Some(req);
     }
 
@@ -453,6 +523,7 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn dummy(game: PathBuf) -> Self {
         Self {
+            native_arcade: false,
             game,
             status: Arc::new(Mutex::new(Shared {
                 status: xenia::Status::Capturing,
@@ -552,9 +623,12 @@ impl Worker {
 
     /// Present the current frame — rotated (3:4) for vertical games.
     fn publish(&self, emu: &Machine, scratch: &mut Vec<u8>, rot: &mut Rotated) {
-        let (w, h) = (cps1::video::WIDTH, cps1::video::HEIGHT);
+        self.publish_pixels(emu.framebuffer(), cps1::video::WIDTH, cps1::video::HEIGHT, scratch, rot);
+    }
+
+    fn publish_pixels(&self, pixels: &[u32], w: usize, h: usize, scratch: &mut Vec<u8>, rot: &mut Rotated) {
         if self.vertical() {
-            rotate_ccw(emu.framebuffer(), w, h, &mut rot.px);
+            rotate_ccw(pixels, w, h, &mut rot.px);
             rot.width = h;
             psx::publish_frame(
                 &self.frames,
@@ -563,18 +637,18 @@ impl Worker {
                 h,
                 w,
                 scratch,
-                3.0 / 4.0,
+                if (w,h) == (aruanarcade::boxing::WIDTH, aruanarcade::boxing::HEIGHT) { 3.0 / 2.0 } else if h > w { 4.0 / 3.0 } else { 3.0 / 4.0 },
             );
         } else {
             rot.width = w;
             psx::publish_frame(
                 &self.frames,
                 &self.render,
-                emu.framebuffer(),
+                pixels,
                 w,
                 h,
                 scratch,
-                4.0 / 3.0,
+                if (w,h) == (aruanarcade::boxing::WIDTH, aruanarcade::boxing::HEIGHT) { 2.0 / 3.0 } else if h > w { 3.0 / 4.0 } else { 4.0 / 3.0 },
             );
         }
     }
@@ -748,9 +822,288 @@ fn run(roms: Roms, w: Worker) {
     w.status.lock().unwrap_or_else(|p| p.into_inner()).status = xenia::Status::Exited;
 }
 
+fn run_native<B: aruanarcade::NativeBoard>(mut machine: B, w: Worker) {
+    let (width, height) = B::SIZE;
+    let audio: AudioQueue = Arc::new(Mutex::new(VecDeque::with_capacity(8192)));
+    let _stream = psx::start_audio(audio.clone(), B::AUDIO_HZ as f64);
+    let mut pacer = psx::Pacer::new();
+    let mut saves = psx::StateWriter::default();
+    let mut scratch = Vec::new();
+    let mut rotation = Rotated::default();
+    let mut present = |game: &B| {
+        w.publish_pixels(game.framebuffer(), width, height, &mut scratch, &mut rotation);
+        w.gpu.arrived.fetch_add(1, Ordering::Relaxed);
+    };
+    let message = |text| *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(text);
+    let status = |s| w.status.lock().unwrap_or_else(|p| p.into_inner()).status = s;
+    status(xenia::Status::Capturing);
+    let mut vertical = w.vertical();
+    while !w.stop.load(Ordering::Relaxed) {
+        match saves.take(&w.state_req, &w.state_msg) {
+            Some(StateReq::Save(slot)) => {
+                let pixels = machine.framebuffer().to_vec();
+                let data = machine.save_state();
+                if let Err(e) = saves.save(&w.game, slot, move || (pixels, width, height, data)) {
+                    message(e);
+                }
+            }
+            Some(StateReq::Load(slot)) => {
+                match std::fs::read(psx::state_path(&w.game, slot))
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| machine.load_state(psx::unpack_state(&bytes).1))
+                {
+                    Ok(()) => {
+                        audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
+                        pacer.restart();
+                        present(&machine);
+                        message(format!("State loaded from slot {slot}"));
+                    }
+                    Err(e) => message(format!("Load state failed: {e}")),
+                }
+            }
+            None => {}
+        }
+        if w.dump_req.swap(false, Ordering::Relaxed) {
+            let dump = || -> std::io::Result<PathBuf> {
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+                let dir = std::env::temp_dir().join("aes_arcade_dumps").join(format!("{}_{stamp}", w.game.file_stem().unwrap_or_default().to_string_lossy()));
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("core.state"), machine.save_state())?;
+                std::fs::write(dir.join("report.txt"), machine.debug_report())?;
+                let png = psx::encode_png(machine.framebuffer(), width, height)
+                    .ok_or_else(|| std::io::Error::other("png encode"))?;
+                std::fs::write(dir.join("frame.png"), png)?;
+                Ok(dir)
+            };
+            message(match dump() {
+                Ok(dir) => format!("Debug dump saved to {}", dir.display()),
+                Err(e) => format!("Debug dump failed: {e}"),
+            });
+        }
+        if w.paused.load(Ordering::Relaxed) {
+            if vertical != w.vertical() {
+                vertical = w.vertical();
+                present(&machine);
+            }
+            pacer.restart();
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let inputs = panel_inputs(w.pad.load(Ordering::Relaxed) as u16);
+        let samples = match machine.run_frame(inputs.p1, inputs.system) {
+            Ok(data) => data,
+            Err(e) => {
+                status(xenia::Status::Failed(format!("Arcade: {e}")));
+                return;
+            }
+        };
+        if w.turbo.load(Ordering::Relaxed) {
+            audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            pacer.restart();
+        } else {
+            {
+                let mut queue = audio.lock().unwrap_or_else(|p| p.into_inner());
+                pacer.prime_audio(&mut queue, B::AUDIO_HZ);
+                queue.extend(samples.iter().copied());
+                let excess = queue.len().saturating_sub(B::AUDIO_HZ as usize * 15 / 100);
+                queue.drain(..excess);
+            }
+            let pace = pacer.next(B::REFRESH_HZ);
+            std::thread::sleep(pace.wait);
+            if !pace.show { continue; }
+        }
+        vertical = w.vertical();
+        present(&machine);
+    }
+    status(xenia::Status::Exited);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires DYNAGEAR_ROM"]
+    fn arcade_ssv_session() {
+        let rom = PathBuf::from(std::env::var_os("DYNAGEAR_ROM").unwrap());
+        verify_native_session(&rom, 336, 240);
+    }
+
+    #[test]
+    #[ignore = "requires MVS_ROM pointing to mutnat.zip"]
+    fn arcade_mvs_session() {
+        let rom = PathBuf::from(std::env::var_os("MVS_ROM").unwrap());
+        verify_native_session(&rom, 320, 224);
+    }
+
+    #[test]
+    #[ignore = "requires CAVE_ROM pointing to ddonpach.zip"]
+    fn arcade_cave_session() {
+        let rom = PathBuf::from(std::env::var_os("CAVE_ROM").unwrap());
+        verify_native_session(&rom, 240, 320);
+    }
+
+    #[test]
+    #[ignore = "requires KONAMI_ROM pointing to a supported Konami set"]
+    fn arcade_konami_session() {
+        let rom = PathBuf::from(std::env::var_os("KONAMI_ROM").unwrap());
+        verify_native_session(&rom, aruanarcade::konami::WIDTH, aruanarcade::konami::HEIGHT);
+    }
+
+    #[test]
+    #[ignore = "requires TNZS_ROM pointing to tnzs.zip"]
+    fn arcade_tnzs_session() {
+        let rom = PathBuf::from(std::env::var_os("TNZS_ROM").unwrap());
+        verify_native_session(&rom, aruanarcade::tnzs::WIDTH, aruanarcade::tnzs::HEIGHT);
+    }
+
+    #[test]
+    #[ignore = "requires SETA_ROM pointing to Guardians"]
+    fn arcade_seta_session() {
+        let rom = PathBuf::from(std::env::var_os("SETA_ROM").unwrap());
+        verify_native_session(&rom, aruanarcade::seta::WIDTH, aruanarcade::seta::HEIGHT);
+    }
+
+    #[test]
+    #[ignore = "requires F2_ROM pointing to Metal Black"]
+    fn arcade_f2_session() {
+        let rom = PathBuf::from(std::env::var_os("F2_ROM").unwrap());
+        verify_native_session(&rom, aruanarcade::f2::WIDTH, aruanarcade::f2::HEIGHT);
+    }
+
+    #[test]
+    #[ignore = "requires K963_ROM pointing to TMNT (963)"]
+    fn arcade_k963_session() {
+        let rom = PathBuf::from(std::env::var_os("K963_ROM").unwrap());
+        verify_native_session(&rom, aruanarcade::k963::WIDTH, aruanarcade::k963::HEIGHT);
+    }
+
+    #[test]
+    #[ignore = "requires SEGASYS_ROM pointing to a supported Sega board"]
+    fn arcade_segasys_session() {
+        let rom = PathBuf::from(std::env::var_os("SEGASYS_ROM").unwrap());
+        verify_native_session(&rom, aruanarcade::segasys::WIDTH, aruanarcade::segasys::HEIGHT);
+    }
+
+    #[test]
+    #[ignore = "requires BOXING_ROM pointing to either Super Punch-Out!! set"]
+    fn arcade_boxing_session() {
+        let rom = PathBuf::from(std::env::var_os("BOXING_ROM").unwrap());
+        verify_native_session(&rom, aruanarcade::boxing::WIDTH, aruanarcade::boxing::HEIGHT);
+    }
+
+    #[test]
+    #[ignore = "requires ARCADE_ROMS with scontra.zip and rohgau.zip"]
+    fn arcade_k775_and_rohga_sessions() {
+        let dir = PathBuf::from(std::env::var_os("ARCADE_ROMS").unwrap());
+        verify_native_session(&dir.join("scontra.zip"), aruanarcade::k775::WIDTH, aruanarcade::k775::HEIGHT);
+        verify_native_session(&dir.join("rohgau.zip"), aruanarcade::rohga::WIDTH, aruanarcade::rohga::HEIGHT);
+    }
+
+    #[test]
+    #[ignore = "requires ARCADE_ROMS with btoads.zip and mktturbo.zip"]
+    fn arcade_ti_sessions() {
+        let dir = std::path::PathBuf::from(std::env::var_os("ARCADE_ROMS").unwrap());
+        verify_native_session(&dir.join("btoads.zip"), 512, 224);
+        verify_native_session(&dir.join("mktturbo.zip"), 400, 254);
+    }
+
+    fn verify_native_session(rom: &Path, width: usize, height: usize) {
+        let dir = std::env::temp_dir().join(format!("aes-arcade-{width}-test-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.zip");
+        let game = match aruanarcade::load(rom).unwrap() {
+            aruanarcade::ArcadeSet::Seta(roms) => Session::start_seta(&path, roms),
+            aruanarcade::ArcadeSet::SegaSys(roms) => Session::start_segasys(&path, roms),
+            aruanarcade::ArcadeSet::Ssv(roms) => Session::start_ssv(&path, roms),
+            aruanarcade::ArcadeSet::Cave(roms) => Session::start_cave(&path, roms),
+            aruanarcade::ArcadeSet::Boxing(roms) => Session::start_boxing(&path, roms),
+            aruanarcade::ArcadeSet::K963(roms) => Session::start_k963(&path, roms),
+            aruanarcade::ArcadeSet::M84(roms) => Session::start_m84(&path, roms),
+            aruanarcade::ArcadeSet::Irem(roms) => Session::start_irem(&path, roms),
+            aruanarcade::ArcadeSet::Technos(roms) => Session::start_technos(&path, roms),
+            aruanarcade::ArcadeSet::System32(roms) => Session::start_system32(&path, roms),
+            aruanarcade::ArcadeSet::K224(roms) => Session::start_k224(&path, roms),
+            aruanarcade::ArcadeSet::K775(roms) => Session::start_k775(&path, roms),
+            aruanarcade::ArcadeSet::Rohga(roms) => Session::start_rohga(&path, roms),
+            aruanarcade::ArcadeSet::Rare(roms) => Session::start_ti(&path, roms),
+            aruanarcade::ArcadeSet::Midway(roms) => Session::start_ti(&path, roms),
+            aruanarcade::ArcadeSet::Barrier(roms) => Session::start_barrier(&path, roms),
+            aruanarcade::ArcadeSet::Pgm(roms) => Session::start_pgm(&path, roms),
+            aruanarcade::ArcadeSet::F3(roms) => Session::start_f3(&path, roms),
+            aruanarcade::ArcadeSet::F2(roms) => Session::start_f2(&path, roms),
+            aruanarcade::ArcadeSet::Tnzs(roms) => Session::start_tnzs(&path, roms),
+            aruanarcade::ArcadeSet::Konami(roms) => Session::start_konami(&path, roms),
+            aruanarcade::ArcadeSet::Mvs(roms) => Session::start_mvs(&path, roms),
+            _ => panic!("expected native arcade ROM"),
+        }.unwrap();
+        game.set_turbo(true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let wait = |n| {
+            while game.frames().lock().unwrap().seq < n {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let controls = if (width, height) == (aruanarcade::boxing::WIDTH, aruanarcade::boxing::HEIGHT) {
+            [(300,b::SELECT),(308,0),(360,b::START),(368,0),(520,b::CROSS),(526,0),(650,b::CROSS),(656,0),(2150,b::RIGHT | b::CROSS),(2220,0)]
+        } else if matches!(rom.file_stem().and_then(|s| s.to_str()), Some("tmnt" | "metalb" | "grdians" | "abcop" | "aburner" | "aburner2")) {
+            [(300,b::SELECT),(308,0),(360,b::START),(368,0),(540,b::SELECT),(548,0),(600,b::START),(608,0),(1100,b::RIGHT | b::CROSS),(1500,0)]
+        } else if rom.file_stem().and_then(|s| s.to_str()) == Some("mktturbo") {
+            // The first 252 self-test frames precede the AES frame counter.
+            // Acknowledge diagnostics and pulse the coin and start inputs before selection.
+            for (frame, pad) in [(1000,b::SELECT),(1007,0),(1040,b::SELECT),(1047,0),
+                (1150,b::START),(1156,0),(1160,b::SELECT),(1167,0),(1250,b::START),(1257,0),
+                (1500,b::START),(1507,0)] {
+                wait(frame - 252);
+                game.set_pad_bits(pad);
+            }
+            [(1580,b::RIGHT),(1600,b::RIGHT | b::CROSS),(1680,b::SELECT),(1688,0),
+             (1770,b::SELECT),(1778,0),(1850,b::START),(1858,0),(1950,b::RIGHT | b::CROSS),(2200,0)]
+                .map(|(frame, pad)| (frame - 252, pad))
+        } else if rom.file_stem().and_then(|s| s.to_str()) == Some("btoads") {
+            [(1680,b::SELECT),(1688,0),(1770,b::SELECT),(1778,0),(1850,b::START),(1858,0),(1920,b::CROSS),(1928,0),(2130,b::RIGHT | b::CROSS),(2200,0)]
+        } else if matches!(rom.file_stem().and_then(|s| s.to_str()), Some("scontra" | "rohgau")) {
+            [(420,b::SELECT),(426,0),(480,b::START),(486,0),(720,b::CROSS),(728,0),(800,b::CROSS),(808,0),(950,b::RIGHT | b::CROSS),(1650,0)]
+        } else if height > width {
+            [(520,b::SELECT),(528,0),(2020,b::START),(2028,0),(2080,b::CROSS),(2100,0),(2570,b::CROSS),(2700,b::RIGHT | b::CROSS),(2730,b::CROSS),(3000,0)]
+        } else {
+            [(340,b::SELECT),(355,0),(390,b::START),(405,0),(590,b::CIRCLE),(620,0),(680,b::SQUARE),(700,0),(3970,b::RIGHT | b::CROSS),(4200,0)]
+        };
+        for (frame, pad) in controls {
+            wait(frame);
+            game.set_pad_bits(pad);
+        }
+        game.set_paused(true);
+        std::thread::sleep(Duration::from_millis(40));
+        let picture = || game.frames().lock().unwrap().rgba.clone();
+        let before = picture();
+        assert_eq!(before.len(), width * height * 4);
+        assert!(before.chunks_exact(4).any(|p| p[1] > 128));
+        let message = || loop {
+            if let Some(msg) = game.take_state_msg() { break msg; }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        game.request_state(StateReq::Save(1));
+        println!("{}", message());
+        assert!(psx::state_path(&path, 1).exists());
+        game.set_paused(false);
+        wait(controls.last().unwrap().0 + 180);
+        game.set_paused(true);
+        assert!(picture() != before);
+        game.request_state(StateReq::Load(1));
+        let result = message();
+        assert!(result.contains("loaded"), "{result}");
+        assert!(picture() == before);
+        game.request_dump();
+        let msg = message();
+        println!("{msg}");
+        let dump = PathBuf::from(msg.strip_prefix("Debug dump saved to ").unwrap());
+        for file in ["frame.png","core.state","report.txt"] { assert!(dump.join(file).exists()); }
+        game.stop();
+        std::fs::remove_file(psx::state_path(&path, 1)).unwrap();
+    }
 
     /// A vertical cabinet's monitor is turned 90° counter-clockwise:
     /// the frame's top-right corner lands top-left.
@@ -786,11 +1139,11 @@ mod tests {
         game.controls(b::START, [0.0; 2], false);
         assert_eq!(panel_inputs(game.pad.load(Ordering::Relaxed) as u16).system, 0x10);
         game.controls(0, [0.0; 2], false);
-        game.controls(b::START, [0.0; 2], false);
+        game.controls(crate::emulation::arcade_controls::PAUSE, [0.0; 2], false);
         assert!(game.is_paused());
         assert_eq!(game.pad.load(Ordering::Relaxed), 0);
         game.controls(0, [0.0; 2], false);
-        game.controls(b::START, [0.0; 2], false);
+        game.controls(crate::emulation::arcade_controls::PAUSE, [0.0; 2], false);
         assert!(!game.is_paused());
         game.controls(0, [0.8, -0.8], false);
         assert_eq!(panel_inputs(game.pad.load(Ordering::Relaxed) as u16).p1, 0x05);

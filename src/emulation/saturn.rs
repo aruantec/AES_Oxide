@@ -708,7 +708,15 @@ impl Pic {
     }
 }
 
-type Mailbox = Arc<(Mutex<(Option<(Pic, usize, usize)>, Vec<u32>)>, std::sync::Condvar)>;
+type PendingPicture = (Pic, usize, usize, Option<std::time::Instant>);
+type Mailbox = Arc<(Mutex<(Option<PendingPicture>, Vec<u32>)>, std::sync::Condvar)>;
+
+/// Move the tail of a manual page's wait to the publisher. This lets a
+/// costly draw borrow slack from the preceding field without showing that
+/// field early. Both threads use the same deadline, with no extra queue.
+fn worker_wait(wait: Duration, buffered: bool) -> Duration {
+    if buffered { wait.saturating_sub(Duration::from_millis(14)) } else { wait }
+}
 
 /// Converts the picture and hands it to the view on its own thread. Latest
 /// frame wins; the worker's buffer is recycled.
@@ -729,7 +737,7 @@ impl Publisher {
             .spawn(move || {
                 let mut scratch = Vec::new();
                 loop {
-                    let (px, w, h) = {
+                    let (px, w, h, deadline) = {
                         let mut g = mb.0.lock().unwrap_or_else(|p| p.into_inner());
                         loop {
                             if let Some(f) = g.0.take() {
@@ -741,6 +749,12 @@ impl Publisher {
                             g = mb.1.wait(g).unwrap_or_else(|p| p.into_inner());
                         }
                     };
+                    if let Some(at) = deadline {
+                        let remaining = at.saturating_duration_since(std::time::Instant::now());
+                        if !remaining.is_zero() {
+                            std::thread::sleep(remaining);
+                        }
+                    }
                     if let Pic::Direct(buffer) = px {
                         frames.lock().unwrap_or_else(|p| p.into_inner()).publish_direct(buffer, w, h);
                         gpu.arrived.fetch_add(1, Ordering::Relaxed);
@@ -757,13 +771,13 @@ impl Publisher {
         Publisher { mailbox, stop, thread }
     }
 
-    fn send(&self, emu: &Saturn) {
+    fn send(&self, emu: &Saturn, deadline: Option<std::time::Instant>) {
         if let Some((px, w, h)) = emu.display_buffer()
             .map(|(buf, w, h)| (Pic::Direct(buf), w, h))
             .or_else(|| emu.framebuffer_shared().map(|(p, w, h)| (Pic::Shared(p), w, h)))
         {
             let mut g = self.mailbox.0.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((Pic::Own(v), _, _)) = g.0.replace((px, w, h)) {
+            if let Some((Pic::Own(v), _, _, _)) = g.0.replace((px, w, h, deadline)) {
                 g.1 = v;
             }
             drop(g);
@@ -773,12 +787,12 @@ impl Publisher {
         let (px, w, h) = emu.framebuffer();
         let mut g = self.mailbox.0.lock().unwrap_or_else(|p| p.into_inner());
         let mut buf = match g.0.take() {
-            Some((Pic::Own(v), _, _)) => v,
+            Some((Pic::Own(v), _, _, _)) => v,
             _ => std::mem::take(&mut g.1),
         };
         buf.clear();
         buf.extend_from_slice(px);
-        g.0 = Some((Pic::Own(buf), w, h));
+        g.0 = Some((Pic::Own(buf), w, h, deadline));
         drop(g);
         self.mailbox.1.notify_one();
     }
@@ -915,7 +929,7 @@ fn run(mut emu: Saturn, w: Worker) {
                 booting = false;
                 audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
                 pacer.restart();
-                publisher.send(&emu);
+                publisher.send(&emu, None);
             }
             if let Some(msg) = msg {
                 *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
@@ -983,6 +997,7 @@ fn run(mut emu: Saturn, w: Worker) {
         let mut show = true;
         let mut lag = Duration::ZERO;
         let mut slept = Duration::ZERO;
+        let mut deadline = None;
         if booting {
             emu.refresh_picture();
             booting = emu.frame_count() < 600 && heard == 0 && keys == 0
@@ -1012,17 +1027,24 @@ fn run(mut emu: Saturn, w: Worker) {
                 }
             }
             let pace = pacer.next(rate);
-            if !pace.wait.is_zero() {
+            let buffered = emu.buffered_presentation();
+            if buffered {
+                deadline = Some(std::time::Instant::now() + pace.wait);
+            }
+            let wait = worker_wait(pace.wait, buffered);
+            if !wait.is_zero() {
                 let t = std::time::Instant::now();
-                std::thread::sleep(pace.wait);
+                std::thread::sleep(wait);
                 slept = t.elapsed();
             }
-            show = pace.show;
+            // A late field can leave a short wait before a perfectly on-time
+            // page change. The publisher still has time to show that page.
+            show = pace.show || (buffered && !pace.wait.is_zero());
             lag = pace.lag;
         }
         if show {
             emu.refresh_picture();
-            publisher.send(&emu);
+            publisher.send(&emu, deadline);
         }
         let work = work_start.elapsed().saturating_sub(slept);
         if !turbo && on_gpu {
@@ -1053,6 +1075,15 @@ fn run(mut emu: Saturn, w: Worker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_page_headroom_is_bounded_and_never_delays_late_frames() {
+        let ms = Duration::from_millis;
+        assert_eq!(worker_wait(ms(18), true), ms(4));
+        assert_eq!(worker_wait(ms(3), true), Duration::ZERO);
+        assert_eq!(worker_wait(Duration::ZERO, true), Duration::ZERO);
+        assert_eq!(worker_wait(ms(12), false), ms(12));
+    }
 
     #[test]
     fn harrier_pause_fades_stale_stereo_and_resumes() {
@@ -1284,21 +1315,23 @@ mod tests {
         let s = Session::start(&game).unwrap();
         s.set_upscale(AUTO);
         s.set_texture_smoothing(std::env::var_os("AES_SAT_SMOOTH").is_some());
-        // Optionally replay slot one on the temporary copy of the game.
+        // Optionally replay a slot on the temporary copy of the game.
         let replay = std::env::var_os("AES_SAT_REPLAY").is_some();
         if replay {
-            assert!(psx::state_path(&game, 1).exists());
-            s.request_state(StateReq::Load(1));
+            let slot = std::env::var("AES_SAT_SLOT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            assert!(psx::state_path(&game, slot).exists());
+            s.request_state(StateReq::Load(slot));
         }
         let mut last = 0;
         let mut shown = Vec::new();
-        // Exercise sustained fire on a copied replay (Saturn A/B/C).
+        // Exercise movement or sustained fire on a copied replay.
         if let Ok(key) = std::env::var("AES_SAT_HOLD") {
             s.set_pad(match key.as_str() {
+                "LEFT" => button::LEFT,
                 "A" => button::A,
                 "B" => button::B,
                 "C" => button::C,
-                _ => panic!("expected A, B or C"),
+                _ => panic!("expected LEFT, A, B or C"),
             });
         }
         for i in 0..secs {

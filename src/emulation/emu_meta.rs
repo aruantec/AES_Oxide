@@ -1940,8 +1940,56 @@ fn fbn_title(path: &Path) -> Option<String> {
 // ------------------------------------------------------------------
 
 fn arcade_title(path: &Path) -> Option<String> {
-    hash_db_resolve_file(path, &["arcade.json"])
+    arcade_local_title(path).or_else(|| hash_db_resolve_file(path, &["arcade.json"]))
 }
+
+fn arcade_local_title(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let dat = path.parent()?.join("Mame.dat");
+    if std::fs::metadata(&dat).ok()?.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let xml = std::fs::read_to_string(dat).ok()?;
+    let xml = roxmltree::Document::parse_with_options(&xml, roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    }).ok()?;
+    xml.descendants()
+        .filter(|node| node.has_tag_name("game") || node.has_tag_name("machine"))
+        .find_map(|game| {
+            let id = game.attribute("name")?;
+            if path.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| id.eq_ignore_ascii_case(stem)) {
+                return game.children().find(|node| node.has_tag_name("description"))
+                    .and_then(|node| node.text()).map(str::trim).filter(|title| !title.is_empty()).map(str::to_owned);
+            }
+            game.children().any(|entry| {
+                entry.has_tag_name("rom") && entry.attribute("name").is_some_and(|n| n.eq_ignore_ascii_case(name))
+            }).then(|| id.to_owned())
+        })
+}
+
+fn arcade_local_cover(path: &Path) -> Option<PathBuf> {
+    let root = path.parent()?.join("media").join("images");
+    let stem = path.file_stem()?;
+    ["png", "jpg", "webp"].into_iter().find_map(|ext| {
+        let mut file = stem.to_os_string();
+        file.push(".");
+        file.push(ext);
+        let file = root.join(file);
+        file.is_file().then_some(file)
+    })
+}
+
+pub(super) fn initial_arcade_cover(rom: &Path) -> Option<PathBuf> {
+    let doc = load_meta(rom).unwrap_or_default();
+    let cache = cover_path(rom);
+    if cover_is_manual(&doc) && cache.is_file() {
+        return Some(cache);
+    }
+    arcade_local_cover(rom)
+        .or_else(|| (doc.cover_rev >= ARCADE_COVER_REV && cache.is_file()).then_some(cache))
+}
+
 
 /// PSP title — Lacrima's `TryResolvePspTitle`: the PARAM.SFO TITLE
 /// wins (every UMD carries one), then redump → No-Intro hash lookups,
@@ -4874,7 +4922,7 @@ pub fn spawn_resolver(
                     .build()
                     .into();
                 // One fetch per section — all threads share the cached set.
-                let index = libretro_index(&agent, &key);
+                let index = if key == "ARCADE" { None } else { libretro_index(&agent, &key) };
                 loop {
                     let i = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(path) = items.get(i) else { break };
@@ -4910,6 +4958,7 @@ pub fn spawn_resolver(
 /// 1 = exact-identity libretro lookup, per-region box shapes, GitHub
 /// mirror for the dead thumbnail CDN.
 const COVER_REV: u32 = 1;
+const ARCADE_COVER_REV: u32 = 2;
 /// Bumped when an auto title reader improves (3DS: the long SMDH
 /// title); a stale auto title re-resolves once.
 const TITLE_REV: u32 = 1;
@@ -4932,10 +4981,11 @@ fn resolve_one(
     // once — the binary inspection replaces both (Lacrima's self-
     // heal). User-edited titles are never touched.
     let sidecar = cached_title(path);
+    let stale_arcade = section_key == "ARCADE" && !doc.user_edited;
     let stale_3ds = section_key == "3DS" && !doc.user_edited && doc.title_rev < TITLE_REV;
     let title = sidecar
         .clone()
-        .filter(|t| section_key != "3DS" || (!looks_like_3ds_product_code(t) && !stale_3ds))
+        .filter(|t| !stale_arcade && (section_key != "3DS" || (!looks_like_3ds_product_code(t) && !stale_3ds)))
         .or_else(|| {
             let t = match section_key {
                 "X360" => x360_title(path),
@@ -4990,19 +5040,24 @@ fn resolve_one(
     // when nothing better turns up.
     let manual = cover_is_manual(&doc);
     let have = cached.exists();
-    let keep = have
-        && (manual || (doc.cover_rev >= COVER_REV && cached_is_front(&cached, section_key)));
+    let arcade = section_key == "ARCADE";
+    let revision = if arcade { ARCADE_COVER_REV } else { COVER_REV };
+    let local_arcade = (arcade && !(manual && have)).then(|| arcade_local_cover(path)).flatten();
+    let keep = have && (manual || (doc.cover_rev >= revision
+        && (arcade || cached_is_front(&cached, section_key))));
     let mut cover_replaced = false;
-    let cover = if keep {
+    let cover = if let Some(local) = local_arcade {
+        Some(local)
+    } else if keep {
         Some(cached)
     } else {
         let (fetched, searched) =
             fetch_cover(agent, section_key, platform, index, path, title.as_deref(), cancel);
-        if ok() && (fetched.is_some() || searched) {
-            stamp_cover_rev(path);
+        if ok() && (fetched.is_some() || (!arcade && searched)) {
+            stamp_cover_rev(path, revision);
         }
         cover_replaced = have && fetched.is_some();
-        fetched.or_else(|| have.then_some(cached))
+        fetched.or_else(|| (have && !arcade).then_some(cached))
     };
     RomInfo {
         path: path.to_path_buf(),
@@ -5021,10 +5076,10 @@ fn cover_is_manual(doc: &RomMetaDoc) -> bool {
 
 /// Record that the current pipeline produced (or confirmed) the auto
 /// cover — the one-time re-fetch is done.
-fn stamp_cover_rev(rom: &Path) {
+fn stamp_cover_rev(rom: &Path, revision: u32) {
     let mut doc = load_meta(rom).unwrap_or_default();
-    if doc.cover_rev != COVER_REV || doc.cover_manual {
-        doc.cover_rev = COVER_REV;
+    if doc.cover_rev != revision || doc.cover_manual {
+        doc.cover_rev = revision;
         doc.cover_manual = false;
         let _ = save_meta(rom, &doc);
     }
@@ -5136,6 +5191,22 @@ fn fetch_cover(
     let hint = region_of(&stem).or_else(|| title.and_then(region_of));
     let ids = rom_identity_names(section_key, path, hint);
     let hint = hint.or_else(|| ids.first().and_then(|n| region_of(n)));
+
+    if section_key == "ARCADE" {
+        // Use exact arcade identities. General image search regularly
+        // confuses short set IDs with cabinet accessories.
+        let names = title.into_iter().chain(std::iter::once(stem.as_str()))
+            .map(|name| format!("{}.png", lr_file_stem(name)));
+        for name in names {
+            if !ok() {
+                return (None, false);
+            }
+            if let Some(bytes) = libretro_bytes(agent, "MAME", &name) {
+                return (ok().then(|| save_cover(path, &bytes)).flatten(), true);
+            }
+        }
+        return (None, false);
+    }
 
     // 1. LibRetro — exact identity, then title matches, against the
     //    section's listing (a no-index run guesses a short ladder).
@@ -7159,5 +7230,33 @@ mod payload_decode_tests {
         let bytes = std::fs::read(&p).unwrap();
         assert!(image::load_from_memory(&bytes).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod arcade_art_tests {
+    use super::*;
+
+    #[test]
+    fn arcade_local_art_supersedes_stale_automatic_art_and_keeps_manual_art() {
+        let root = std::env::temp_dir().join(format!("aes_arcade_art_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("media/images")).unwrap();
+        let game = root.join("ddragon2u.zip");
+        let cover = cover_path(&game);
+        std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
+        std::fs::write(&cover, b"legacy search result").unwrap();
+        assert_eq!(initial_arcade_cover(&game), None);
+        let local = root.join("media/images/ddragon2u.png");
+        std::fs::write(&local, b"local artwork path fixture").unwrap();
+        std::fs::write(root.join("Mame.dat"), r#"<?xml version="1.0"?>
+<!DOCTYPE datafile PUBLIC "-//Logiqx//DTD ROM Management Datafile//EN" "http://www.logiqx.com/Dats/datafile.dtd">
+<datafile><game name="Double Dragon II - The Revenge (US)">
+<description>Long description.</description><rom name="ddragon2u.zip"/>
+</game></datafile>"#).unwrap();
+        assert_eq!(arcade_local_title(&game).as_deref(), Some("Double Dragon II - The Revenge (US)"));
+        assert_eq!(initial_arcade_cover(&game), Some(local));
+        let doc = RomMetaDoc { cover_manual: true, ..Default::default() };
+        let _ = save_meta(&game, &doc);
+        assert_eq!(initial_arcade_cover(&game), Some(cover));
     }
 }

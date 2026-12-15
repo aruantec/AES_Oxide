@@ -157,7 +157,7 @@ const DT = array<array<i32, 4>, 4>(
 );
 
 fn vram_px(x: i32, y: i32) -> u32 {
-    return textureLoad(vram_tex, vec2<i32>(x & 1023, y & 511), 0).r;
+    return textureLoad(vram_tex, vec2<i32>(x & 1023, y & (i32(textureDimensions(vram_tex).y) - 1)), 0).r;
 }
 
 // Returns (15-bit color, semitransparency bit).
@@ -169,7 +169,7 @@ fn texel(u_in: i32, v_in: i32, tpage: u32, clut: u32, texwin: u32) -> vec2<u32> 
     let u = (u_in & ~(wx * 8)) | ((ox & wx) * 8);
     let v = (v_in & ~(wy * 8)) | ((oy & wy) * 8);
     let tx = i32((tpage & 15u) * 64u);
-    let ty = select(0, 256, (tpage & 16u) != 0u);
+    let ty = select(0, 256, (tpage & 16u) != 0u) + i32((tpage & 2048u) >> 2u);
     let ud = u & 255;
     let vd = v & 255;
     let depth = (tpage >> 7u) & 3u;
@@ -177,7 +177,7 @@ fn texel(u_in: i32, v_in: i32, tpage: u32, clut: u32, texwin: u32) -> vec2<u32> 
     if depth <= 1u {
         let shift = u32(select((ud & 1) * 8, (ud & 3) * 4, depth == 0u));
         let cx = i32(clut & 63u) * 16;
-        let cy = i32((clut >> 6u) & 511u);
+        let cy = i32((clut >> 6u) & 1023u);
         let w = vram_px(tx + ud / select(2, 4, depth == 0u), ty + vd);
         let idx = (w >> shift) & select(0xFFu, 0xFu, depth == 0u);
         c = vram_px(cx + i32(idx), cy);
@@ -612,6 +612,7 @@ fn sprite_quad_uv_fix(xy: [(i16, i16); 4], uv: &mut [(f32, f32); 4], bounds: &mu
 /// target, the 8 blend pipelines, and the scanout. Recreated when
 /// the internal scale changes (the target is `1024*s × 512*s`).
 pub struct HwRenderer {
+    pub(crate) rows: u32,
     scale: u32,
     output_srgb: bool,
     vram_tex: wgpu::Texture,
@@ -651,19 +652,26 @@ pub struct HwRenderer {
 }
 
 impl HwRenderer {
-    pub fn new(
+    #[cfg(test)]
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, scale: u32, format: wgpu::TextureFormat) -> Self {
+        Self::with_rows(device, queue, scale, format, 512)
+    }
+
+    pub fn with_rows(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scale: u32,
         surface_format: wgpu::TextureFormat,
+        rows: u32,
     ) -> Self {
-        let (tw, th) = (1024 * scale, 512 * scale);
+        assert!(matches!(rows, 512 | 1024));
+        let (tw, th) = (1024 * scale, rows * scale);
         let output_srgb = surface_format.is_srgb();
         let vram_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("PSX native VRAM"),
             size: wgpu::Extent3d {
                 width: 1024,
-                height: 512,
+                height: rows,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -1055,6 +1063,7 @@ impl HwRenderer {
             bind_nearest,
             rendered_seq: 0,
             surface_format,
+            rows,
             display: None,
         }
     }
@@ -1254,9 +1263,9 @@ impl HwRenderer {
         let sc = self.scale;
         let scissor = [
             (p.clip[0] as u32 * sc).min(1024 * sc),
-            (p.clip[1] as u32 * sc).min(512 * sc),
+            (p.clip[1] as u32 * sc).min(self.rows * sc),
             ((p.clip[2] - p.clip[0]).max(0) as u32 * sc).min(1024 * sc),
-            ((p.clip[3] - p.clip[1]).max(0) as u32 * sc).min(512 * sc),
+            ((p.clip[3] - p.clip[1]).max(0) as u32 * sc).min(self.rows * sc),
         ];
         let semi_mode = ((p.tpage >> 5) & 3) as usize;
         let mc = p.flags & HF::MASK_CHECK != 0;
@@ -1359,7 +1368,7 @@ impl HwRenderer {
         texture_filter: u8,
         true_color: bool,
     ) {
-        let (tw, th) = (1024 * self.scale, 512 * self.scale);
+        let (tw, th) = (1024 * self.scale, self.rows * self.scale);
         queue.write_buffer(
             &self.uniform,
             0,
@@ -1372,7 +1381,7 @@ impl HwRenderer {
             ]),
         );
         if !self.vram_uploaded {
-            self.upload_rect(queue, vram, 0, 0, 1024, 512);
+            self.upload_rect(queue, vram, 0, 0, 1024, self.rows);
             self.vram_uploaded = true;
         }
         self.verts.clear();
@@ -1385,7 +1394,7 @@ impl HwRenderer {
             match op {
                 HwOp::Upload { x0, y0, x1, y1, data } | HwOp::Resolve { x0, y0, x1, y1, data } => {
                     let (x0, y0) = (*x0 as u32, *y0 as u32);
-                    let (x1, y1) = ((*x1 as u32).min(1024), (*y1 as u32).min(512));
+                    let (x1, y1) = ((*x1 as u32).min(1024), (*y1 as u32).min(self.rows));
                     if x1 <= x0 || y1 <= y0 {
                         continue;
                     }
@@ -2645,9 +2654,17 @@ mod tests {
         let (device, queue) =
             block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .expect("no wgpu device");
-        let mut scale = 2u32;
-        let mut r = HwRenderer::new(&device, &queue, scale, wgpu::TextureFormat::Bgra8UnormSrgb);
-        let s = Session::start(&crate::emulation::psx::Bios::File(std::path::PathBuf::from(&bios)), std::path::Path::new(&game))
+        let mut scale = env_f("PSX_LIVE_SCALE").unwrap_or(2.0) as u32;
+        let path = std::path::Path::new(&game);
+        let arcade = path.extension().is_some_and(|x| x == "zip");
+        let rows = if arcade { 1024 } else { 512 };
+        let mut r = HwRenderer::with_rows(&device, &queue, scale, wgpu::TextureFormat::Bgra8UnormSrgb, rows);
+        let s = if arcade {
+            let aruanarcade::ArcadeSet::Namco(roms) = aruanarcade::load(path).unwrap() else { panic!() };
+            Session::start_namco(path, roms)
+        } else {
+            Session::start(&crate::emulation::psx::Bios::File(std::path::PathBuf::from(&bios)), path)
+        }
             .expect("session start");
         s.set_hw_scale(if std::env::var_os("PSX_LIVE_AUTO").is_some() { 0 } else { scale });
         let t0 = std::time::Instant::now();
@@ -2667,12 +2684,19 @@ mod tests {
                 println!("[{t:6.2}] state: {m}");
             }
             let press = start_at.is_some_and(|a| loaded && t - load_t >= a && t - load_t < a + 0.15);
-            s.set_pad_bits(if press { aruanpsx::buttons::START } else { 0 });
+            s.set_pad_bits(if arcade {
+                match last_seq {
+                    1535..=1555 => aruanpsx::buttons::SELECT,
+                    1590..=1610 => aruanpsx::buttons::START,
+                    n if n > 1650 && n % 30 < 12 => aruanpsx::buttons::CROSS,
+                    _ => 0,
+                }
+            } else if press { aruanpsx::buttons::START } else { 0 });
             if let Some(f) = s.take_hw_frame() {
                 if f.scale != scale {
                     scale = f.scale;
                     println!("[{t:6.2}] renderer at {scale}x");
-                    r = HwRenderer::new(&device, &queue, scale, wgpu::TextureFormat::Bgra8UnormSrgb);
+                    r = HwRenderer::with_rows(&device, &queue, scale, wgpu::TextureFormat::Bgra8UnormSrgb, rows);
                 }
                 frames += 1;
                 ops_total += f.ops.len();
@@ -2696,7 +2720,7 @@ mod tests {
                 let bpr = 1024 * scale * 4;
                 let readback = device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
-                    size: (bpr * 512 * scale) as u64,
+                    size: (bpr * rows * scale) as u64,
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
@@ -2713,12 +2737,12 @@ mod tests {
                         layout: wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(bpr),
-                            rows_per_image: Some(512 * scale),
+                            rows_per_image: Some(rows * scale),
                         },
                     },
                     wgpu::Extent3d {
                         width: 1024 * scale,
-                        height: 512 * scale,
+                        height: rows * scale,
                         depth_or_array_layers: 1,
                     },
                 );
