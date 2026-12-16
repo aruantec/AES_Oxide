@@ -194,6 +194,12 @@ fn restore(core: &mut Ps2, choice: &str, language: u8, game: &Path, dir: &Path, 
             if next.real_bios() == core.real_bios() || next.load_state(data).is_err() {
                 return Err(original);
             }
+            flush(core, &dir.join("saves"))?;
+            if let Some(card) = core.iop.as_real().and_then(|i| i.hw.sio2.cards[0].take())
+                && let Some(s) = next.iop.as_real().and_then(|i| i.hw.sio2.cards[0].as_mut())
+            {
+                s.card = card.card;
+            }
             core.replace_machine(next);
             Ok(())
         }
@@ -204,7 +210,7 @@ fn restore(core: &mut Ps2, choice: &str, language: u8, game: &Path, dir: &Path, 
 fn flush(core: &mut Ps2, saves: &Path) -> Result<(), String> {
     core.save_bios_settings(saves, clock())?;
     if let Some(slot) = core.iop.as_real().and_then(|iop| iop.hw.sio2.cards[0].as_mut())
-        && slot.card.take_dirty()
+        && slot.card.is_dirty()
     {
         slot.card.save(&saves.join("slot1.ps2"))?;
     }
@@ -376,8 +382,149 @@ pub(super) fn prepare_renderer() -> Option<&'static std::thread::JoinHandle<Resu
     }))
 }
 
+// PS2 produces one stereo packet per emulated field. A late field can
+// drain the reserve faster than the device's small clock trim can correct.
+// When low, extend by waveform-aligned overlaps. Never change the SPU
+// clock, resample at a lower pitch, or reuse audio from a previous state.
+const AUDIO_PREFILL: usize = 3200;
+
+fn audio_packet(samples: &[i16], fill: usize, packet: &mut Vec<(i16, i16)>) {
+    const FADE: usize = 192; // 4 ms at 48 kHz
+    let frames = samples.len() / 2;
+    packet.clear();
+    let mut append = |a: usize, b: usize| {
+        packet.extend(samples[a*2..b*2].chunks_exact(2).map(|p| (p[0], p[1])));
+    };
+    if fill >= 1900 || frames < 2 * FADE {
+        append(0, frames);
+        return;
+    }
+    // A single overlap adds at most ~600 frames, insufficient when a
+    // field takes 30-40 ms. Keep complete periods at one stereo lag and
+    // taper back to the untouched tail before the next packet. No carry
+    // across a seek, pause or state change.
+    let limit = (frames - FADE).min(768);
+    let goal = (AUDIO_PREFILL - frames.min(1000) - fill).min(3 * limit);
+    let mut best = f64::INFINITY;
+    let mut lag = limit;
+    let mut repeats = 1;
+    let end = frames - FADE;
+    for n in FADE..=limit {
+        let count = ((goal + n / 2) / n).clamp(1, 3);
+        let distance = goal.abs_diff(count * n);
+        if distance > 192 { continue; }
+        let mut diff = 0i64;
+        for i in (end..frames).step_by(4) {
+            let l = samples[i*2] as i64 - samples[(i-n)*2] as i64;
+            let r = samples[i*2+1] as i64 - samples[(i-n)*2+1] as i64;
+            diff += l*l + r*r;
+        }
+        let cost = (diff as f64 + 1.) * (1. + distance as f64 / 192.) * count as f64;
+        if cost < best {
+            best = cost;
+            lag = n;
+            repeats = count;
+        }
+    }
+    append(0, end);
+    let splice = packet.len();
+    for i in end..frames {
+        let mix = |ch| {
+            let a = samples[i*2+ch] as i32;
+            let b = samples[(i-lag)*2+ch] as i32;
+            (a + (b-a) * (i-end) as i32 / FADE as i32) as i16
+        };
+        packet.push((mix(0usize), mix(1usize)));
+    }
+    packet.extend(samples[(frames-lag)*2..end*2].chunks_exact(2).map(|p| (p[0], p[1])));
+    for _ in 1..repeats { packet.extend_from_within(splice..splice+lag); }
+    packet.extend(samples[end*2..frames*2].chunks_exact(2).map(|p| (p[0], p[1])));
+}
+
+type Scanout = (Arc<Vec<u32>>, usize, usize);
+const BOOT_FIELDS: usize = 6;
+enum DisplayJob {
+    Boot(Option<Scanout>, Vec<i16>, Duration),
+    Live(Option<Scanout>),
+}
+
+struct DisplayTx {
+    jobs: std::sync::mpsc::SyncSender<DisplayJob>,
+    ready: std::sync::mpsc::Receiver<()>,
+}
+
+impl DisplayTx {
+    // Live fields rendezvous with the worker before returning. An empty
+    // live job is also a barrier for load, pause and firmware handoff.
+    fn send(&self, frame: Option<Scanout>) -> Result<(), ()> {
+        self.jobs.send(DisplayJob::Live(frame)).map_err(|_| ())?;
+        self.ready.recv().map_err(|_| ())
+    }
+}
+
+fn boot_target(next: Option<Instant>, now: Instant, period: Duration) -> Instant {
+    next.unwrap_or(now + period * BOOT_FIELDS as u32).max(now)
+}
+
+fn feed_audio(audio: &psx::AudioQueue, samples: &[i16], packet: &mut Vec<(i16,i16)>, primed: &mut bool) {
+    let fill = audio.lock().unwrap().len();
+    if fill == 0 { *primed = false; }
+    if fill < 8192 {
+        // Keep the search outside the device callback's lock.
+        audio_packet(samples, if *primed { fill } else { AUDIO_PREFILL }, packet);
+        let mut queue = audio.lock().unwrap();
+        queue.extend(packet.iter().copied());
+        *primed |= queue.len() >= AUDIO_PREFILL;
+    }
+}
+
 fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<(wgpu::Device,wgpu::Queue)>) -> Result<(), String> {
-    let mut upload=display.map(|(device,queue)|DisplayUpload { device,queue,buffers:Vec::new() });
+    // The UI can use a different backend, requiring a full copy per
+    // field. Overlap it with the next CPU slice. A rendezvous gives
+    // backpressure without a queue of increasingly stale pictures.
+    std::thread::scope(|scope| {
+        let (jobs, rx) = std::sync::mpsc::sync_channel(BOOT_FIELDS);
+        let (ack, ready) = std::sync::mpsc::sync_channel(0);
+        let audio: psx::AudioQueue = Default::default();
+        let startup_audio = audio.clone();
+        let worker = std::thread::Builder::new().name("PS2 display".into())
+            .spawn_scoped(scope, move || {
+                let mut upload = display.map(|(device, queue)| DisplayUpload {
+                    device, queue, buffers: Vec::new(),
+                });
+                let mut scratch = Vec::new();
+                let mut next = None;
+                let mut packet = Vec::with_capacity(1800);
+                let mut primed = false;
+                while let Ok(job) = rx.recv() {
+                    let picture = match job {
+                        DisplayJob::Boot(frame, samples, period) => {
+                            if s.stop.load(Relaxed) { break; }
+                            let at = boot_target(next, Instant::now(), period);
+                            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                            next = Some(at + period);
+                            feed_audio(&startup_audio, &samples, &mut packet, &mut primed);
+                            frame
+                        }
+                        DisplayJob::Live(frame) => {
+                            next = None;
+                            if ack.send(()).is_err() { break; }
+                            frame
+                        }
+                    };
+                    let Some((frame, w, h)) = picture else { continue; };
+                    if !(w*h >= 1<<20 && upload.as_mut().is_some_and(|u| u.publish(s, &frame, w, h))) {
+                        psx::publish_frame(&s.frames, &s.render, &frame, w, h, &mut scratch, 4. / 3.);
+                    }
+                    s.hardware.store(true, Relaxed);
+                    s.loaded.store(true, Relaxed);
+                }
+            });
+        run_session(game, s, choice, language, worker.ok().map(|_| DisplayTx { jobs, ready }), audio)
+    })
+}
+
+fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<DisplayTx>, audio: psx::AudioQueue) -> Result<(), String> {
     let dir = root().ok_or("Cannot locate the AES data folder")?;
     let saves = dir.join("saves");
     std::fs::create_dir_all(&saves).map_err(|e| e.to_string())?;
@@ -398,13 +545,22 @@ fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<(wgp
     core.set_renderer_gpu(true);
     let mut previous = std::sync::Weak::<Vec<u32>>::new();
     let mut writer = psx::StateWriter::default();
-    let audio: psx::AudioQueue = Default::default();
-    let _stream = psx::start_buffered_audio(audio.clone(), 48000., 3200);
+    let _stream = psx::start_buffered_audio(audio.clone(), 48000., AUDIO_PREFILL);
+    let mut packet = Vec::with_capacity(1800);
+    let mut primed = false;
     let mut scratch = Vec::new();
     let mut deadline = Instant::now();
     let mut last_flush = deadline;
+    // Buffer only the noninteractive start of Auto. Never queue game
+    // inputs or the firmware's disc logo behind the animation.
+    let mut startup_fields = 0;
+    let mut startup = choice.is_empty() && core.real_bios() && display.is_some();
     while !s.stop.load(Relaxed) {
         if let Some(req) = writer.take(&s.request, &s.notice) {
+            if startup {
+                let _ = display.as_ref().unwrap().send(None);
+                startup = false;
+            }
             let msg = match req {
                 psx::StateReq::Save(n) => {
                     let bytes = core.save_state();
@@ -416,8 +572,9 @@ fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<(wgp
                     .and_then(|b| restore(&mut core, choice, language, game, &dir, psx::unpack_state(&b).1)) {
                     Ok(()) => {
                         audio.lock().unwrap().clear();
+                        primed = false;
                         core.refresh_picture();
-                        present(&core, s, &mut scratch, upload.as_mut());
+                        present(&core, s, &mut scratch, display.as_ref());
                         format!("State loaded from slot {n}")
                     }
                     Err(e) => format!("Load state failed: {e}"),
@@ -435,7 +592,12 @@ fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<(wgp
             });
         }
         if s.paused.load(Relaxed) {
+            if startup {
+                let _ = display.as_ref().unwrap().send(None);
+                startup = false;
+            }
             audio.lock().unwrap().clear();
+            primed = false;
             std::thread::sleep(Duration::from_millis(10));
             deadline = Instant::now();
             continue;
@@ -460,23 +622,39 @@ fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<(wgp
             auto.record(profile.total, profile.gpu_wait, (1e9 / core.refresh_rate()) as u64);
         }
         let samples = core.take_audio();
-        {
-            let mut queue = audio.lock().unwrap();
-            if queue.len() < 8192 {
-                queue.extend(samples.chunks_exact(2).map(|p| (p[0], p[1])));
+        core.refresh_picture();
+        if startup {
+            let tx = display.as_ref().unwrap();
+            if core.gpu_active() && !core.firmware_logo_active() && !core.needs_disc_loader()
+                && startup_fields < 360
+            {
+                startup_fields += 1;
+                let period = Duration::from_secs_f64(1. / core.refresh_rate());
+                let picture = core.framebuffer_shared().filter(|(frame, _, _)| {
+                    let current = Arc::downgrade(frame);
+                    if previous.ptr_eq(&current) { return false; }
+                    previous = current;
+                    true
+                });
+                tx.jobs.send(DisplayJob::Boot(picture, samples, period))
+                    .map_err(|_| "PS2 display stopped during startup".to_owned())?;
+                continue;
             }
+            tx.send(None).map_err(|_| "PS2 display stopped during handoff".to_owned())?;
+            startup = false;
+            deadline = Instant::now();
         }
+        feed_audio(&audio, &samples, &mut packet, &mut primed);
         // Avoid converting and uploading a multi-megapixel image twice
         // while the GS is still working on its next field.
-        core.refresh_picture();
         if let Some((frame, _, _)) = core.framebuffer_shared() {
             let current = Arc::downgrade(&frame);
             if !previous.ptr_eq(&current) {
-                present(&core, s, &mut scratch, upload.as_mut());
+                present(&core, s, &mut scratch, display.as_ref());
                 previous = current;
             }
         } else {
-            present(&core, s, &mut scratch, upload.as_mut());
+            present(&core, s, &mut scratch, display.as_ref());
         }
         if handoff(&mut core, choice, language, game, &dir)? {
             previous = std::sync::Weak::new();
@@ -499,20 +677,27 @@ fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<(wgp
     flush(&mut core, &saves)
 }
 
-fn present(core: &Ps2, s: &Shared, scratch: &mut Vec<u8>, upload: Option<&mut DisplayUpload>) {
+fn present(core: &Ps2, s: &Shared, scratch: &mut Vec<u8>, display: Option<&DisplayTx>) {
     // During disc startup the firmware switches FFMD while DISPLAY still
     // addresses the full-height logo. Reinterpreting it as a half-height
     // field clips the lower half and stretches the rest until game boot.
     if core.needs_disc_loader() || (core.firmware_logo_active() && core.bus.gs.smode2 & 3 == 3) {
+        if let Some(tx) = display { let _ = tx.send(None); }
         static BLANK: [u32; 640 * 448] = [0xff000000; 640 * 448];
         psx::publish_frame(&s.frames, &s.render, &BLANK, 640, 448, scratch, 4. / 3.);
         return;
     }
+    if let Some(tx) = display {
+        if let Some(picture) = core.framebuffer_shared().filter(|_| core.gpu_active()) {
+            if tx.send(Some(picture)).is_ok() { return; }
+        } else {
+            // Complete the last shared scanout before switching to local pixels.
+            let _ = tx.send(None);
+        }
+    }
     let (frame, w, h) = core.framebuffer();
     if w > 0 && h > 0 {
-        if !(w*h >= 1<<20 && upload.is_some_and(|u|u.publish(s,frame,w,h))) {
-            psx::publish_frame(&s.frames, &s.render, frame, w, h, scratch, 4. / 3.);
-        }
+        psx::publish_frame(&s.frames, &s.render, frame, w, h, scratch, 4. / 3.);
         s.hardware.store(core.gpu_active(), Relaxed);
         s.loaded.store(true, Relaxed);
     }
@@ -521,6 +706,96 @@ fn present(core: &Ps2, s: &Shared, scratch: &mut Vec<u8>, upload: Option<&mut Di
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ps2_card_flush_retries_failed_writes_and_preserves_media_on_state_load() {
+        let saves = std::env::temp_dir().join(format!("ps2-slot-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut core = Ps2::new();
+        core.insert_card(0, Card::formatted(Timestamp::default()));
+        let state = core.save_state();
+        let card = &mut core.iop.as_real().unwrap().hw.sio2.cards[0].as_mut().unwrap().card;
+        card.write_page(256, &[0x31;512]).unwrap();
+        core.load_state(&state).unwrap();
+        assert!(flush(&mut core, &saves).is_err());
+        std::fs::create_dir(&saves).unwrap();
+        flush(&mut core, &saves).unwrap();
+        let path = saves.join("slot1.ps2");
+        let card = Card::load(&path).unwrap();
+        let mut page = [0;528];
+        card.read_page(256, &mut page).unwrap();
+        assert_eq!(&page[..512], &[0x31;512]);
+        assert!(card.ecc_ok(256));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(saves).unwrap();
+    }
+
+    #[test]
+    fn ps2_startup_handles_short_bursts_without_catchup_frames() {
+        let start = Instant::now();
+        let period = Duration::from_secs_f64(1. / 59.94);
+        let at = boot_target(None, start, period);
+        assert_eq!(at - start, period * BOOT_FIELDS as u32);
+        assert_eq!(boot_target(Some(at), start + Duration::from_millis(79), period), at);
+        let late = at + period * 2;
+        assert_eq!(boot_target(Some(at), late, period), late);
+    }
+
+    #[test]
+    fn ps2_audio_preserves_pitch_and_steady_packets() {
+        let mut packet = Vec::new();
+        let samples: Vec<i16> = (0..800).flat_map(|i| {
+            let v = ((i % 80) * 400) as i16;
+            [v, -v]
+        }).collect();
+        audio_packet(&samples, 2250, &mut packet);
+        assert!(packet.iter().flat_map(|&(l,r)| [l,r]).eq(samples.iter().copied()));
+        audio_packet(&samples, 1690, &mut packet);
+        assert!(packet.len() > 800);
+        for (i,&(l,r)) in packet.iter().enumerate() {
+            assert_eq!(l, samples[(i%80)*2]);
+            assert_eq!(r, -l);
+        }
+        audio_packet(&[], 0, &mut packet);
+        assert!(packet.is_empty());
+    }
+
+    #[test]
+    fn ps2_audio_handles_sustained_slow_fields_with_continuous_stereo() {
+        let samples: Vec<i16> = (0..800).flat_map(|i| {
+            let v = ((i % 80) * 400) as i16;
+            [v, -v]
+        }).collect();
+        let mut fill = AUDIO_PREFILL;
+        let mut packet = Vec::new();
+        for ms in [28, 33, 40, 43, 36, 39, 32, 27, 38].into_iter().cycle().take(360) {
+            assert!(fill >= ms * 48 + 96);
+            fill -= ms * 48;
+            audio_packet(&samples, fill, &mut packet);
+            assert!(packet.len() >= 800);
+            for (i,&(l,r)) in packet.iter().enumerate() {
+                assert_eq!(l, samples[(i%80)*2]);
+                assert_eq!(r, -l);
+            }
+            fill += packet.len();
+            assert!(fill <= 4096);
+        }
+    }
+
+    #[test]
+    fn ps2_audio_covers_variable_field_times_without_unbounded_latency() {
+        let mut packet = Vec::new();
+        let mut fill = AUDIO_PREFILL;
+        for ms in [17,21,26,23,30,17,18,16,24,20].into_iter().cycle().take(400) {
+            assert!(fill >= ms * 48);
+            fill -= ms * 48;
+            audio_packet(&[0; 1600], fill, &mut packet);
+            fill += packet.len();
+            assert!(fill < 4096);
+        }
+    }
+
 
     #[test]
     #[ignore = "requires a GPU"]
@@ -641,7 +916,10 @@ mod tests {
             let mut pixels = Vec::new();
             let mut peak = 0;
             let mut visible = false;
-            let fields = if selection.is_empty() { 720 } else { 6 };
+            // The firmware logo alone must never pass the game boot check.
+            let fields = if selection.is_empty() { 720 + 720 } else { 6 };
+            let mut first_game_frame = None;
+            let mut game_advanced = false;
             let mut switched = None;
             let mut logo_peak = 0;
             let mut logo_fields = 0;
@@ -672,15 +950,26 @@ mod tests {
                     let frame = shared.frames.lock().unwrap();
                     assert!(frame.rgba.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]));
                 }
+                let start = Instant::now();
                 if handoff(&mut core, selection, 0, &game, &dir).unwrap() {
+                    println!("AES PS2 disc handoff {:?}", start.elapsed());
                     assert!(switched.replace(index).is_none());
                     assert!(core.gpu_active());
                     // The next game field restores the requested scale.
                 }
-                if switched.is_some_and(|at| index >= at + 20) { break; }
                 if index % 10 == 9 {
                     let frame = shared.frames.lock().unwrap();
-                    visible |= frame.rgba.chunks_exact(4).filter(|p| p[0] > 64).take(100).count() == 100;
+                    let lit = frame.rgba.chunks_exact(4)
+                        .filter(|p| p[..3].iter().any(|&v| v > 64)).take(100).count() == 100;
+                    if let Some(at) = switched {
+                        if index >= at + 20 && lit {
+                            let first = first_game_frame.get_or_insert_with(|| frame.rgba.to_vec());
+                            game_advanced |= first.as_slice() != &frame.rgba[..];
+                        }
+                        if game_advanced && index >= at + 300 { break; }
+                    } else {
+                        visible |= lit;
+                    }
                 }
             }
             if selection.is_empty() {
@@ -692,6 +981,8 @@ mod tests {
                     assert!(logo_lit > 0 && logo_peak > 32);
                 }
                 assert!(visible, "Auto BIOS boot stayed black");
+                assert!(game_advanced, "No changing game picture after Auto handoff: {}", core.debug_report());
+                assert!(!core.debug_report().contains("kernel: HALTED"), "{}", core.debug_report());
                 assert!(peak > 32, "Auto BIOS startup was silent");
             }
             assert!(shared.loaded.load(Relaxed));
