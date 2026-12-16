@@ -840,6 +840,23 @@ impl Gamepad {
         self.digital() | if pause { super::arcade_controls::PAUSE } else { 0 }
     }
 
+    pub(super) fn dualshock_buttons(&self) -> u16 {
+        let mut buttons = self.digital();
+        if let Some(g) = &self.gilrs {
+            for (id, pad) in g.gamepads() {
+                for (key, ordinal, bit) in [
+                    (gilrs::Button::LeftThumb, 10, aruanps2::pad::BTN_L3),
+                    (gilrs::Button::RightThumb, 11, aruanps2::pad::BTN_R3),
+                ] {
+                    if pad.is_pressed(key) || self.unknown.contains(&(usize::from(id), ordinal)) {
+                        buttons |= bit;
+                    }
+                }
+            }
+        }
+        buttons
+    }
+
     pub fn digital(&self) -> u16 {
         self.collect(false)
     }

@@ -528,6 +528,9 @@ pub struct Emulation {
     /// Japanese, English, German, French, Spanish, Italian (overrides
     /// both). Applied at launch.
     pub dc_language: u8,
+    /// Zero follows the system language. Values 1 through 7 select a PS2 language.
+    #[serde(default)]
+    pub ps2_language: u8,
     /// Same for the SNES section — `Emulators/SNES/Libretro`.
     pub selected_snes_core: String,
     /// Same for the GBA section — `Emulators/GBA/Libretro`.
@@ -706,6 +709,8 @@ pub struct RenderOpts {
     /// Auto (the default), 1..=4 fixed (the Rendering panel and the Saturn
     /// "Internal Resolution" context menu).
     pub saturn_upscale: u8,
+    /// PS2 GS scale, 0 for automatic or 1 through 4 for fixed.
+    pub ps2_upscale: u8,
     /// PSP GPU resolution, 0 for automatic or 1 through 4 for fixed.
     pub psp_upscale: u8,
     /// Bilinear filtering for PSP sprites and pretransformed 2D textures.
@@ -752,6 +757,7 @@ impl Default for RenderOpts {
             dc_smooth: false,
             arcade_smooth: false,
             saturn_upscale: 0,
+            ps2_upscale: 0,
             psp_upscale: 0,
             psp_smooth_2d: false,
             saturn_smooth: false,
@@ -792,6 +798,7 @@ impl Default for Emulation {
             dc_real_bios: false,
             saturn_real_bios: false,
             dc_language: 0,
+            ps2_language: 0,
             selected_snes_core: String::new(),
             selected_gba_core: String::new(),
             selected_psp_core: String::new(),

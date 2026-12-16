@@ -649,6 +649,11 @@ impl CaptureShader {
         self.queue.submit([enc.finish()]);
     }
 
+    #[cfg(test)]
+    pub(super) fn test_display_texture(&self) -> &wgpu::Texture {
+        &self.frame.as_ref().unwrap()._tex
+    }
+
     /// A paint callback drawing `dest` through the named shader, or
     /// `None` (caller falls back to `painter.image`) when the shader
     /// name is empty/unknown or its pipeline failed to build.

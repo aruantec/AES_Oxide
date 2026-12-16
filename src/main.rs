@@ -2038,6 +2038,7 @@ impl AesRustApp {
         let have_light_font = defs.font_data.contains_key("segoe-light");
         cc.egui_ctx.set_fonts(defs);
         boot_mark("fonts loaded");
+        emulation::prepare_ps2(&settings.emulation);
         let mut transport = transport::Transport::new();
         transport.cover_layout = settings.carousel.layout_mode.min(2);
         transport.repeat = match settings.audio.repeat_mode {

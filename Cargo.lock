@@ -153,6 +153,7 @@ dependencies = [
  "aruangen",
  "aruannex",
  "aruannex-snap",
+ "aruanps2",
  "aruanpsp",
  "aruanpsx",
  "bytemuck",
@@ -190,6 +191,7 @@ dependencies = [
  "skrifa 0.48.0",
  "smithay",
  "symphonia",
+ "sys-locale",
  "tiny-skia",
  "ureq",
  "wayland-backend",
@@ -519,6 +521,40 @@ version = "0.1.0"
 source = "git+https://github.com/aruantec/AES_NEX?branch=main#a99a30ea2f2c07fe7eca42286380b25b8adce2b7"
 dependencies = [
  "aruannex-snap",
+]
+
+[[package]]
+name = "aruanps2"
+version = "0.1.0"
+dependencies = [
+ "aruan-snap",
+ "aruanps2-ee",
+ "aruanps2-iop",
+ "aruanps2-vu",
+ "dynasmrt",
+ "wgpu",
+]
+
+[[package]]
+name = "aruanps2-ee"
+version = "0.1.0"
+dependencies = [
+ "aruan-snap",
+ "aruanps2-vu",
+]
+
+[[package]]
+name = "aruanps2-iop"
+version = "0.1.0"
+dependencies = [
+ "aruan-snap",
+]
+
+[[package]]
+name = "aruanps2-vu"
+version = "0.1.0"
+dependencies = [
+ "aruan-snap",
 ]
 
 [[package]]

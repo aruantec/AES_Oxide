@@ -17,6 +17,15 @@ pub mod dc;
 pub mod n64;
 pub mod nes;
 pub mod gba;
+mod ps2;
+
+pub(crate) fn prepare_ps2(cfg: &crate::settings::Emulation) {
+    if cfg.games.get(PS2_SECTION).is_some_and(|games| !games.is_empty())
+        && cfg.default_handlers.get(PS2_SECTION).is_none_or(|id| id == ARUANPS2_HANDLER)
+    {
+        ps2::prepare_renderer();
+    }
+}
 mod psp;
 pub mod genesis;
 pub mod n3ds;
@@ -89,6 +98,7 @@ const DUCKSTATION_HANDLER: &str = "duckstation";
 /// card's path box holds a BIOS path instead.
 const ARUANPSX_HANDLER: &str = "aruanpsx";
 const PS2_SECTION: &str = "PS2";
+const ARUANPS2_HANDLER: &str = "aruanps2";
 const PCSX2_HANDLER: &str = "pcsx2";
 const GCN_SECTION: &str = "GCN";
 const WII_SECTION: &str = "WII";
@@ -347,7 +357,6 @@ fn fallback_handler(key: &str) -> Option<&'static str> {
         XBOX_SECTION => XEMU_HANDLER,
         PS3_SECTION => RPCS3_HANDLER,
         PS4_SECTION => SHADPS4_HANDLER,
-        PS2_SECTION => PCSX2_HANDLER,
         GCN_SECTION | WII_SECTION => DOLPHIN_HANDLER,
         WIIU_SECTION => CEMU_HANDLER,
         SWITCH_SECTION => EDEN_HANDLER,
@@ -388,6 +397,7 @@ fn is_builtin_handler(handler: &str) -> bool {
     handler == ARUANPSX_HANDLER
         || handler == ARUANCPSX_HANDLER
         || handler == ARUANARCADE_HANDLER
+        || handler == ARUANPS2_HANDLER
         || handler == ARUANPSP_HANDLER
         || handler == ARUANNEX_HANDLER
         || handler == ARUANGEN_HANDLER
@@ -401,6 +411,7 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
         FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
         ARCADE_SECTION => Some((ARUANARCADE_HANDLER, "AruanArcade")),
+        PS2_SECTION => Some((ARUANPS2_HANDLER, "AruanPS2 (experimental)")),
         PSP_SECTION => Some((ARUANPSP_HANDLER, "AruanPSP (experimental)")),
         NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION | THREE_DS_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
         GENESIS_SECTION | SEGA32X_SECTION | SEGA_CD_SECTION | DC_SECTION | SATURN_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
@@ -488,6 +499,7 @@ state_slots!(n64::Session);
 state_slots!(n3ds::Session);
 state_slots!(dc::Session);
 state_slots!(saturn::Session);
+state_slots!(ps2::Session);
 state_slots!(psp::Session);
 
 /// A running session â€” an external emulator process captured via
@@ -501,6 +513,7 @@ pub enum Session {
     Nes(nes::Session),
     Snes(snes::Session),
     Gba(gba::Session),
+    Ps2(ps2::Session),
     Psp(psp::Session),
     Md(genesis::Session),
     N3ds(n3ds::Session),
@@ -519,6 +532,7 @@ impl Session {
             Self::N64(s) => &s.game,
             Self::Snes(s) => &s.game,
             Self::Gba(s) => &s.game,
+            Self::Ps2(s) => &s.game,
             Self::Psp(s) => &s.game,
             Self::Md(s) => &s.game,
             Self::N3ds(s) => &s.game,
@@ -536,6 +550,7 @@ impl Session {
             Self::N64(s) => s.status(),
             Self::Snes(s) => s.status(),
             Self::Gba(s) => s.status(),
+            Self::Ps2(s) => s.status(),
             Self::Psp(s) => s.status(),
             Self::Md(s) => s.status(),
             Self::N3ds(s) => s.status(),
@@ -553,6 +568,7 @@ impl Session {
             Self::N64(s) => s.frames(),
             Self::Snes(s) => s.frames(),
             Self::Gba(s) => s.frames(),
+            Self::Ps2(s) => s.frames(),
             Self::Psp(s) => s.frames(),
             Self::Md(s) => s.frames(),
             Self::N3ds(s) => s.frames(),
@@ -570,6 +586,7 @@ impl Session {
             Self::N64(s) => s.gpu_state(),
             Self::Snes(s) => s.gpu_state(),
             Self::Gba(s) => s.gpu_state(),
+            Self::Ps2(s) => s.gpu_state(),
             Self::Psp(s) => s.gpu_state(),
             Self::Md(s) => s.gpu_state(),
             Self::N3ds(s) => s.gpu_state(),
@@ -587,6 +604,7 @@ impl Session {
             Self::N64(s) => s.render(),
             Self::Snes(s) => s.render(),
             Self::Gba(s) => s.render(),
+            Self::Ps2(s) => s.render(),
             Self::Psp(s) => s.render(),
             Self::Md(s) => s.render(),
             Self::N3ds(s) => s.render(),
@@ -604,6 +622,7 @@ impl Session {
             Self::N64(s) => s.stop(),
             Self::Snes(s) => s.stop(),
             Self::Gba(s) => s.stop(),
+            Self::Ps2(s) => s.stop(),
             Self::Psp(s) => s.stop(),
             Self::Md(s) => s.stop(),
             Self::N3ds(s) => s.stop(),
@@ -621,6 +640,7 @@ impl Session {
             Self::N64(s) => s.set_paused(on),
             Self::Snes(s) => s.set_paused(on),
             Self::Gba(s) => s.set_paused(on),
+            Self::Ps2(s) => s.set_paused(on),
             Self::Psp(s) => s.set_paused(on),
             Self::Md(s) => s.set_paused(on),
             Self::N3ds(s) => s.set_paused(on),
@@ -638,6 +658,7 @@ impl Session {
             Self::N64(s) => s.is_paused(),
             Self::Snes(s) => s.is_paused(),
             Self::Gba(s) => s.is_paused(),
+            Self::Ps2(s) => s.is_paused(),
             Self::Psp(s) => s.is_paused(),
             Self::Md(s) => s.is_paused(),
             Self::N3ds(s) => s.is_paused(),
@@ -658,6 +679,7 @@ impl Session {
             Self::Psx(s) => Some((if s.namco { "AruanArcade" } else { "AruanPSX" }, s.hw_active())),
             Self::Cps(s) => Some((if s.native_arcade { "AruanArcade" } else { "AruanCPSX" }, false)),
             Self::N3ds(s) => Some(("AruanNEX", s.gpu_active())),
+            Self::Ps2(s) => Some(("AruanPS2", s.gpu_active())),
             Self::Psp(s) => Some(("AruanPSP", s.gpu_active())),
             Self::N64(s) => Some(("AruanNEX", s.gpu_active())),
             Self::Nes(_) | Self::Snes(_) | Self::Gba(_) => Some(("AruanNEX", false)),
@@ -670,7 +692,7 @@ impl Session {
     pub fn embedded(&self) -> bool {
         match self {
             Self::External(s) => s.embedded(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Psp(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => true,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Ps2(_) | Self::Psp(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => true,
         }
     }
 
@@ -679,6 +701,7 @@ impl Session {
     pub fn load_error(&self) -> Option<String> {
         match self {
             Self::N64(s) => s.load_error(),
+            Self::Ps2(s) => s.load_error(),
             Self::Psp(s) => s.load_error(),
             Self::N3ds(s) => s.load_error(),
             Self::Dc(s) => s.load_error(),
@@ -693,6 +716,7 @@ impl Session {
     fn game_loaded(&self) -> bool {
         match self {
             Self::N64(s) => s.loaded(),
+            Self::Ps2(s) => s.loaded(),
             Self::Psp(s) => s.loaded(),
             Self::N3ds(s) => s.loaded(),
             Self::Dc(s) => s.loaded(),
@@ -710,6 +734,7 @@ impl Session {
             Self::N64(s) => s.finished(),
             Self::Snes(s) => s.finished(),
             Self::Gba(s) => s.finished(),
+            Self::Ps2(s) => s.finished(),
             Self::Psp(s) => s.finished(),
             Self::Md(s) => s.finished(),
             Self::N3ds(s) => s.finished(),
@@ -723,7 +748,7 @@ impl Session {
     pub fn external(&self) -> Option<&xenia::Session> {
         match self {
             Self::External(s) => Some(s),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Psp(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => None,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Ps2(_) | Self::Psp(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => None,
         }
     }
 
@@ -741,6 +766,7 @@ impl Session {
             Self::N3ds(s) => Some(s),
             Self::Dc(s) => Some(s),
             Self::Sat(s) => Some(s),
+            Self::Ps2(s) => Some(s),
             Self::Psp(s) => Some(s),
             Self::External(_) => None,
         }
@@ -802,7 +828,7 @@ impl Session {
     pub fn send_activation(&self) -> usize {
         match self {
             Self::External(s) => s.send_activation(),
-            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Psp(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => 0,
+            Self::Psx(_) | Self::Cps(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Ps2(_) | Self::Psp(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => 0,
         }
     }
 }
@@ -830,7 +856,7 @@ fn section_patterns(key: &str) -> &'static [&'static str] {
         "WIIU" => &["wud", "wux", "wua", "rpx"],
         "SWITCH" => &["xci", "nsp", "nsz", "nca"],
         "PSX" => &["cue", "bin", "img", "iso", "chd", "pbp", "m3u"],
-        "PS2" => &["iso", "bin", "img", "mdf", "nrg", "chd"],
+        "PS2" => &["iso", "cue", "bin", "img", "mdf", "nrg", "chd"],
         "PS3" => &["iso", "pkg", "ps3"],
         "PS4" => &["pkg"],
         "ARCADE" => &["chd", "zip", "7z"],
@@ -1287,8 +1313,9 @@ pub struct EmuView {
     /// of every frame. A single-slot cache thrashed between expanded
     /// RetroArch cards (each frame: key mismatch â†’ filesystem scan).
     cores_hint: HashMap<String, (std::time::Instant, Vec<libretro::CoreInfo>)>,
-    /// The PSX BIOS selector's choices (label, value), rescanned every
+    /// The PS2 and PSX BIOS choices (label, value), rescanned every
     /// ~1.5 s â€” folder scans per frame would stall the settings card.
+    ps2_bios_hint: Option<(std::time::Instant, Vec<(String, String)>)>,
     bios_hint: Option<(std::time::Instant, Vec<(String, String)>)>,
     /// Whether the 32X boot ROMs are in their folder (the AruanGEN 32X
     /// row's "Real BIOS" choice), re-checked every ~1.5 s.
@@ -1539,6 +1566,7 @@ impl EmuView {
             dl_msg: HashMap::new(),
             installed_hint: HashMap::new(),
             cores_hint: HashMap::new(),
+            ps2_bios_hint: None,
             bios_hint: None,
             mars_bios_hint: None,
             dc_bios_hint: None,
@@ -1718,7 +1746,7 @@ impl EmuView {
     /// has no window to tunnel into (its pad reads egui key state
     /// directly), so the flag only ever clears there.
     pub fn toggle_input_tunnel(&mut self) {
-        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::Psp(_) | Session::Md(_) | Session::N3ds(_) | Session::N64(_) | Session::Dc(_) | Session::Sat(_))) {
+        if matches!(self.session, Some(Session::Psx(_) | Session::Cps(_) | Session::Nes(_) | Session::Snes(_) | Session::Gba(_) | Session::Ps2(_) | Session::Psp(_) | Session::Md(_) | Session::N3ds(_) | Session::N64(_) | Session::Dc(_) | Session::Sat(_))) {
             self.input_tun = false;
             return;
         }
@@ -2035,7 +2063,7 @@ impl EmuView {
                     EDEN_HANDLER => emu_dl::eden_exe(),
                     RETROARCH_HANDLER => emu_dl::retroarch_exe(),
                     // Built-in cores â€” there's no executable at all.
-                    ARUANPSX_HANDLER | ARUANCPSX_HANDLER | ARUANNEX_HANDLER | ARUANGEN_HANDLER | ARUANPSP_HANDLER => None,
+                    ARUANPSX_HANDLER | ARUANCPSX_HANDLER | ARUANNEX_HANDLER | ARUANGEN_HANDLER | ARUANPS2_HANDLER | ARUANPSP_HANDLER => None,
                     _ => None,
                 }
             };
@@ -2074,8 +2102,11 @@ impl EmuView {
         // Embedded AruanCPSX / AruanNEX / AruanGEN â€” no exe, no firmware.
         // Unpinned (the section's fallback default), a game the core
         // can't run goes to RetroArch.
-        if matches!(handler.as_deref(), Some(ARUANCPSX_HANDLER | ARUANARCADE_HANDLER | ARUANNEX_HANDLER | ARUANGEN_HANDLER | ARUANPSP_HANDLER)) {
+        if matches!(handler.as_deref(), Some(ARUANCPSX_HANDLER | ARUANARCADE_HANDLER | ARUANNEX_HANDLER | ARUANGEN_HANDLER | ARUANPS2_HANDLER | ARUANPSP_HANDLER)) {
             let arcade = handler.as_deref() == Some(ARUANARCADE_HANDLER);
+            let ps2 = handler.as_deref() == Some(ARUANPS2_HANDLER);
+            let ps2_language = cfg.ps2_language;
+            let ps2_bios = cfg.emulators.get(ARUANPS2_HANDLER).cloned();
             let portable = handler.as_deref() == Some(ARUANPSP_HANDLER);
             let nes = handler.as_deref() == Some(ARUANNEX_HANDLER);
             let md = handler.as_deref() == Some(ARUANGEN_HANDLER);
@@ -2100,11 +2131,11 @@ impl EmuView {
                 .loaded_key
                 .as_deref()
                 .is_some_and(|k| cfg.default_handlers.contains_key(k));
-            if !pinned && !portable && !arcade {
+            if !pinned && !ps2 && !portable && !arcade {
                 self.embedded_fallback = Some(game.to_path_buf());
                 self.embedded_fallback_to = external_fallback(self.loaded_key.as_deref());
             }
-            let display = if portable && std::env::var("AES_DIRECT_GPU").as_deref() != Ok("0") {
+            let display = if (portable || ps2) && std::env::var("AES_DIRECT_GPU").as_deref() != Ok("0") {
                 self.cap_shader.as_ref().map(cap_shader::CaptureShader::display_device)
             } else {
                 None
@@ -2146,6 +2177,8 @@ impl EmuView {
                             ArcadeSet::Namco(roms) => psx::Session::start_namco(&g, roms).map(Session::Psx),
                             ArcadeSet::Ssv(roms) => cps::Session::start_ssv(&g, roms).map(Session::Cps),
                         })
+                } else if ps2 {
+                    ps2::Session::start(&g, ps2_bios, ps2_language, display).map(Session::Ps2)
                 } else if portable {
                     psp::Session::start(&g, display).map(Session::Psp)
                 } else if sega_saturn {
@@ -2177,7 +2210,7 @@ impl EmuView {
             // The N64 / 3DS / Dreamcast sessions return at once (their
             // workers load the game): no launch text flashing over the
             // carousel.
-            self.notice = (!portable && !n64 && !n3ds && !dreamcast && !sega_saturn).then(|| {
+            self.notice = (!ps2 && !portable && !n64 && !n3ds && !dreamcast && !sega_saturn).then(|| {
                 if md {
                     "Preparing AruanGENâ€¦"
                 } else if nes {
@@ -2513,6 +2546,9 @@ pub fn view(
                 // scale/texture filter flow to the worker before its
                 // first frame. Without a wgpu backend the scale
                 // stays 1x (the hw path can't present otherwise).
+                if let Session::Ps2(ps) = &s {
+                    ps.set_upscale(emu.render.ps2_upscale);
+                }
                 if let Session::Psx(px) = &s {
                     px.set_hw_scale(
                         if emu.cap_shader.is_some() {
@@ -2930,6 +2966,21 @@ pub fn view(
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
+    } else if let Some(Session::Ps2(ps)) = emu.session.as_mut() {
+        if let Some(n) = ps.gamepad.pump() {
+            emu.pad_note = Some((n, std::time::Instant::now()));
+        }
+        if interactive && cap_a > 0.5 {
+            state_keys(ui, &*ps, &mut emu.pad_note);
+            if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+                ps.request_dump();
+            }
+            let (left, right) = ps.gamepad.sticks();
+            ps.pad(pad_keys(ui).0 | ps.gamepad.dualshock_buttons(), left, right);
+            consume_pad_keys(ui);
+        } else {
+            ps.pad(0, [0.; 2], [0.; 2]);
+        }
     } else if let Some(Session::Psp(ps)) = emu.session.as_mut() {
         if let Some(n) = ps.gamepad.pump() {
             emu.pad_note = Some((n, std::time::Instant::now()));
@@ -3067,6 +3118,21 @@ pub fn view(
                         }
                     }
                     ui.label(RichText::new("Smooth Edges replaces the display shader while active.").weak());
+                });
+            }
+            if let Some(Session::Ps2(ps)) = emu.session.as_ref() {
+                ui.menu_button("Internal Resolution", |ui| {
+                    let auto = format!("Auto (now {}x)", ps.active_upscale());
+                    for (scale, label) in dc_upscale_choices(&auto) {
+                        if ui.add_enabled(scale <= 1 || ps.gpu_active(),
+                            egui::Button::selectable(emu.render.ps2_upscale == scale, label)).clicked()
+                        {
+                            emu.render.ps2_upscale = scale;
+                            emu.render_dirty = true;
+                            ps.set_upscale(scale);
+                            ui.close();
+                        }
+                    }
                 });
             }
             if let Some(Session::Psp(ps)) = emu.session.as_ref() {
@@ -6642,6 +6708,12 @@ fn draw_session(
     // Centered status â€” the launch gate while resolving, failure/
     // exit notices; nothing overlays a live capture.
     let msg = if preparing.is_some() { None } else { match &status {
+        xenia::Status::Resolving if matches!(session, Session::Ps2(_))
+            && aruanps2::gs::gpu::warming() =>
+        {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            Some(format!("Preparing PS2 graphics for {game_name}..."))
+        }
         xenia::Status::Resolving => Some(format!("Launching {game_name}â€¦")),
         xenia::Status::Failed(e) => Some(format!("Capture failed: {e}")),
         xenia::Status::Exited => Some("Emulator exited".into()),
@@ -7549,10 +7621,8 @@ pub fn settings_tab(
                         Pos2::new(inner.min.x + m, ry + 32.0 * s),
                         Vec2::new(inner.width() - m * 2.0, 26.0 * s),
                     );
-                    // Only AruanPSX needs a firmware file; AruanCPSX and
-                    // AruanNEX run games as-is, so their rows explain the
-                    // RetroArch fallback instead of a path box.
-                    let firmware = ehandler == ARUANPSX_HANDLER;
+                    let ps2_bios = ehandler == ARUANPS2_HANDLER;
+                    let firmware = ps2_bios || ehandler == ARUANPSX_HANDLER;
                     // AruanGEN's 32X runs without a BIOS; Sega's boot
                     // ROMs are an optional choice on its row.
                     let mars_bios = ehandler == ARUANGEN_HANDLER && key == SEGA32X_SECTION;
@@ -7667,7 +7737,7 @@ pub fn settings_tab(
                         painter.text(
                             Pos2::new(bbox.max.x - 10.0 * s, bbox.center().y),
                             Align2::RIGHT_CENTER,
-                            "â–¾",
+                            "\u{25be}",
                             font14.clone(),
                             Color32::from_gray(170).gamma_multiply(t),
                         );
@@ -7716,30 +7786,88 @@ pub fn settings_tab(
                             painter.text(
                                 Pos2::new(lbox.max.x - 10.0 * s, lbox.center().y),
                                 Align2::RIGHT_CENTER,
-                                "â–¾",
+                                "\u{25be}",
                                 font14.clone(),
                                 Color32::from_gray(170).gamma_multiply(t),
                             );
                         }
                     } else if firmware {
-                        // BIOS selector: the built-in AES-PSX (default) and
-                        // every dump found in the BIOS folders.
-                        if emu.bios_hint.as_ref().map_or(true, |(at, _)| at.elapsed() > std::time::Duration::from_millis(1500)) {
-                            emu.bios_hint = Some((std::time::Instant::now(), psx::bios_choices(cfg)));
+                        let paint_choice = |ebox: Rect, response: &egui::Response, open: bool, label: String| {
+                            let fill = if response.hovered() || open { Color32::from_rgb(0x34, 0x34, 0x34) } else { Color32::from_rgb(0x2B, 0x2B, 0x2B) };
+                            painter.rect_filled(ebox, CornerRadius::same(4), fill.gamma_multiply(0.55 * t));
+                            painter.rect_stroke(
+                                ebox,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, Color32::from_gray(if response.hovered() { 125 } else { 85 }).gamma_multiply(t)),
+                                egui::StrokeKind::Inside,
+                            );
+                            let mut text_rect = ebox.shrink2(Vec2::new(10.0 * s, 0.0));
+                            text_rect.max.x -= 14.0 * s;
+                            painter.with_clip_rect(text_rect).text(
+                                Pos2::new(text_rect.min.x, ebox.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                font14.clone(),
+                                Color32::from_gray(225).gamma_multiply(t),
+                            );
+                            painter.text(
+                                Pos2::new(ebox.max.x - 10.0 * s, ebox.center().y),
+                                Align2::RIGHT_CENTER,
+                                "\u{25be}",
+                                font14.clone(),
+                                Color32::from_gray(170).gamma_multiply(t),
+                            );
+                        };
+                        let ebox = if ps2_bios {
+                            let split = ebox.min.x + ebox.width() * 0.57;
+                            let lang = Rect::from_min_max(Pos2::new(split + 4.0 * s, ebox.min.y), ebox.max);
+                            let mut ui = cui.new_child(UiBuilder::new().max_rect(lang).layout(Layout::left_to_right(Align::Center)));
+                            ui.set_opacity(t);
+                            let os = ps2::system_preferences().language() as usize;
+                            let label = |i: usize| if i == 0 {
+                                format!("System ({})", ps2::LANGUAGES[os])
+                            } else {
+                                ps2::LANGUAGES[i].to_owned()
+                            };
+                            let selected = (cfg.ps2_language as usize).min(7);
+                            let response = ui.interact(lang, ui.scope_id().with("ps2-language"), Sense::click());
+                            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+                            egui::Popup::menu(&response).width(lang.width()).show(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for i in 0..ps2::LANGUAGES.len() {
+                                    if ui.selectable_label(selected == i, RichText::new(label(i)).font(font14.clone())).clicked() {
+                                        cfg.ps2_language = i as u8;
+                                        emu.settings_dirty = true;
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            paint_choice(lang, &response, open, label(selected));
+                            response.on_hover_text("PS2 system language at next launch. Unsupported system languages use English.");
+                            Rect::from_min_max(ebox.min, Pos2::new(split - 4.0 * s, ebox.max.y))
+                        } else { ebox };
+                        let cache = if ps2_bios { &mut emu.ps2_bios_hint } else { &mut emu.bios_hint };
+                        if cache.as_ref().map_or(true, |(at, _)| at.elapsed() > std::time::Duration::from_millis(1500)) {
+                            let list = if ps2_bios { ps2::bios_choices() } else { psx::bios_choices(cfg) };
+                            *cache = Some((std::time::Instant::now(), list));
                         }
-                        let choices = emu.bios_hint.as_ref().map(|(_, c)| c.clone()).unwrap_or_default();
-                        let current = match psx::resolve_bios(cfg) {
-                            psx::Bios::Builtin => psx::BUILTIN_BIOS.to_string(),
-                            psx::Bios::File(p) => p.to_string_lossy().into_owned(),
+                        let choices = &cache.as_ref().unwrap().1;
+                        let current = if ps2_bios {
+                            cfg.emulators.get(ehandler).cloned().unwrap_or_default()
+                        } else {
+                            match psx::resolve_bios(cfg) {
+                                psx::Bios::Builtin => psx::BUILTIN_BIOS.to_string(),
+                                psx::Bios::File(p) => p.to_string_lossy().into_owned(),
+                            }
                         };
                         let label = choices
                             .iter()
                             .find(|(_, v)| v.eq_ignore_ascii_case(&current))
                             .map(|(l, _)| l.clone())
-                            .unwrap_or_else(|| aruanbx::psx::NAME.to_string());
+                            .unwrap_or_else(|| if ps2_bios { "Missing BIOS".into() } else { aruanbx::psx::NAME.to_string() });
                         let mut bui = cui.new_child(UiBuilder::new().max_rect(ebox).layout(Layout::left_to_right(Align::Center)));
                         bui.set_opacity(t);
-                        let response = bui.interact(ebox, bui.scope_id().with("psx-bios-select"), Sense::click());
+                        let response = bui.interact(ebox, bui.scope_id().with(("bios-select", ehandler)), Sense::click());
                         let popup_id = egui::Popup::default_response_id(&response);
                         let open = egui::Popup::is_id_open(bui.ctx(), popup_id);
                         egui::Popup::menu(&response).width(ebox.width()).show(|ui| {
@@ -7747,41 +7875,23 @@ pub fn settings_tab(
                             ui.spacing_mut().item_spacing.y = 0.0;
                             egui::ScrollArea::vertical().max_height(180.0 * s).show(ui, |ui| {
                                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                for (l, v) in &choices {
+                                for (l, v) in choices {
                                     if ui
                                         .selectable_label(v.eq_ignore_ascii_case(&current), RichText::new(l).font(font14.clone()))
                                         .on_hover_text(v.as_str())
                                         .clicked()
                                     {
-                                        cfg.emulators.insert(ehandler.to_string(), v.clone());
+                                        if v.is_empty() {
+                                            cfg.emulators.remove(ehandler);
+                                        } else {
+                                            cfg.emulators.insert(ehandler.to_string(), v.clone());
+                                        }
                                         emu.settings_dirty = true;
                                     }
                                 }
                             });
                         });
-                        let fill = if response.hovered() || open { Color32::from_rgb(0x34, 0x34, 0x34) } else { Color32::from_rgb(0x2B, 0x2B, 0x2B) };
-                        painter.rect_filled(ebox, CornerRadius::same(4), fill.gamma_multiply(0.55 * t));
-                        painter.rect_stroke(
-                            ebox,
-                            CornerRadius::same(4),
-                            Stroke::new(1.0, Color32::from_gray(if response.hovered() { 125 } else { 85 }).gamma_multiply(t)),
-                            egui::StrokeKind::Inside,
-                        );
-                        let text_rect = ebox.shrink2(Vec2::new(10.0 * s, 0.0));
-                        painter.with_clip_rect(text_rect).text(
-                            Pos2::new(text_rect.min.x, ebox.center().y),
-                            Align2::LEFT_CENTER,
-                            format!("BIOS: {label}"),
-                            font14.clone(),
-                            Color32::from_gray(225).gamma_multiply(t),
-                        );
-                        painter.text(
-                            Pos2::new(ebox.max.x - 10.0 * s, ebox.center().y),
-                            Align2::RIGHT_CENTER,
-                            "â–¾",
-                            font14.clone(),
-                            Color32::from_gray(170).gamma_multiply(t),
-                        );
+                        paint_choice(ebox, &response, open, format!("BIOS: {label}"));
                     } else {
                         painter.with_clip_rect(ebox).text(
                             Pos2::new(ebox.min.x, ebox.center().y),
@@ -7838,7 +7948,20 @@ pub fn settings_tab(
                             t,
                         );
                         if browse {
-                            if let Some(file) = rfd::FileDialog::new()
+                            if ps2_bios {
+                                match ps2::browse_bios() {
+                                    Ok(Some(name)) => {
+                                        cfg.emulators.insert(ehandler.into(), name);
+                                        emu.ps2_bios_hint = None;
+                                        emu.settings_dirty = true;
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        rfd::MessageDialog::new().set_title("AruanPS2 BIOS")
+                                            .set_description(e).set_level(rfd::MessageLevel::Warning).show();
+                                    }
+                                }
+                            } else if let Some(file) = rfd::FileDialog::new()
                                 .set_title("Locate PSX BIOS")
                                 .add_filter("BIOS", &["bin", "rom", "img"])
                                 .pick_file()
@@ -7876,7 +7999,7 @@ pub fn settings_tab(
                         }
                         bx -= 12.0 * s;
                     }
-                    if ehandler == ARUANPSX_HANDLER || mars_bios || dc_bios || sat_bios {
+                    if firmware || mars_bios || dc_bios || sat_bios {
                         let w = measure(&painter, "Folder");
                         bx -= w;
                         let (fol, _) = crate::flat_button(
@@ -7890,7 +8013,9 @@ pub fn settings_tab(
                             t,
                         );
                         if fol {
-                            let dir = if dc_bios {
+                            let dir = if ps2_bios {
+                                ps2::bios_dir()
+                            } else if dc_bios {
                                 dc::bios_dir()
                             } else if sat_bios {
                                 saturn::bios_dir()
@@ -9317,6 +9442,26 @@ mod tests {
     }
 
     #[test]
+    fn ps2_launch_reports_missing_selected_bios_without_external_fallback() {
+        let mut cfg = settings::Emulation::default();
+        cfg.emulators.insert(ARUANPS2_HANDLER.into(), "missing.bin".into());
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(PS2_SECTION.into());
+        emu.launch(&cfg, Path::new("disc.iso"));
+        assert!(emu.embedded_fallback.is_none());
+        let mut session = emu.launch_rx.take().unwrap().recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap().unwrap();
+        assert!(matches!(session, Session::Ps2(_)));
+        assert!(session.states().is_some());
+        let start = std::time::Instant::now();
+        while !session.finished() {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(session.load_error().unwrap().contains("missing.bin"));
+    }
+
+    #[test]
     fn aruanarcade_launch_surfaces_native_errors_without_fallback() {
         let cfg = settings::Emulation::default();
         let mut emu = EmuView::new();
@@ -9682,6 +9827,12 @@ mod tests {
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER), "DC: AruanGEN");
         cfg.default_handlers.insert(DC_SECTION.to_string(), FLYCAST_HANDLER.to_string());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(FLYCAST_HANDLER));
+        emu.loaded_key = Some(PS2_SECTION.into());
+        cfg.emulators.insert(ARUANPS2_HANDLER.into(), "scph10000.bin".into());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANPS2_HANDLER));
+        assert_eq!(emu.setup_exe(&cfg), None);
+        cfg.default_handlers.insert(PS2_SECTION.into(), PCSX2_HANDLER.into());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(PCSX2_HANDLER));
         assert_eq!(fallback_handler(PSP_SECTION), Some(ARUANPSP_HANDLER));
         assert!(is_builtin_handler(ARUANPSP_HANDLER));
         assert_eq!(embedded_handler(PSP_SECTION).unwrap().0, ARUANPSP_HANDLER);

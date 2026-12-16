@@ -20,6 +20,7 @@ The current `main` branch includes four built-in Rust cores. Each runs inside AE
 | Core | Systems | Features |
 |---|---|---|
 | [AruanGEN](https://github.com/aruantec/AES_GEN) | Mega Drive / Genesis, 32X, Sega CD, Saturn, Dreamcast, NAOMI, Atomiswave | Boot Sega CD games without a BIOS. Add supported arcade sets to the Dreamcast library and AES detects the board. |
+| [AruanPS2](https://github.com/aruantec/AES_PS2) | PlayStation 2 (experimental) | Built-in startup or a user-supplied BIOS, controller input, save states and F9 dumps. |
 | [AruanPSP](https://github.com/aruantec/AruanPSP) | PlayStation Portable (experimental) | Built into AES. Supports selected PSP games without firmware, resolution scaling, save states and frame dumps. |
 | [AruanNEX](https://github.com/aruantec/AES_NEX) | NES, Super Nintendo, Nintendo 64, Game Boy Advance, Nintendo 3DS | Use automatic resolution scaling on N64 and 3DS. Choose how to arrange the two 3DS screens. |
 | [AruanPSX](https://github.com/aruantec/AES_PSX) | PlayStation | Start with the built-in AES-PSX BIOS or select your own dump. Choose automatic or fixed rendering resolution. |
@@ -166,6 +167,7 @@ Flycast.
 
 | Section | Core | What it needs |
 |---|---|---|
+| PS2 | AruanPS2 | Use **Folder** to open `Emulators\PS2\AruanPS2\bios`. Select a 4 MiB `.BIN` or `.ROM0` BIOS from the list or with **Browse**. Keep matching companion files alongside it. **Clear** restores **Auto**. With firmware, Auto uses the BIOS startup and disc logo sequence before switching to the native disc loader. The logo runs at native resolution to avoid edge artifacts. Gameplay resumes at the selected scale. An explicit BIOS selection keeps firmware in control and can stop at the disc check. **Built-in startup** skips the animation. **System** follows your OS language with English as the fallback. A manual language choice takes effect at the next launch. The screen menu supports 1x to 4x GPU rendering. PCSX2 remains selectable separately. |
 | PSX | AruanPSX | Nothing — it boots with **AES-PSX**, our own built-in BIOS (AruanBX), written from public hardware documentation with no Sony code. BIOS dumps (`scph*.bin`) dropped in `Emulators\PSX\AruanPSX\bios` appear in the BIOS selector on the AruanPSX row |
 | CPS1-3 | AruanCPSX | Nothing — CPS-1, CPS-2 and CPS-3 sets run as-is |
 | Arcade | AruanArcade | Add compatible Capcom, Sega, SSV, Neo Geo MVS or Namco System 12 sets. Select adds a credit. The GPU screen menu for System 12 includes internal resolution and texture filtering. The screen menu offers a Smooth Edges filter and shaders. AruanArcade reports a native error when it cannot run a set. |
@@ -284,6 +286,14 @@ emulation community. AES Oxide is my Rust and [egui](https://github.com/emilk/eg
 with Avalonia UI.
 
 ## Build
+
+Check out the embedded cores alongside the AES repository. Cargo expects these sibling folders.
+
+| Repository | Folder |
+| --- | --- |
+| [AES_PS2](https://github.com/aruantec/AES_PS2) | `../AruanPS2` |
+| [AruanPSP](https://github.com/aruantec/AruanPSP) | `../AruanPSP` |
+| [AES_Arcade](https://github.com/aruantec/AES_Arcade) | `../AruanArcade` |
 
 - Compile: `cargo build --release`
 - Binary: `target/release/AES-Oxide.exe`
