@@ -206,8 +206,8 @@ impl CoverSrc {
         if local.exists() {
             return Some(CoverSrc::File(local));
         }
-        crate::ytdlp::extract_video_id(url)
-            .map(|id| CoverSrc::Web(crate::ytdlp::thumbnail_candidates(&id)))
+        crate::youtube::extract_video_id(url)
+            .map(|id| CoverSrc::Web(crate::youtube::thumbnail_candidates(&id)))
     }
 }
 
@@ -337,7 +337,7 @@ pub fn cover_bytes(src: &CoverSrc) -> Option<Vec<u8>> {
                     std::thread::Builder::new()
                         .name("aes-thumb-candidate".into())
                         .spawn(move || {
-                            if let Some(b) = crate::ytdlp::fetch_bytes(&u, 6) {
+                            if let Some(b) = crate::youtube::fetch_bytes(&u, 6) {
                                 if image::load_from_memory(&b).is_ok() {
                                     crate::meta_cache::save_image(&u, &b);
                                     let _ = tx.send(b);
@@ -466,12 +466,9 @@ pub fn spawn_track_info(
 
 /// Throttled stream-duration backfill. Items that still lack a
 /// duration after `track_info` (new items, old cache entries) are
-/// offered here; `poll` kicks a `ytdlp::durations` batch of up to
-/// `BATCH` URLs and then idles `DELAY` before the next — one process
-/// per batch with yt-dlp pacing the player-API calls internally, so
-/// the request rate stays far below the per-item webpage scrape that
-/// got us flagged. `dur=` on play remains the fallback for anything
-/// this misses.
+/// offered here. The worker looks up one video at a time in small
+/// batches, leaving a cooldown between batches. Playback can also
+/// fill in the duration from the media URL.
 pub struct DurLoader {
     pending: std::collections::VecDeque<PathBuf>,
     /// Once-per-session marker — a URL that failed to yield a
@@ -531,7 +528,7 @@ impl DurLoader {
             std::thread::Builder::new()
                 .name("aes-dur-batch".into())
                 .spawn(move || {
-                    let _ = tx.send(crate::ytdlp::durations(&batch));
+                    let _ = tx.send(crate::youtube::durations(&batch));
                 })
                 .expect("dur batch thread");
             self.rx = Some(rx);
@@ -584,7 +581,7 @@ fn read_track_info(path: &Path, album_title: &str) -> TrackInfo {
     if is_url(path) {
         let url = path.to_string_lossy().into_owned();
         let mut t = TrackInfo {
-            title: crate::ytdlp::extract_video_id(&url).unwrap_or_else(|| url.clone()),
+            title: crate::youtube::extract_video_id(&url).unwrap_or_else(|| url.clone()),
             artist: String::new(),
             album: album_title.to_string(),
             number: None,
@@ -606,19 +603,12 @@ fn read_track_info(path: &Path, album_title: &str) -> TrackInfo {
             t.duration = c.duration;
             return t;
         }
-        if let Some(m) = crate::ytdlp::online_metadata(&url) {
+        if let Some(m) = crate::youtube::online_metadata(&url) {
             if !m.title.is_empty() {
                 t.title = m.title;
             }
             t.artist = m.author;
             t.cover_url = m.thumb;
-            // oEmbed (and the og: fallback) carry no duration — the
-            // yt-dlp branch's own value wins when present. No
-            // watch-page scrape: per-item page fetches tripped
-            // YouTube's bot/rate defenses (regression — resolved
-            // streams stopped being served). Duration arrives via
-            // the resolved stream's `dur=` param instead (Lacrima's
-            // persist-on-play model).
             t.duration = m.duration;
             if !t.title.is_empty() || !t.artist.is_empty() {
                 crate::meta_cache::save(

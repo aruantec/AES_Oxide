@@ -35,11 +35,7 @@ mod updater;
 mod url_prompt;
 mod waveform_bar;
 mod widgets;
-// dead_code: a few query helpers (full -J metadata, extractor
-// profiles beyond Default) are the surface for future video-stream
-// selection — Lacrima's OnlineStreamSelector shape.
-#[allow(dead_code)]
-mod ytdlp;
+mod youtube;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Layout, PointerButton, Pos2,
@@ -322,21 +318,6 @@ fn main() -> eframe::Result<()> {
         }
         eprintln!("{msg}");
     }));
-    // Program.cs startup: append the per-user Tools dir to PATH so
-    // spawned tools (yt-dlp and its helpers) are always locatable.
-    {
-        let tools = ytdlp::tools_dir();
-        let _ = std::fs::create_dir_all(&tools);
-        let path = std::env::var("PATH").unwrap_or_default();
-        if !path
-            .to_ascii_lowercase()
-            .contains(&tools.to_string_lossy().to_ascii_lowercase() as &str)
-        {
-            let sep = if cfg!(windows) { ";" } else { ":" };
-            // FIXME: Audit that the environment access only happens in single-threaded code.
-            unsafe { std::env::set_var("PATH", format!("{path}{sep}{}", tools.display())) };
-        }
-    }
     let mut settings = settings::load();
     boot_mark("settings loaded");
     // DX12 only — the zero-copy WGC interop imports D3D11 shared
@@ -1005,13 +986,10 @@ struct AesRustApp {
     track_info_rx: Option<std::sync::mpsc::Receiver<Vec<library::TrackInfo>>>,
     /// "Edit Metadata" modal overlay (Lacrima's OpenMetadataCommand).
     tag_editor: tag_editor::TagEditor,
-    /// Optional yt-dlp tool managed from Settings > Libraries —
-    /// Lacrima's YtDlpManager (Tools-dir install/update/uninstall).
-    ytdlp: ytdlp::YtDlp,
     /// "Add Url"/"Add Playlist" prompt overlay (Lacrima's
     /// IsAddUrlPopupOpen / IsAddPlaylistPopupOpen popups).
     url_prompt: url_prompt::UrlPrompt,
-    /// yt-dlp stream resolution for a pending URL-item play —
+    /// Background stream resolution for a pending URL-item play —
     /// Lacrima's ResolveMediaSourceAsync -> PlayFile hop. Carries the
     /// item path so stale results (user clicked away meanwhile) drop.
     resolve_rx: Option<std::sync::mpsc::Receiver<(std::path::PathBuf, Result<String, String>)>>,
@@ -1658,7 +1636,7 @@ fn run_url_prompt(
                 std::thread::Builder::new()
                     .name("aes-playlist-expand".into())
                     .spawn(move || {
-                        let _ = tx.send(ytdlp::playlist_video_urls(&url));
+                        let _ = tx.send(youtube::playlist_video_urls(&url));
                     })
                     .ok();
                 *playlist_rx = Some(rx);
@@ -2220,7 +2198,6 @@ impl AesRustApp {
             carousel: carousel::Carousel::new(),
             track_info_rx: None,
             tag_editor: tag_editor::TagEditor::new(),
-            ytdlp: ytdlp::YtDlp::new(),
             url_prompt: url_prompt::UrlPrompt::new(),
             resolve_rx: None,
             end_armed_gen: None,
@@ -2267,9 +2244,6 @@ impl AesRustApp {
             .as_ref()
             .map(emulation::cap_shader::CaptureShader::new);
         boot_mark("cap_shader ready");
-        // Lacrima kicks off RefreshYtDlpInfo at startup so the
-        // Libraries tab opens with populated state (worker thread).
-        app.ytdlp.ensure_queried();
         // Restore persisted per-section game lists onto the tiles.
         app.emu.seed_games(&app.settings.emulation);
         // No scan runs without music roots — the last session's album
@@ -2349,7 +2323,7 @@ impl AesRustApp {
                         // waveform worker, surviving restarts. Clean
                         // it so playlist/mix urls use the canonical
                         // video's cache instead of their own.
-                        let key = ytdlp::clean_video_link(&path.to_string_lossy());
+                        let key = youtube::clean_video_link(&path.to_string_lossy());
                         if let Some(p) = self.player.as_ref() {
                             // A dead decode thread reports Err — drop
                             // the bricked player so the next play
@@ -2503,23 +2477,13 @@ impl AesRustApp {
         self.carousel.reveal(&track);
         // The gradient follows the track's own art.
         if library::is_url(&track) {
-            // Online item: resolve the direct stream url
-            // with yt-dlp on a worker — Lacrima's
-            // ResolveMediaSourceAsync (bestaudio first,
-            // muxed `best` fallback). Playback starts when
-            // resolve_rx lands.
-            // Resolve the canonical watch link (Lacrima:
-            // ResolveMediaSourceAsync cleans the url first) — a
-            // playlist/mix link plays the same video, and more
-            // importantly shares its stream cache.
-            let url = ytdlp::clean_video_link(&track.to_string_lossy());
+            // Play and prefetch share one canonical URL, even for mix links.
+            let url = youtube::clean_video_link(&track.to_string_lossy());
             let item = track.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::Builder::new()
                 .name("aes-stream-resolve".into())
                 .spawn(move || {
-                    // Cached link (probed) / joined prefetch / fresh
-                    // yt-dlp chain — see `stream_resolve`.
                     let stream = stream_resolve::resolve(&url);
                     // `dur=` rides the resolved media url — merge it
                     // into the item's cached metadata so the playlist
@@ -2747,7 +2711,7 @@ fn prefetch_target(
     if next == cur || !library::is_url(&next) {
         return None;
     }
-    Some(ytdlp::clean_video_link(&next.to_string_lossy()))
+    Some(youtube::clean_video_link(&next.to_string_lossy()))
 }
 
 /// Whether the end-of-track check may run this tick. While a play is
@@ -3399,7 +3363,6 @@ impl AesRustApp {
             carousel,
             track_info_rx,
             tag_editor,
-            ytdlp,
             url_prompt,
             resolve_rx,
             playlist_rx,
@@ -3426,11 +3389,6 @@ impl AesRustApp {
             shadertoy,
             ..
         } = self;
-        // yt-dlp worker results (install/update/version checks feed the
-        // Libraries tab).
-        if ytdlp.pump() {
-            ui.ctx().request_repaint();
-        }
         // Playlist expansion landed — add every member (deduped) and
         // fetch their metadata (Lacrima's AddPlaylistAsync batch).
         if let Some(rx) = playlist_rx.as_ref() {
@@ -3498,7 +3456,7 @@ impl AesRustApp {
         // load, so items without an entry keep it session-local).
         for (p, d) in dur_loader.poll() {
             carousel.set_item_duration(&p, d);
-            let url = ytdlp::clean_video_link(&p.to_string_lossy());
+            let url = youtube::clean_video_link(&p.to_string_lossy());
             if let Some(mut m) = meta_cache::load(&url) {
                 if m.duration.is_none() {
                     m.duration = Some(d);
@@ -5352,9 +5310,9 @@ impl AesRustApp {
                                     {
                                         continue;
                                     }
-                                    let id = ytdlp::extract_video_id(u);
+                                    let id = youtube::extract_video_id(u);
                                     let dup = urls.iter().any(|e| {
-                                        e == u || (id.is_some() && ytdlp::extract_video_id(e) == id)
+                                        e == u || (id.is_some() && youtube::extract_video_id(e) == id)
                                     });
                                     if !dup {
                                         urls.push(u.to_string());
@@ -5713,7 +5671,6 @@ impl AesRustApp {
                         settings_open,
                         settings,
                         transport,
-                        ytdlp,
                         emu,
                         upd,
                         shadertoy.as_ref().map(|t| t.names()).unwrap_or(&[]),
@@ -7814,8 +7771,8 @@ fn evict_url_caches(url: &str) {
     // Cover caches key per thumbnail url — the item's own resolved
     // thumb went with `remove`; the guessed img.youtube.com
     // candidates each may hold an .img too.
-    if let Some(id) = ytdlp::extract_video_id(url) {
-        for cand in ytdlp::thumbnail_candidates(&id) {
+    if let Some(id) = youtube::extract_video_id(url) {
+        for cand in youtube::thumbnail_candidates(&id) {
             meta_cache::remove_image(&cand);
         }
     }
@@ -8024,13 +7981,12 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-const SETTINGS_TABS: [&str; 6] = [
+const SETTINGS_TABS: [&str; 5] = [
     "UI",
     "Emulation",
     "Updates",
     "Audio",
     "Carousel",
-    "Libraries",
 ];
 /// Hidden while the mini shell is up — the compact player has no
 /// emulation surface to configure, and no carousel/grid to lay out.
@@ -8069,7 +8025,6 @@ fn settings_overlay(
     open: &mut bool,
     settings: &mut settings::Settings,
     transport: &mut transport::Transport,
-    ytdlp: &mut ytdlp::YtDlp,
     emu: &mut emulation::EmuView,
     upd: &mut AppUpd,
     toy_names: &[String],
@@ -8156,7 +8111,7 @@ fn settings_overlay(
     // survives switching shells. A persisted hidden tab falls back
     // to UI.
     let hidden = |i: usize| i == EMU_SETTINGS_TAB || i == CAROUSEL_SETTINGS_TAB;
-    if settings.window.mini && hidden(*tab) {
+    if *tab >= SETTINGS_TABS.len() || (settings.window.mini && hidden(*tab)) {
         *tab = 0;
     }
     let vis_tabs: Vec<usize> = (0..SETTINGS_TABS.len())
@@ -8233,16 +8188,6 @@ fn settings_overlay(
         ui_tab_audio(ui, body_panel, t, settings, scale);
     } else if *tab == 4 {
         ui_tab_carousel(ui, body_panel, t, settings, transport, scale);
-    } else if *tab == 5 {
-        ui_tab_libraries(ui, body_panel, t, ytdlp, scale);
-    } else {
-        painter.text(
-            body_panel.center(),
-            Align2::CENTER_CENTER,
-            format!("{} settings", SETTINGS_TABS[*tab]),
-            FontId::proportional(30.0 * scale),
-            Color32::from_gray(110).gamma_multiply(t),
-        );
     }
 
     // Footer row (Margin 15,8,12,6, top border): separator above the
@@ -10125,8 +10070,7 @@ fn flat_button(
 }
 
 /// Updates tab — AES Oxide self-update: the CURRENT VERSION /
-/// UPDATE AVAILABLE columns and button row mirror the yt-dlp card,
-/// then every published release (stable + pre) lists with an
+/// UPDATE AVAILABLE columns and buttons precede each release (stable + pre) with an
 /// Update/Revert action. The download+stage job's progress shows in
 /// the shared overlay; on success the binary swaps and relaunches.
 fn ui_tab_updates(
@@ -10171,7 +10115,7 @@ fn ui_tab_updates(
     );
     y += 25.0 * s;
 
-    // Version columns (the yt-dlp card's two-column layout).
+    // Version columns.
     let small = FontId::proportional(14.0 * s);
     let big = FontId::proportional(18.0 * s);
     painter.text(
@@ -10293,8 +10237,7 @@ fn ui_tab_updates(
     }
     y += 42.0 * s;
 
-    // Running job — stage text + the 2px busy bar the Libraries card
-    // uses (the shared overlay shows the same progress centered).
+    // Running job and progress, also shown in the shared overlay.
     if let Some(j) = &upd.job {
         let (stage, frac) = j
             .lock()
@@ -10530,192 +10473,6 @@ fn release_list(
         );
     }
     picked
-}
-
-/// Libraries tab: Lacrima's "External tools" section — this build
-/// only needs the yt-dlp block (no FFmpeg/libmpv/gamescope). Status
-/// text, current/update versions, the Install/Update/Uninstall/
-/// Check-for-Updates row and the busy progress bar all run through
-/// [`ytdlp::YtDlp`], matching YtDlpManager's SettingsOverlay binding.
-fn ui_tab_libraries(ui: &mut egui::Ui, panel: Rect, t: f32, ytdlp: &mut ytdlp::YtDlp, s: f32) {
-    ytdlp.ensure_queried();
-    let painter = ui.painter().clone();
-    let x = panel.min.x + 30.0 * s;
-    let right = panel.max.x - 30.0 * s;
-    let mut y = panel.min.y + 95.0 * s;
-    let whitesmoke = Color32::from_rgb(0xF5, 0xF5, 0xF5);
-    let darkgray = Color32::from_gray(0xA9);
-
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "External tools",
-        FontId::proportional(30.0 * s),
-        Color32::WHITE.gamma_multiply(t),
-    );
-    y += 46.0 * s;
-    painter.line_segment(
-        [Pos2::new(x, y), Pos2::new(right, y)],
-        Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
-    );
-    y += 25.0 * s;
-
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "yt-dlp Status",
-        FontId::proportional(20.0 * s),
-        whitesmoke.gamma_multiply(t),
-    );
-    y += 30.0 * s;
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        &ytdlp.status,
-        FontId::proportional(16.0 * s),
-        darkgray.gamma_multiply(t),
-    );
-    y += 36.0 * s;
-
-    // Version columns: CURRENT VERSION, then UPDATE AVAILABLE in gold
-    // (Lacrima's two-StackPanel row with 40px spacing).
-    let small = FontId::proportional(14.0 * s);
-    let big = FontId::proportional(18.0 * s);
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "CURRENT VERSION",
-        small.clone(),
-        darkgray.gamma_multiply(t),
-    );
-    let version = ytdlp
-        .version
-        .clone()
-        .unwrap_or_else(|| "Not Found".to_string());
-    let vrect = painter.text(
-        Pos2::new(x, y + 20.0 * s),
-        Align2::LEFT_TOP,
-        &version,
-        big.clone(),
-        whitesmoke.gamma_multiply(t),
-    );
-    let col_w = vrect.width().max(
-        painter
-            .layout_no_wrap("CURRENT VERSION".to_string(), small.clone(), Color32::WHITE)
-            .rect
-            .width(),
-    );
-    if ytdlp.update_available {
-        let ux = x + col_w + 40.0 * s;
-        painter.text(
-            Pos2::new(ux, y),
-            Align2::LEFT_TOP,
-            "UPDATE AVAILABLE",
-            small,
-            Color32::GOLD.gamma_multiply(t),
-        );
-        painter.text(
-            Pos2::new(ux, y + 20.0 * s),
-            Align2::LEFT_TOP,
-            ytdlp.update_version.as_deref().unwrap_or(""),
-            big,
-            Color32::GOLD.gamma_multiply(t),
-        );
-    }
-    y += 56.0 * s;
-
-    // Button row (Spacing 10): visibility mirrors the XAML bindings —
-    // Install when missing, Update when an update exists, Uninstall
-    // when installed, Check for Updates always; all disabled while busy.
-    let gray = Color32::from_gray(0x3C);
-    let busy = ytdlp.busy;
-    let mut bx = x;
-    if !ytdlp.installed {
-        let (clicked, w) = flat_button(
-            ui,
-            Pos2::new(bx, y),
-            "Install yt-dlp",
-            s,
-            !busy,
-            gray,
-            Color32::WHITE,
-            t,
-        );
-        bx += w + 10.0 * s;
-        if clicked {
-            ytdlp.install_or_update();
-        }
-    }
-    if ytdlp.update_available {
-        let (clicked, w) = flat_button(
-            ui,
-            Pos2::new(bx, y),
-            "Update",
-            s,
-            !busy,
-            Color32::GOLD,
-            Color32::BLACK,
-            t,
-        );
-        bx += w + 10.0 * s;
-        if clicked {
-            ytdlp.install_or_update();
-        }
-    }
-    if ytdlp.installed {
-        let (clicked, w) = flat_button(
-            ui,
-            Pos2::new(bx, y),
-            "Uninstall",
-            s,
-            !busy,
-            Color32::from_rgb(0xF4, 0x43, 0x36),
-            Color32::WHITE,
-            t,
-        );
-        bx += w + 10.0 * s;
-        if clicked {
-            ytdlp.uninstall();
-        }
-    }
-    let (clicked, _) = flat_button(
-        ui,
-        Pos2::new(bx, y),
-        "Check for Updates",
-        s,
-        !busy,
-        gray,
-        Color32::WHITE,
-        t,
-    );
-    if clicked {
-        ytdlp.refresh();
-    }
-    y += 62.0 * s;
-
-    // Lacrima's 2px busy bar (400px wide): real download progress when
-    // the transfer reports a size, indeterminate otherwise.
-    if busy {
-        let bar = Rect::from_min_size(Pos2::new(x, y), Vec2::new(400.0 * s, 2.0 * s));
-        painter.rect_filled(bar, 0, Color32::from_gray(60).gamma_multiply(t));
-        if ytdlp.progress > 0.0 {
-            let fill = Rect::from_min_size(
-                bar.min,
-                Vec2::new(bar.width() * ytdlp.progress.clamp(0.0, 1.0), bar.height()),
-            );
-            painter.rect_filled(fill, 0, Color32::from_gray(220).gamma_multiply(t));
-        } else {
-            let phase = (ui.ctx().input(|i| i.time) % 1.4) as f32 / 1.4;
-            let w = bar.width() * 0.3;
-            let sx = bar.min.x + (bar.width() - w) * phase;
-            painter.rect_filled(
-                Rect::from_min_size(Pos2::new(sx, bar.min.y), Vec2::new(w, bar.height())),
-                0,
-                Color32::from_gray(220).gamma_multiply(t),
-            );
-        }
-        ui.ctx().request_repaint();
-    }
 }
 
 #[cfg(test)]
@@ -11028,10 +10785,11 @@ mod tests {
 
     /// Settings tabs wrap into extra rows on narrow panels — before
     /// the wrap they painted past the panel edge and compact-mode
-    /// windows lost Carousel/Libraries entirely.
+    /// windows lost Carousel entirely.
     #[test]
     fn settings_tabs_wrap_on_narrow_panels() {
-        let widths = [40.0, 150.0, 120.0, 80.0, 125.0, 110.0];
+        let widths = [40.0, 150.0, 120.0, 80.0, 125.0];
+        assert_eq!(widths.len(), SETTINGS_TABS.len());
         // Wide: one row holds everything.
         assert_eq!(pack_tab_rows(&widths, 28.0, 800.0).len(), 1);
         // Compact panel (~440px): wraps, no tab lost, rows stay within

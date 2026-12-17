@@ -43,6 +43,8 @@ naga = { version = "30", features = ["glsl-in", "wgsl-out"] }
 # capture embed only runs on DX12 anyway).
 wgpu = "30.0.1"
 ureq = "3.4.2"
+innertube-rs = "0.14.1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 sha2 = "0.11"
 zip = { version = "9.0.2", default-features = false, features = ["deflate"] }
 sevenz-rust2 = "0.24.0"

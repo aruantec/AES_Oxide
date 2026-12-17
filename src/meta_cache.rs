@@ -19,7 +19,7 @@ pub struct CachedMeta {
     #[serde(default)]
     pub thumb: Option<String>,
     /// Stream length in seconds — learned once (resolved-url `dur=`
-    /// or yt-dlp metadata) and persisted so the list column never
+    /// or YouTube metadata) and persisted so the list column never
     /// has to re-resolve it.
     #[serde(default)]
     pub duration: Option<f64>,
@@ -48,7 +48,7 @@ fn cache_dir() -> PathBuf {
 
 /// Filesystem key for an item/thumbnail url.
 fn key_for(url: &str) -> String {
-    let norm = crate::ytdlp::clean_video_link(url);
+    let norm = crate::youtube::clean_video_link(url);
     format!(
         "{:016x}",
         crate::audio::stream_cache::hash_key(&norm)

@@ -9127,10 +9127,10 @@ mod tests {
                 key, physical_key: None, pressed: true, repeat: false,
                 modifiers: egui::Modifiers::NONE,
             });
-            let _ = ctx.run_ui(raw, |ui| {
+            ctx.run_ui(raw, |ui| {
                 assert_eq!(psp_pad_keys(ui, [0.; 2]), (bits, stick));
                 assert!(!ui.input(|i| i.key_pressed(key)));
-            });
+            }).textures_delta.clear();
         }
     }
 
@@ -9149,7 +9149,7 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             });
         }
-        let _ = ctx.run_ui(raw, |ui| {
+        ctx.run_ui(raw, |ui| {
             assert_eq!(psp_pad_keys(ui, [0.; 2]), (b::LEFT | b::START, [0., 1.]));
             assert!(!ui.input(|i| i.key_pressed(egui::Key::W)));
             ui.input(|i| {
@@ -9157,7 +9157,7 @@ mod tests {
                 assert!(!i.key_pressed(Enter));
                 assert!(i.key_pressed(Escape));
             });
-        });
+        }).textures_delta.clear();
     }
 
     /// Scan Folder over a PS4 tree: the installed dump is added

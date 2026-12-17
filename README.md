@@ -70,7 +70,11 @@ Select a screenshot to see the full AES window.
 ## Music and media
 
 Scan local folders, edit track metadata, import or export playlists and adjust playback
-with ReplayGain and the equalizer. For online playback, install yt-dlp from **Settings → Libraries**. The visualizer feeds the current audio spectrum to shaders through a
+with ReplayGain and the equalizer. Paste a public YouTube song link using **Add URL**
+or import a YouTube playlist using **Add Playlist**. Playback uses the built-in
+[innertube-rs](https://github.com/caya8205-2/innertube-rs) client.
+
+The visualizer feeds the current audio spectrum to shaders through a
 512-pixel texture on `iChannel0`.
 
 ![Music library with album artwork, playback controls and spectrum analyzer](screenshots/music-view.png)
@@ -298,10 +302,7 @@ Check out the embedded cores alongside the AES repository. Cargo expects these s
 - Compile: `cargo build --release`
 - Binary: `target/release/AES-Oxide.exe`
 
-Optional: **yt-dlp** for online media — manage it from *Settings → Libraries* and the app
-downloads it into `%LOCALAPPDATA%\AES_Oxide\Tools` automatically (no PATH needed).
-
-App data (settings, metadata/cover caches, stream cache, tools) lives under
+App data (settings, metadata/cover caches, stream cache) lives under
 `%LOCALAPPDATA%\AES_Oxide`.
 
 ## Testing

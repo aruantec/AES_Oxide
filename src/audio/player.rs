@@ -67,7 +67,7 @@ enum Cmd {
 }
 
 /// What the decoder reads — a local file or a remote stream URL
-/// (yt-dlp-resolved googlevideo links, which honor Range requests).
+/// (InnerTube-resolved googlevideo links, which honor Range requests).
 #[derive(Clone)]
 enum Source {
     File(PathBuf),
@@ -419,7 +419,7 @@ impl AudioPlayer {
     }
 
     /// Open a remote stream URL and start playing it (resolved by
-    /// yt-dlp — googlevideo links support HTTP Range seeks). `key` is
+    /// InnerTube — googlevideo links support HTTP Range seeks). `key` is
     /// the stable item url identifying its persistent stream cache.
     /// The output stays muted until the decode thread fills the preroll
     /// window.
@@ -1254,28 +1254,87 @@ fn http_agent() -> &'static ureq::Agent {
     })
 }
 
-/// Whether a resolved media url still serves — a 1-byte GET. Cached
-/// googlevideo links are IP-bound and can be revoked before their
-/// `expire=`; probing costs one round trip instead of the open-time
-/// `head_len` retry ladder (~9 s) and a skipped track. Also warms a
-/// fresh link's edge, which can 403 its first request. `attempts`
-/// tolerates that transient 403.
+/// Recent verified lengths bridge the resolver, prefetch and playback.
+/// Reusing a probe saves the player a second round trip for the same URL.
+static PROBED: Mutex<Vec<(String, std::time::Instant, u64)>> = Mutex::new(Vec::new());
+
+fn probed_length(url: &str) -> Option<u64> {
+    let mut hits = PROBED.lock().ok()?;
+    hits.retain(|(_, at, _)| at.elapsed() < Duration::from_secs(30));
+    hits.iter().find(|(u, _, _)| u == url).map(|p| p.2)
+}
+
+fn mp4_length(range: &str, head: &[u8]) -> Option<u64> {
+    if head.len() != 12 || &head[4..8] != b"ftyp" {
+        return None;
+    }
+    range.strip_prefix("bytes 0-11/")?.parse().ok().filter(|&n| n > 12)
+}
+
+fn probe_range(url: &str, start: u64) -> Option<(String, Vec<u8>)> {
+    let mut response = http_agent()
+        .get(url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(4)))
+        .build()
+        .header("Range", &format!("bytes={start}-{}", start + 11))
+        .header("User-Agent", HTTP_UA)
+        .call()
+        .ok()?;
+    if response.status().as_u16() != 206 {
+        return None;
+    }
+    // Leave room for ureq 3.4 to read EOF after the 12th byte.
+    let head = response.body_mut().with_config().limit(13).read_to_vec().ok()?;
+    let range = response.headers().get("content-range")?.to_str().ok()?;
+    Some((range.to_owned(), head))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StreamProbe {
+    Ready,
+    HeaderOnly,
+    Failed,
+}
+
+fn probe_mp4(url: &str) -> std::result::Result<u64, StreamProbe> {
+    let (range, head) = probe_range(url, 0).ok_or(StreamProbe::Failed)?;
+    let len = mp4_length(&range, &head).ok_or(StreamProbe::Failed)?;
+    // Some sources serve the MP4 header but refuse later segments. The
+    // demuxer can seek to the end even before playing the first packet.
+    let (tail_range, tail) = probe_range(url, len - 12).ok_or(StreamProbe::HeaderOnly)?;
+    (tail.len() == 12 && tail_range == format!("bytes {}-{}/{len}", len - 12, len - 1))
+        .then_some(len).ok_or(StreamProbe::HeaderOnly)
+}
+
+/// Require seekable MP4 bytes, since an expired link can return HTML
+/// or an empty success response even when the status looks good.
 pub fn probe_stream(url: &str, attempts: u32) -> bool {
+    probe_status(url, attempts) == StreamProbe::Ready
+}
+
+pub(crate) fn probe_status(url: &str, attempts: u32) -> StreamProbe {
+    if probed_length(url).is_some() {
+        return StreamProbe::Ready;
+    }
     for attempt in 0..attempts.max(1) {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(300 << attempt.min(3)));
+            std::thread::sleep(Duration::from_millis(150));
         }
-        let ok = http_agent()
-            .get(url)
-            .header("Range", "bytes=0-0")
-            .header("User-Agent", HTTP_UA)
-            .call()
-            .is_ok();
-        if ok {
-            return true;
+        let len = match probe_mp4(url) {
+            Ok(len) => len,
+            Err(StreamProbe::Failed) => continue, // A cold edge may reject its first GET.
+            Err(status) => return status,
+        };
+        if let Ok(mut hits) = PROBED.lock() {
+            if hits.len() >= 16 {
+                hits.remove(0);
+            }
+            hits.push((url.to_owned(), std::time::Instant::now(), len));
         }
+        return StreamProbe::Ready;
     }
-    false
+    StreamProbe::Failed
 }
 
 struct HttpSource {
@@ -1573,6 +1632,9 @@ impl Feed {
                     match std::io::Read::read(&mut rd, &mut chunk) {
                         Ok(0) => break,
                         Ok(n) => {
+                            if self.cancel.load(Ordering::Acquire) {
+                                break;
+                            }
                             self.cache.append(at, &chunk[..n]);
                             at += n as u64;
                         }
@@ -1619,12 +1681,6 @@ impl Feed {
             }
         }
         self.cache.live_worker_done(self.id, err);
-    }
-}
-
-impl Drop for Feed {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1724,6 +1780,9 @@ impl HttpSource {
     /// answers Content-Range without paying for a second connection —
     /// lane 0 opens the real download right after).
     fn head_len(url: &str) -> std::io::Result<Option<u64>> {
+        if let Some(len) = probed_length(url) {
+            return Ok(Some(len));
+        }
         // googlevideo intermittently answers the FIRST request on a
         // freshly resolved url with 403 (edge bot-check/propagation)
         // but serves the retry moments later — a single-shot failure
@@ -1766,10 +1825,17 @@ impl HttpSource {
         Ok(len)
     }
 
-    /// (Re)start the download lanes at `pos`. Dropping the old feed
-    /// cancels its lanes; its late appends are idempotent (ranges are
-    /// offset-accurate).
+    // Each lane holds an Arc. Waiting for the last Arc to drop before
+    // signalling cancellation would let old downloads run to completion.
+    fn stop_feed(&mut self) {
+        if let Some(feed) = self.feed.take() {
+            feed.cancel.store(true, Ordering::Release);
+            self.cache.clear_live(feed.id);
+        }
+    }
+
     fn start_feed(&mut self, pos: u64) {
+        self.stop_feed();
         self.feed = Some(Feed::start(&self.url, pos, &self.cache));
     }
 
@@ -1792,9 +1858,7 @@ impl HttpSource {
 
 impl Drop for HttpSource {
     fn drop(&mut self) {
-        if let Some(f) = &self.feed {
-            self.cache.clear_live(f.id);
-        }
+        self.stop_feed();
     }
 }
 
@@ -1963,12 +2027,19 @@ impl std::io::Seek for HttpSource {
         // Any fetched range is a file seek — the running feed keeps
         // filling ahead of wherever it is (sparse gaps stay gaps until
         // a consumer asks for them).
+        // The MP4 demuxer seeks across fragments. Let the active lane
+        // finish a pending range instead of restarting four connections.
+        let pending = self.feed.as_ref().is_some_and(|feed| {
+            feed.inflight.lock().unwrap().iter().any(|&off| {
+                target >= off && target - off < SEGMENT
+            })
+        });
         let covered = {
-            let mut inner = self.cache.inner();
-            inner.covered_end(target).is_some()
+            let inner = self.cache.inner();
+            inner.covered_end(target).is_some() || inner.total_len().is_some_and(|n| target >= n)
         };
         self.pos = target;
-        if self.feeder && !covered {
+        if self.feeder && !covered && !pending {
             self.start_feed(target);
         }
         Ok(target)
@@ -1987,6 +2058,118 @@ impl MediaSource for HttpSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragment_seek_reuses_the_lane_and_closing_stops_it() {
+        use std::io::{Seek, SeekFrom};
+        let key = format!("test-feed-{}", std::process::id());
+        let cache = stream_cache::cache_for(&key);
+        let lane = Arc::new(Feed {
+            id: stream_cache::next_live_id(),
+            url: String::new(),
+            cache: cache.clone(),
+            next: AtomicU64::new(SEGMENT),
+            inflight: Mutex::new([0].into_iter().collect()),
+            cancel: AtomicBool::new(false),
+        });
+        let mut src = HttpSource {
+            url: String::new(), pos: 0, cache, feed: Some(lane.clone()),
+            feeder: true, fails: 0, saw_live: false, live_grace: None,
+            last_covered: 0, progress_at: std::time::Instant::now(),
+            interrupt: None, seen_gen: 0,
+        };
+        src.seek(SeekFrom::Start(SEGMENT / 2)).unwrap();
+        assert!(Arc::ptr_eq(src.feed.as_ref().unwrap(), &lane));
+        drop(src);
+        assert!(lane.cancel.load(Ordering::Acquire));
+        drop(lane);
+        stream_cache::delete(&key);
+    }
+
+    #[test]
+    fn only_a_seekable_range_response_is_reused_on_open() {
+        use std::io::{BufRead, BufReader, Write};
+        for allow_tail in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/track.mp4", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                for range in ["0-11", "12333-12344"] {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let headers = BufReader::new(&socket).lines()
+                        .map_while(std::result::Result::ok)
+                        .take_while(|line| !line.is_empty())
+                        .collect::<Vec<_>>().join("\n").to_lowercase();
+                    assert!(headers.contains(&format!("range: bytes={range}")));
+                    if !allow_tail && range != "0-11" {
+                        socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    } else {
+                        write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}/12345\r\nContent-Length: 12\r\nConnection: close\r\n\r\n").unwrap();
+                        socket.write_all(b"\0\0\0\x18ftypdash").unwrap();
+                    }
+                }
+            });
+            let expected = if allow_tail { StreamProbe::Ready } else { StreamProbe::HeaderOnly };
+            assert_eq!(probe_status(&url, 2), expected);
+            server.join().unwrap();
+            if allow_tail {
+                assert_eq!(HttpSource::head_len(&url).unwrap(), Some(12345));
+            } else {
+                assert_eq!(probed_length(&url), None);
+            }
+        }
+    }
+
+    #[test]
+    fn stream_probe_requires_real_mp4_ranges() {
+        let header = b"\0\0\0\x18ftypisom";
+        assert_eq!(mp4_length("bytes 0-11/12000", header), Some(12000));
+        assert_eq!(mp4_length("bytes 0-11/12000", b"<!DOCTYPE ht"), None);
+        assert_eq!(mp4_length("bytes 0-11/*", header), None);
+        assert_eq!(mp4_length("bytes 1-12/12000", header), None);
+        assert_eq!(mp4_length("bytes 0-11/12000", &header[..7]), None);
+    }
+
+    /// Opt in with an accessible public music video to exercise the exact
+    /// HTTP cache, demuxer and decoder used by the player, without audio output.
+    #[test]
+    #[ignore]
+    fn live_youtube_playback() {
+        let id = std::env::var("AES_TEST_VIDEO").unwrap_or_else(|_| "dQw4w9WgXcQ".into());
+        let start = std::time::Instant::now();
+        let stream = crate::youtube::audio_stream(&id).expect("playable AAC");
+        eprintln!("resolve and validate {:?}", start.elapsed());
+        let key = format!("test-youtube-{}-{id}", std::process::id());
+        let source = http_source(&stream, &key, true, None).expect("HTTP source");
+        let mut format = get_probe().probe(
+            &Hint::new(), MediaSourceStream::new(source, Default::default()),
+            FormatOptions::default(), MetadataOptions::default(),
+        ).expect("MP4");
+        let track = format.tracks().iter().find(|t| {
+            t.codec_params.as_ref().and_then(|p| p.audio()).is_some()
+        }).expect("audio track").clone();
+        let params = track.codec_params.as_ref().unwrap().audio().unwrap();
+        let mut decoder = get_codecs().make_audio_decoder(params, &AudioDecoderOptions::default()).unwrap();
+        let halfway = stream_cache::stream_dur_secs(&stream).expect("duration") / 2.0;
+        for pos in [0.0, halfway] {
+            if pos > 0.0 {
+                format.seek(SeekMode::Accurate, SeekTo::Time {
+                    time: Time::try_from_secs_f64(pos).unwrap(), track_id: Some(track.id),
+                }).expect("seek");
+                decoder.reset();
+            }
+            let mut decoded = 0;
+            while decoded < 20 {
+                let p = format.next_packet().expect("packet").expect("unexpected EOF");
+                if p.track_id == track.id {
+                    decoder.decode(&p).expect("decode AAC");
+                    decoded += 1;
+                }
+            }
+            eprintln!("decoded {decoded} packets at {pos}s after {:?}", start.elapsed());
+        }
+        drop(format);
+        stream_cache::delete(&key);
+    }
 
     /// Repro for a failing stream: AES_TEST_URL=<resolved media url>
     /// AES_TEST_KEY=<item key> — opens the cached HTTP source exactly

@@ -737,7 +737,7 @@ impl Carousel {
         // Canonical form (Lacrima's GetCleanVideoLink): the same video
         // submitted as a playlist/mix link must not become a distinct
         // item — or a distinct stream-cache key — from the watch url.
-        let url = crate::ytdlp::clean_video_link(url.trim());
+        let url = crate::youtube::clean_video_link(url.trim());
         if url.is_empty() || self.is_duplicate(&url) {
             return false;
         }
@@ -746,7 +746,7 @@ impl Carousel {
     }
 
     fn push_url_item(&mut self, url: &str) {
-        let id = crate::ytdlp::extract_video_id(url);
+        let id = crate::youtube::extract_video_id(url);
         self.items.push(Item {
             path: PathBuf::from(url),
             // web_for also picks up a cover the metadata editor saved
@@ -814,10 +814,10 @@ impl Carousel {
     /// Lacrima's IsMediaDuplicate — same path string, or both YouTube
     /// links resolving to the same video id.
     fn is_duplicate(&self, url: &str) -> bool {
-        let new_id = crate::ytdlp::extract_video_id(url);
+        let new_id = crate::youtube::extract_video_id(url);
         self.items.iter().any(|i| {
             let p = i.path.to_string_lossy();
-            p == url || (new_id.is_some() && new_id == crate::ytdlp::extract_video_id(&p))
+            p == url || (new_id.is_some() && new_id == crate::youtube::extract_video_id(&p))
         })
     }
 

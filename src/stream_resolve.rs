@@ -1,37 +1,13 @@
 //! Stream-link resolves for URL items — cached, shared and prefetched.
 //!
-//! A yt-dlp resolve is a 2–4 s process run, more when the lead
-//! extractor profile misses and the chain falls through. Resolved
-//! googlevideo links stay valid until their `expire=` timestamp
-//! (~6 h), so they are kept per item (memory + `stream_urls.json`,
-//! surviving restarts) and probed before reuse — they are IP-bound and
-//! can die early. Concurrent resolves of one item share a single run:
-//! a play that lands while the prefetch of that item is still running
-//! waits for it instead of spawning a second yt-dlp.
+//! Googlevideo links expire and may also stop working on network
+//! changes. Probe cached links before reuse and share one in-flight
+//! request between playback and the next-track prefetch.
 
-use crate::ytdlp::{self, ExtractorProfile};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-
-/// Symphonia has no Opus decoder, so `bestaudio` (YT's webm/opus) is
-/// useless to us — prefer m4a/AAC, then any non-opus direct-progressive
-/// stream (protocol^=http also excludes HLS/DASH manifests symphonia
-/// can't parse). `best` muxed last resort.
-const SELECTOR: &str =
-    "ba[ext=m4a][protocol^=http]/ba[acodec!=opus][protocol^=http]/b[protocol^=http]";
-
-/// Audio-only resolve order. The android_music family serves audio-only
-/// itags without the sign-in gate that now hits the web/tv default
-/// clients — it leads by default (bot-checked IPs fail Default
-/// entirely); Default is the retry, Unrestricted last.
-const PROFILES: [ExtractorProfile; 3] = [
-    ExtractorProfile::AndroidMusic,
-    ExtractorProfile::Default,
-    ExtractorProfile::Unrestricted,
-];
 
 /// A cached link must outlive the track by this much — seeks and
 /// reconnects keep using it until every byte is in the stream cache.
@@ -39,18 +15,6 @@ const EXPIRY_SLACK_SECS: u64 = 15 * 60;
 
 /// Probe attempts for a cached link (a warm edge answers the first).
 const PROBE_ATTEMPTS: u32 = 2;
-
-/// Resolved googlevideo urls carry `mime=audio%2F…` for audio-only
-/// streams and `mime=video%2F…` for muxed — the latter's embedded
-/// track can be HE-AAC, which symphonia can't decode, so audio-only
-/// results are strongly preferred.
-/// Decodable-audio check on a resolved googlevideo URL: the mime must
-/// be audio/* AND not webm — webm audio itags are Opus, which
-/// symphonia has no decoder for (a "resolves fine, plays nothing"
-/// failure; the muxed `b` fallback carries mp4/AAC instead).
-pub fn is_audio_mime(url: &str) -> bool {
-    url.contains("mime=audio") && !url.contains("webm")
-}
 
 fn query_u64(url: &str, key: &str) -> Option<u64> {
     url.split(&['?', '&'][..])
@@ -75,47 +39,12 @@ fn reusable(stream: &str, now: u64) -> bool {
     expire > now + dur + EXPIRY_SLACK_SECS
 }
 
-/// The resolve chain, `one(selector, profile)` being a single yt-dlp
-/// run. Tries the audio profiles starting at `lead` (the one that last
-/// produced audio) and returns the stream plus the profile index that
-/// produced an audio-only hit. A non-audio first hit still survives as
-/// the muxed fallback; `b` under Default/Unrestricted is the last
-/// resort.
-fn pick_stream(
-    lead: usize,
-    one: impl Fn(&str, ExtractorProfile) -> Option<String>,
-) -> Option<(String, Option<usize>)> {
-    let mut fallback = None;
-    for k in 0..PROFILES.len() {
-        let i = (lead + k) % PROFILES.len();
-        match one(SELECTOR, PROFILES[i]) {
-            Some(u) if is_audio_mime(&u) => return Some((u, Some(i))),
-            Some(u) => {
-                fallback.get_or_insert(u);
-            }
-            None => {}
-        }
-    }
-    fallback
-        .or_else(|| one("b", ExtractorProfile::Default))
-        .or_else(|| one("b", ExtractorProfile::Unrestricted))
-        .map(|u| (u, None))
-}
-
-/// The real chain: yt-dlp runs, remembering the winning profile so the
-/// next resolve leads with it (a miss costs a whole extra run).
 fn resolve_fresh(url: &str) -> Option<String> {
-    static LEAD: AtomicUsize = AtomicUsize::new(0);
-    let one = |sel: &str, prof: ExtractorProfile| {
-        ytdlp::stream_urls(url, sel, prof)
-            .ok()
-            .and_then(|v| v.into_iter().next())
-    };
-    let (stream, hit) = pick_stream(LEAD.load(Ordering::Relaxed), one)?;
-    if let Some(i) = hit {
-        LEAD.store(i, Ordering::Relaxed);
+    if let Some(id) = crate::youtube::extract_video_id(url) {
+        return crate::youtube::audio_stream(&id);
     }
-    Some(stream)
+    // A direct media link already identifies its stream.
+    (url.starts_with("https://") || url.starts_with("http://")).then(|| url.to_owned())
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -271,11 +200,8 @@ pub fn resolve(url: &str) -> Option<String> {
     )
 }
 
-/// Resolve `url` in the background so a later `resolve` is instant —
-/// the next queue item while the current one plays. The fresh link is
-/// probed once to warm its edge (cold googlevideo edges 403 the first
-/// request). No-op when a reusable link is cached or a resolve is
-/// already running.
+/// Resolve the next queue item on a worker. Fresh links already passed
+/// a range probe, and playback can join an in-flight prefetch.
 pub fn prefetch(url: &str) {
     let r = global();
     if r.inflight(url) || r.cached(url, now_secs()).is_some() {
@@ -285,9 +211,7 @@ pub fn prefetch(url: &str) {
     std::thread::Builder::new()
         .name("aes-stream-prefetch".into())
         .spawn(move || {
-            if let Some(s) = resolve(&url) {
-                crate::audio::probe_stream(&s, 1);
-            }
+            let _ = resolve(&url);
         })
         .ok();
 }
@@ -295,32 +219,10 @@ pub fn prefetch(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn link(mime: &str, expire: u64, dur: u64) -> String {
         format!("https://rr1---sn-x.googlevideo.com/videoplayback?expire={expire}&itag=140&mime={mime}&dur={dur}.000")
-    }
-
-    /// The SABR-experiment regression: under the android client
-    /// profile YouTube strips audio-only format URLs, so the selector
-    /// falls to `b` (muxed) whose embedded audio can be HE-AAC —
-    /// symphonia can't decode it. The resolver retries unrestricted
-    /// clients and prefers audio-mime results; `is_audio_mime` is the
-    /// discriminator. Webm audio is Opus — also undecodable — so the
-    /// gate rejects it too (muxed mp4/AAC via the `b` fallback is the
-    /// playable last resort).
-    #[test]
-    fn audio_mime_prefers_audio_only_streams() {
-        assert!(is_audio_mime(
-            "https://rr2---sn-x.googlevideo.com/videoplayback?expire=1&mime=audio%2Fmp4&clen=100"
-        ));
-        assert!(!is_audio_mime(
-            "https://x/videoplayback?mime=audio%2Fwebm&foo=bar"
-        ));
-        assert!(!is_audio_mime(
-            "https://x/videoplayback?mime=video%2Fmp4&clen=100"
-        ));
-        assert!(!is_audio_mime("https://x/manifest.m3u8"));
     }
 
     /// A link is reused only while it outlives the track plus slack.
@@ -341,29 +243,8 @@ mod tests {
         );
     }
 
-    /// The chain leads with the profile that last produced audio, and a
-    /// muxed first hit survives only as the fallback.
-    #[test]
-    fn pick_stream_leads_with_last_good_profile() {
-        let calls = Mutex::new(Vec::new());
-        let audio = link("audio%2Fmp4", 9, 1);
-        let r = pick_stream(1, |sel, p| {
-            calls.lock().unwrap().push((sel.to_string(), p));
-            (p == ExtractorProfile::Default).then(|| audio.clone())
-        });
-        assert_eq!(r, Some((audio, Some(1))));
-        assert_eq!(calls.lock().unwrap().len(), 1, "a lead hit costs one run");
-
-        let muxed = link("video%2Fmp4", 9, 1);
-        let r = pick_stream(0, |sel, p| {
-            (sel == SELECTOR && p == ExtractorProfile::AndroidMusic).then(|| muxed.clone())
-        });
-        assert_eq!(r, Some((muxed, None)));
-        assert_eq!(pick_stream(0, |_, _| None), None);
-    }
-
     /// A play joining an in-flight prefetch of the same item gets its
-    /// result without a second yt-dlp run; the result is then cached
+    /// result without a second request; the result is then cached
     /// and reused while the probe says it's alive.
     #[test]
     fn concurrent_resolves_share_one_run_and_cache() {
@@ -408,9 +289,55 @@ mod tests {
         assert_eq!(again.as_deref(), Some(s.as_str()));
     }
 
-    /// Live check (network + installed yt-dlp): a cold resolve, then the
-    /// cached one, which must come back through the probe without a
-    /// yt-dlp run. `cargo test --release live_resolve_timing -- --ignored --nocapture`
+    /// Optional end-to-end playlist check with the real output callback
+    /// muted. Use a private resolver and copy existing partial media into
+    /// disposable keys so neither signed URLs nor user audio get updated.
+    #[test]
+    #[ignore]
+    fn live_youtube_queue() {
+        use crate::audio::{stream_cache, AudioPlayer};
+        use std::time::{Duration, Instant};
+        let links = std::env::var("AES_TEST_QUEUE").expect("comma-separated YouTube URLs");
+        let dir = dirs::data_local_dir().unwrap().join("AES_Oxide/Cache/Streams");
+        let r = Resolver::new(None);
+        let player = AudioPlayer::new().expect("audio output");
+        player.set_volume(0.0);
+        let mut keys = Vec::new();
+        for (i, link) in links.split(',').enumerate() {
+            let url = crate::youtube::clean_video_link(link.trim());
+            let key = format!("test-queue-{}-{i}", std::process::id());
+            let from = stream_cache::hash_key(&url);
+            let to = stream_cache::hash_key(&key);
+            if std::env::var_os("AES_TEST_COPY_CACHE").is_some() {
+                for ext in ["bin", "json"] {
+                    let copy = dir.join(format!("{to:016x}.{ext}"));
+                    assert!(!copy.exists());
+                    std::fs::copy(dir.join(format!("{from:016x}.{ext}")), copy).unwrap();
+                }
+            }
+            let t = Instant::now();
+            let stream = r.resolve(&url, || resolve_fresh(&url), |s| {
+                crate::audio::probe_stream(s, PROBE_ATTEMPTS)
+            }).expect("resolve");
+            let resolved = t.elapsed();
+            let generation = player.load_gen();
+            player.open_stream(&stream, &key).expect("player open");
+            keys.push(key);
+            while player.load_gen() == generation || player.position() < Duration::from_secs(2) {
+                assert!(!player.failed(), "track {i} failed");
+                assert!(t.elapsed() < Duration::from_secs(20), "track {i} stalled");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            eprintln!("track {i}: resolved {resolved:?}, 2s of playback after {:?}", t.elapsed());
+        }
+        player.stop();
+        drop(player);
+        for key in keys {
+            stream_cache::delete(&key);
+        }
+    }
+
+    /// Live cold and warm resolves through the same range probe as playback.
     #[test]
     #[ignore]
     fn live_resolve_timing() {
