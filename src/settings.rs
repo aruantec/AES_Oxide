@@ -543,6 +543,8 @@ pub struct Emulation {
     pub selected_fbn_core: String,
     /// Same for the Arcade section — `Emulators/ARCADE/Libretro`.
     pub selected_arcade_core: String,
+    /// Physical pad assignments follow the console section, like rendering options.
+    pub gamepads: std::collections::BTreeMap<String, PadProfiles>,
     /// Per-section capture/render options (Lacrima's RenderOptions
     /// overlay, "Rendering" tab) — keyed by section key.
     pub render: std::collections::BTreeMap<String, RenderOpts>,
@@ -557,6 +559,46 @@ pub struct Emulation {
     /// play exe and an optional setup launcher, paths relative to
     /// the install dir so they survive a moved tree.
     pub decomp_bins: std::collections::BTreeMap<String, DecompBins>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct PadMap {
+    /// Index by physical PSX-layout bit, store the virtual bit index (255 = unbound).
+    pub buttons: [u8; 16],
+    pub swap_sticks: bool,
+}
+
+impl Default for PadMap {
+    fn default() -> Self {
+        Self { buttons: std::array::from_fn(|i| i as u8), swap_sticks: false }
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct PadProfile {
+    pub name: String,
+    pub pads: [PadMap; 4],
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct PadProfiles {
+    /// Per-system diagram preference, independent of the input bindings.
+    pub playstation: bool,
+    pub active: usize,
+    pub profiles: Vec<PadProfile>,
+}
+
+impl Default for PadProfiles {
+    fn default() -> Self {
+        Self {
+            playstation: false,
+            active: 0,
+            profiles: vec![PadProfile { name: "Default".into(), ..Default::default() }],
+        }
+    }
 }
 
 /// The two executables a re/decomp install can bind — picked via
@@ -805,6 +847,7 @@ impl Default for Emulation {
             selected_saturn_core: String::new(),
             selected_fbn_core: String::new(),
             selected_arcade_core: String::new(),
+            gamepads: Default::default(),
             render: Default::default(),
             stats: None,
             decomp_favorites: Default::default(),

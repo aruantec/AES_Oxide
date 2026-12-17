@@ -1,0 +1,10 @@
+[alias]
+# Fast feedback for UI edits. Each filter after -- selects matching Rust tests.
+# Plain cargo test and the release CI jobs still run the complete suite.
+test-ui = [
+    "test", "--locked", "--bin", "AES-Oxide", "--",
+    "album_row::", "carousel::", "emoji::", "input_gate::", "logo::",
+    "mini::", "settings::", "taskbar::tests::", "transport::", "url_prompt::", "widgets::",
+    "emulation::mapping::", "emulation::tests::band_", "emulation::tests::cover_",
+    "emulation::tests::dismiss_viewport_", "emulation::tests::fullscreen_",
+]

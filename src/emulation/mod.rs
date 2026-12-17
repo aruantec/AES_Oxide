@@ -3,6 +3,7 @@
 //! plumbing (WGC on Windows, the nested Wayland compositor elsewhere).
 
 mod arcade_controls;
+mod mapping;
 pub mod cap_shader;
 pub mod catalog;
 pub mod cemu_gpack;
@@ -1383,6 +1384,8 @@ pub struct EmuView {
     /// Capture render-options panel open (Lacrima's
     /// RenderOptionsOverlay) — right-side slide panel.
     pub render_open: bool,
+    pub(crate) mapping: mapping::Editor,
+    pad_section: String,
     /// The 3DS stylus press began over the free touch screen
     /// (`input_gate::held_gesture`).
     stylus_armed: bool,
@@ -1487,6 +1490,8 @@ impl EmuView {
     /// its VRAM texture kept the old game's textures/palettes (never
     /// re-seeded: `vram_uploaded` stayed set).
     fn reset_session_frames(&mut self) {
+        self.mapping = Default::default();
+        self.pad_section = self.loaded_key.clone().unwrap_or_default();
         self.gpu_cap = None;
         self.gpu_failed_gen = 0;
         self.gpu_err = None;
@@ -1593,6 +1598,8 @@ impl EmuView {
             scan_rx: None,
             settings_dirty: false,
             render_open: false,
+            mapping: Default::default(),
+            pad_section: String::new(),
             stylus_armed: false,
             render: settings::RenderOpts::default(),
             render_dirty: false,
@@ -1709,10 +1716,18 @@ impl EmuView {
         }
     }
 
+    pub(crate) fn close_mapping(&mut self) {
+        if self.mapping.resume && let Some(s) = &self.session {
+            s.set_paused(false);
+        }
+        self.mapping = Default::default();
+    }
+
     /// Dismiss the capture viewport — the ⇄ band button's hide
     /// half: the card list comes back, so fullscreen capture and
     /// the input tunnel no longer have anything to drive.
     pub fn dismiss_viewport(&mut self) {
+        self.close_mapping();
         self.viewport_dismissed = true;
         self.game_fs = false;
         self.input_tun = false;
@@ -2913,11 +2928,18 @@ pub fn view(
     // forward loop just never sends Escape). The embedded core has
     // no window to post into — the pad reads egui key state directly
     // whenever the play view is up, no tunnel engagement needed.
+    if emu.mapping.open && (fs || emu.viewport_dismissed || emu.session.is_none()) {
+        emu.close_mapping();
+    }
+    if let Some(pad) = emu.session.as_mut().and_then(Session::pad_mut) {
+        pad.router.configure(cfg.gamepads.get(&emu.pad_section), emu.mapping.open);
+    }
+    let playing = interactive && cap_a > 0.5 && !emu.mapping.open;
     if let Some(Session::Psx(ps)) = emu.session.as_mut() {
         psx_pad_input(
             ui,
             ps,
-            interactive && cap_a > 0.5,
+            playing,
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
@@ -2925,7 +2947,7 @@ pub fn view(
         cps_pad_input(
             ui,
             cs,
-            interactive && cap_a > 0.5,
+            playing,
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
@@ -2933,7 +2955,7 @@ pub fn view(
         nes_pad_input(
             ui,
             ns,
-            interactive && cap_a > 0.5,
+            playing,
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
@@ -2941,7 +2963,7 @@ pub fn view(
         n64_pad_input(
             ui,
             ns,
-            interactive && cap_a > 0.5,
+            playing,
             (emu.render.n64_rumble, emu.render.n64_rumble_strength),
             &mut emu.tun_sent,
             &mut emu.pad_note,
@@ -2950,7 +2972,7 @@ pub fn view(
         snes_pad_input(
             ui,
             ss,
-            interactive && cap_a > 0.5,
+            playing,
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
@@ -2961,7 +2983,7 @@ pub fn view(
         n3ds_pad_input(
             ui,
             ns,
-            interactive && cap_a > 0.5,
+            playing,
             (stylus, &mut emu.stylus_armed),
             &mut emu.tun_sent,
             &mut emu.pad_note,
@@ -2970,7 +2992,7 @@ pub fn view(
         if let Some(n) = ps.gamepad.pump() {
             emu.pad_note = Some((n, std::time::Instant::now()));
         }
-        if interactive && cap_a > 0.5 {
+        if playing {
             state_keys(ui, &*ps, &mut emu.pad_note);
             if ui.input(|i| i.key_pressed(egui::Key::F9)) {
                 ps.request_dump();
@@ -2985,7 +3007,7 @@ pub fn view(
         if let Some(n) = ps.gamepad.pump() {
             emu.pad_note = Some((n, std::time::Instant::now()));
         }
-        if interactive && cap_a > 0.5 {
+        if playing {
             state_keys(ui, &*ps, &mut emu.pad_note);
             if ui.input(|i| i.key_pressed(egui::Key::F9)) {
                 ps.request_dump();
@@ -2999,7 +3021,7 @@ pub fn view(
         gba_pad_input(
             ui,
             gs,
-            interactive && cap_a > 0.5,
+            playing,
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
@@ -3007,7 +3029,7 @@ pub fn view(
         md_pad_input(
             ui,
             ms,
-            interactive && cap_a > 0.5,
+            playing,
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
@@ -3015,7 +3037,7 @@ pub fn view(
         dc_pad_input(
             ui,
             ds,
-            interactive && cap_a > 0.5,
+            playing,
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
@@ -3023,7 +3045,7 @@ pub fn view(
         sat_pad_input(
             ui,
             ss,
-            interactive && cap_a > 0.5,
+            playing,
             &mut emu.tun_sent,
             &mut emu.pad_note,
         );
@@ -3043,14 +3065,14 @@ pub fn view(
                 sent: &mut emu.tun_sent,
                 dbg: &mut emu.tun_dbg,
             },
-            interactive && cap_a > 0.5,
+            playing,
         );
     }
     // Gestures on the capture layer (Lacrima's CaptureContextMenuLayer
     // + double-click): double-click toggles game-fullscreen, right-
     // click opens the session menu. The interact region also stops
     // clicks from reaching the cards underneath.
-    if emu.session.is_some() && cap_a > 0.5 {
+    if emu.session.is_some() && cap_a > 0.5 && !emu.mapping.open {
         let cap = ui.interact(pres_rect, ui.scope_id().with("emu-capture-layer"), Sense::click());
         // On the 3DS touch screen a double tap is game input.
         let on_touch = match (emu.session.as_ref(), cap.interact_pointer_pos(), emu.tun_map) {
@@ -3712,7 +3734,7 @@ pub fn view(
         transport::icon_album_list(&painter, btn, emu.list_open, alpha);
 
         // Right cluster packs from the edge — session-only buttons take
-        // the outer slots: [layout][setup][sliders][tun][power], shrinking
+        // the outer slots: [layout][setup][mapping][sliders][tun][power], shrinking
         // to [layout][setup] while no capture runs (the capture-settings
         // and input-tunnel toggles only exist while a game is captured).
         // Narrow bands: a slot that would reach into the centered pause
@@ -3752,7 +3774,8 @@ pub fn view(
             .as_ref()
             .is_some_and(|s| s.external().is_some());
         let tun_on = session_on && has_win;
-        let n_right = [session_on, tun_on, session_on, upd_on, setup_on, covers_a > 0.001]
+        let map_on = session_on && !has_win && !emu.viewport_dismissed && cap_a > 0.5;
+        let n_right = [session_on, tun_on, session_on, map_on, upd_on, setup_on, covers_a > 0.001]
             .iter()
             .filter(|&&c| c)
             .count();
@@ -3785,11 +3808,30 @@ pub fn view(
         let pw_x = slot(session_on);
         let tun_x = slot(tun_on);
         let sliders_x = slot(session_on);
+        let map_x = slot(map_on);
         let upd_x = slot(upd_on);
         // The setup tile hides while a game captures or launches —
         // the dimmed app icon reads as noise over the band.
         let setup_x = slot(setup_on);
         let layout_x = slot(covers_a > 0.001);
+
+        if !map_x.is_nan() {
+            let rect = Rect::from_center_size(Pos2::new(map_x, cy), Vec2::splat(60.0 * s));
+            let sense = if interactive { Sense::click() } else { Sense::hover() };
+            let r = ui.interact(rect, ui.scope_id().with("emu-gamepad"), sense)
+                .on_hover_text("Controller Mapping")
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if r.clicked() {
+                if emu.mapping.open {
+                    emu.close_mapping();
+                } else if let Some(session) = &emu.session {
+                    emu.render_open = false;
+                    emu.mapping.open = true;
+                    emu.mapping.resume = !session.is_paused() && session.set_paused(true);
+                }
+            }
+            transport::icon_mapping(&painter, rect, emu.mapping.open, alpha);
+        }
 
         // Capture-settings toggle (Lacrima's ToggleRenderOptions) — the
         // sliders glyph; only exists while a session captures.
@@ -3802,6 +3844,7 @@ pub fn view(
             }
             .on_hover_text("Capture Settings");
             if r.clicked() {
+                emu.close_mapping();
                 emu.render_open = !emu.render_open;
             }
             if r.hovered() {
@@ -4045,6 +4088,7 @@ pub fn view(
             emu.toggle_viewport();
         }
         if toggle_pause {
+            emu.mapping.resume = false;
             if let Some(session) = &emu.session {
                 session.set_paused(!session.is_paused());
             }
@@ -4181,6 +4225,15 @@ pub fn view(
             if let Some(ss) = emu.session.as_ref().and_then(Session::sat) {
                 ss.set_upscale(emu.render.saturn_upscale as u32);
                 ss.set_texture_smoothing(emu.render.saturn_smooth);
+            }
+        }
+        if emu.mapping.open && let Some(session) = &mut emu.session {
+            let targets = session.pad_targets();
+            if let Some(pad) = session.pad_mut() {
+                let bank = cfg.gamepads.entry(emu.pad_section.clone()).or_default();
+                emu.settings_dirty |= emu.mapping.show(
+                    ui, pres_rect.intersect(item_area), &pad.router, bank, targets, interactive, alpha,
+                );
             }
         }
     } // !chrome_hidden
@@ -6674,7 +6727,7 @@ fn draw_session(
             }
         }
         }
-        if session.is_paused()
+        if session.is_paused() && !emu.mapping.open
             && (session.cps().is_some() || session.psx().is_some_and(|s| s.namco) || session.dc().is_some_and(dc::Session::is_arcade))
             && matches!(status, xenia::Status::Capturing)
         {

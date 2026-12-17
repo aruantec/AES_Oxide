@@ -622,6 +622,7 @@ fn pad_note(changed: &[(bool, String)], count: usize, last_count: usize) -> Opti
 /// raw codes are tracked and the common SDL ordinals supply
 /// Select(8)/Start(9), the same fallback `play_gpu` uses.
 pub struct Gamepad {
+    pub(super) router: super::mapping::Router,
     gilrs: Option<gilrs::Gilrs>,
     pressed: HashSet<(usize, u32)>,
     unknown: HashSet<(usize, u32)>,
@@ -671,6 +672,7 @@ impl Gamepad {
             .map_or(0, |g| g.gamepads().count());
         Self {
             gilrs,
+            router: Default::default(),
             pressed: HashSet::new(),
             unknown: HashSet::new(),
             last_count,
@@ -769,9 +771,13 @@ impl Gamepad {
         let g = self.gilrs.as_mut()?;
         // Pads that reported a connection change this pump, in order.
         let mut changed: Vec<gilrs::GamepadId> = Vec::new();
+        self.router.begin_frame();
         while let Some(ev) = g.next_event() {
             use gilrs::{Button, EventType};
             let id = usize::from(ev.id);
+            if let EventType::ButtonPressed(button, _) = ev.event {
+                self.router.press(id, button);
+            }
             match ev.event {
                 EventType::ButtonPressed(b, code) | EventType::ButtonRepeated(b, code) => {
                     let code = code.into_u32();
@@ -820,124 +826,29 @@ impl Gamepad {
         let count = g.gamepads().count();
         let note = pad_note(&states, count, self.last_count);
         self.last_count = count;
+        self.router.sample(g, &self.unknown);
         note
     }
 
-    /// Merged pad bitmask (aruanpsx `buttons::*` layout) across all
-    /// connected pads — d-pad, face buttons, triggers, Select/Start,
-    /// plus the left stick as a digital d-pad at 0.5.
     pub fn bits(&self) -> u16 {
-        self.collect(true)
+        self.digital() | self.router.directions
     }
 
-    /// `bits` without the left stick folded into the d-pad — for a core
-    /// with a real analog stick (`sticks`).
     pub(super) fn arcade_digital(&self, keyboard_pause: bool) -> u16 {
-        let pause = keyboard_pause || self.gilrs.as_ref().is_some_and(|g| {
-            g.gamepads().any(|(id, pad)| pad.is_pressed(gilrs::Button::RightThumb)
-                || self.unknown.contains(&(usize::from(id), 11)))
-        });
-        self.digital() | if pause { super::arcade_controls::PAUSE } else { 0 }
+        let pause = super::arcade_controls::PAUSE;
+        self.digital() | if keyboard_pause { pause } else { self.router.buttons & pause }
     }
 
     pub(super) fn dualshock_buttons(&self) -> u16 {
-        let mut buttons = self.digital();
-        if let Some(g) = &self.gilrs {
-            for (id, pad) in g.gamepads() {
-                for (key, ordinal, bit) in [
-                    (gilrs::Button::LeftThumb, 10, aruanps2::pad::BTN_L3),
-                    (gilrs::Button::RightThumb, 11, aruanps2::pad::BTN_R3),
-                ] {
-                    if pad.is_pressed(key) || self.unknown.contains(&(usize::from(id), ordinal)) {
-                        buttons |= bit;
-                    }
-                }
-            }
-        }
-        buttons
+        self.router.buttons
     }
 
     pub fn digital(&self) -> u16 {
-        self.collect(false)
+        self.router.buttons & !(aruanps2::pad::BTN_L3 | aruanps2::pad::BTN_R3)
     }
 
-    /// Left and right stick (-1..1, up positive), each the most
-    /// deflected one across connected pads.
     pub fn sticks(&self) -> ([f32; 2], [f32; 2]) {
-        use gilrs::Axis;
-        let (mut l, mut r) = ([0.0f32; 2], [0.0f32; 2]);
-        let Some(g) = &self.gilrs else {
-            return (l, r);
-        };
-        let mag = |v: [f32; 2]| v[0] * v[0] + v[1] * v[1];
-        for (_, pad) in g.gamepads() {
-            let pl = [pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)];
-            let pr = [pad.value(Axis::RightStickX), pad.value(Axis::RightStickY)];
-            if mag(pl) > mag(l) {
-                l = pl;
-            }
-            if mag(pr) > mag(r) {
-                r = pr;
-            }
-        }
-        (l, r)
-    }
-
-    fn collect(&self, stick_dpad: bool) -> u16 {
-        use aruanpsx::buttons as b;
-        use gilrs::{Axis, Button};
-        let mut bits = 0u16;
-        let Some(g) = &self.gilrs else {
-            return bits;
-        };
-        for (id, pad) in g.gamepads() {
-            let id = usize::from(id);
-            for (btn, mask) in [
-                (Button::DPadUp, b::UP),
-                (Button::DPadDown, b::DOWN),
-                (Button::DPadLeft, b::LEFT),
-                (Button::DPadRight, b::RIGHT),
-                (Button::South, b::CROSS),
-                (Button::East, b::CIRCLE),
-                (Button::West, b::SQUARE),
-                (Button::North, b::TRIANGLE),
-                (Button::LeftTrigger, b::L1),
-                (Button::RightTrigger, b::R1),
-                (Button::LeftTrigger2, b::L2),
-                (Button::RightTrigger2, b::R2),
-                (Button::Start, b::START),
-                (Button::Select, b::SELECT),
-            ] {
-                if pad.is_pressed(btn) {
-                    bits |= mask;
-                }
-            }
-            // Generic-HID fallback — SDL ordinals when gilrs reports
-            // the menu buttons as unknown.
-            if self.unknown.contains(&(id, 8)) {
-                bits |= b::SELECT;
-            }
-            if self.unknown.contains(&(id, 9)) {
-                bits |= b::START;
-            }
-            if !stick_dpad {
-                continue;
-            }
-            let (x, y) = (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY));
-            if x < -0.5 {
-                bits |= b::LEFT;
-            }
-            if x > 0.5 {
-                bits |= b::RIGHT;
-            }
-            if y > 0.5 {
-                bits |= b::UP;
-            }
-            if y < -0.5 {
-                bits |= b::DOWN;
-            }
-        }
-        bits
+        (self.router.sticks[0], self.router.sticks[1])
     }
 }
 

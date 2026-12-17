@@ -1508,6 +1508,16 @@ pub(crate) fn icon_viewport(painter: &egui::Painter, rect: Rect, shown: bool, al
     ));
 }
 
+/// Face buttons for the controller mapping overlay.
+pub(crate) fn icon_mapping(painter: &egui::Painter, rect: Rect, open: bool, alpha: f32) {
+    let c = (if open { LIT } else { DIM }).gamma_multiply(alpha);
+    let k = rect.height() / 100.0;
+    for (x, y) in [(50., 23.), (23., 50.), (50., 77.)] {
+        painter.circle_stroke(cv(rect, 100., x, y), 11. * k, Stroke::new(6. * k, c));
+    }
+    painter.circle_filled(cv(rect, 100., 77., 50.), 14. * k, c);
+}
+
 /// Capture-settings glyph (Lacrima's ToggleRenderOptions button):
 /// two horizontal slider tracks with filled knob dots at different
 /// positions. Lit while the render-options panel is open.

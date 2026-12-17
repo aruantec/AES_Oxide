@@ -304,6 +304,17 @@ downloads it into `%LOCALAPPDATA%\AES_Oxide\Tools` automatically (no PATH needed
 App data (settings, metadata/cover caches, stream cache, tools) lives under
 `%LOCALAPPDATA%\AES_Oxide`.
 
+## Testing
+
+Run `cargo test-ui` for interface edits. It uses Cargo's incremental test build and
+runs the mapping, controls, layout and settings checks without starting emulators.
+The first run still compiles dependencies. For a single module, use a filter such
+as `cargo test --locked emulation::mapping::` and check that it matched tests.
+
+Run `cargo test --release --locked` for core, renderer or cross-cutting changes.
+If GPU tests stall when run together, append `-- --test-threads=1` to run them
+sequentially. Both CI workflows run the full release suite.
+
 ## Disclaimer
 
 This software is a personal research project made for **research and learning purposes

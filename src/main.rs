@@ -4537,6 +4537,7 @@ impl AesRustApp {
                     && !emu.cfg_ov.is_open()
                     && !emu.prof_prompt.is_open()
                     && !emu.render_open
+                    && !emu.mapping.open
                     && !ui.ctx().text_edit_focused()
                     && ui
                         .ctx()
@@ -4553,6 +4554,7 @@ impl AesRustApp {
                     && !emu.cfg_ov.is_open()
                     && !emu.prof_prompt.is_open()
                     && !emu.render_open
+                    && !emu.mapping.open
                     && !ui.ctx().text_edit_focused()
                 {
                     let owner = emu_key_owner(
@@ -5070,6 +5072,8 @@ impl AesRustApp {
                             emu.search.close(ui.ctx());
                         } else if nav.target() == View::Recomp && decomp.search.is_open() {
                             decomp.search.close(ui.ctx());
+                        } else if emu.mapping.open && nav.target() == View::Emulation {
+                            emu.close_mapping();
                         } else if emu.render_open || decomp.render_open {
                             // The capture render-options panel closes
                             // like the other overlays — either view's.
