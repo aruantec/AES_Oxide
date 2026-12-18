@@ -33,7 +33,10 @@ float fbm(vec2 p) {
 void mainImage( out vec4 fragColor, in vec2 fragCoord )
 {
     vec2 res = iResolution.xy;
-    vec2 uv = (fragCoord - 0.5 * res) / res.y;
+    // Anchor the ambience to the movable record. Leave the canvas unchanged when hidden.
+    bool vinyl = u_disc.w > 0.5;
+    vec2 origin = vinyl ? u_disc.xy : 0.5 * res;
+    vec2 uv = (fragCoord - origin) / (vinyl ? max(4.0 * u_disc.z, 1.0) : res.y);
     vec2 uvScreen = fragCoord.xy / res;
 
     // Soft cover-color gradient background only (~40% opacity).
@@ -95,5 +98,9 @@ void mainImage( out vec4 fragColor, in vec2 fragCoord )
         col += vec3(1.0) * bass;
     }
 
+    if (vinyl) {
+        float halo = 1.0 - smoothstep(0.25, 0.48, d);
+        col *= 0.13 + 0.36 * halo;
+    }
     fragColor = vec4(col * u_fade, 1.0);
 }

@@ -6,7 +6,8 @@ mod overlay;
 use super::{Session, psx};
 use crate::settings::{PadMap, PadProfiles};
 use gilrs::{Axis, Button};
-pub(super) use overlay::Editor;
+pub(super) use overlay::{Editor, settings_controls};
+pub(crate) use overlay::{ice_combo, settings_combo};
 use std::collections::HashSet;
 
 // Indices match the shared digital packet. Bits 1 and 2 are the thumb clicks.
@@ -202,6 +203,7 @@ impl Session {
             Self::Ps2(s) => &mut s.gamepad,
             Self::Psp(s) => &mut s.gamepad,
             Self::Cps(s) => &mut s.gamepad,
+            Self::Dos(s) => &mut s.gamepad,
             Self::Nes(s) => &mut s.gamepad,
             Self::Snes(s) => &mut s.gamepad,
             Self::Gba(s) => &mut s.gamepad,
@@ -250,6 +252,7 @@ impl Session {
                 t[2] = "R3";
             }
             Self::Psp(_) => t[8..12].copy_from_slice(&["", "", "L", "R"]),
+            Self::Dos(_) => { t[0] = "Esc"; t[3] = "Enter"; t[8..].copy_from_slice(&["", "", "", "", "Shift", "Ctrl", "Space", "Alt"]); }
             Self::Nes(_) => t[8..].copy_from_slice(&["", "", "", "", "Turbo A", "A", "B", "Turbo B"]),
             Self::Snes(_) | Self::N3ds(_) => {
                 t[8..].copy_from_slice(&["", "", "L", "R", "X", "A", "B", "Y"])

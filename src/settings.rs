@@ -131,6 +131,8 @@ impl Default for Clock {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Effects {
+    /// Allow the current song to color controls and visual effects.
+    pub song_tint: bool,
     pub show_lacrima: bool,
     /// Tint the rain drops with the cover palette (like the
     /// cover-colored shadertoys) instead of white.
@@ -161,6 +163,7 @@ fn unset_shadertoy_to_default(e: &mut Effects) {
 impl Default for Effects {
     fn default() -> Self {
         Self {
+            song_tint: true,
             show_lacrima: false,
             lacrima_cover_color: false,
             lacrima_count: 100,
@@ -555,6 +558,10 @@ pub struct Emulation {
     pub stats: Option<StatsOpts>,
     /// Slug set of the Re/Decomp view's "Favorites" tab.
     pub decomp_favorites: Vec<String>,
+    #[serde(default)]
+    pub decomp_recent: Vec<String>,
+    #[serde(default)]
+    pub decomp_latest_seen: String,
     /// Per-slug exe choices for multi-exe re/decomp installs — the
     /// play exe and an optional setup launcher, paths relative to
     /// the install dir so they survive a moved tree.
@@ -851,6 +858,8 @@ impl Default for Emulation {
             render: Default::default(),
             stats: None,
             decomp_favorites: Default::default(),
+            decomp_recent: vec![],
+            decomp_latest_seen: String::new(),
             decomp_bins: Default::default(),
         }
     }
@@ -1206,6 +1215,15 @@ mod tests {
     /// Volume persists: it round-trips through Settings.json and a
     /// pre-Volume settings file defaults to the knob's 0.8 instead
     /// of deserializing to 0 (silence on upgrade).
+    #[test]
+    fn song_tint_defaults_on_and_persists_when_disabled() {
+        let mut effects: Effects = serde_json::from_str("{}").unwrap();
+        assert!(effects.song_tint);
+        effects.song_tint = false;
+        let saved = serde_json::to_string(&effects).unwrap();
+        assert!(!serde_json::from_str::<Effects>(&saved).unwrap().song_tint);
+    }
+
     #[test]
     fn volume_persists_and_defaults() {
         assert_eq!(Audio::default().volume, 0.8);

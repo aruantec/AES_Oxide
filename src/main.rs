@@ -24,6 +24,7 @@ mod paint;
 mod particles;
 mod search_pill;
 mod settings;
+mod shelves;
 mod taskbar;
 mod shadertoy;
 mod shared_tex;
@@ -68,6 +69,17 @@ const NAV_FADE_SECS: f32 = 0.55;
 /// (Lacrima's MusicListView Height=266), scaled by ui_scale().
 const ALBUM_ROW_H: f32 = 266.0;
 const ALBUM_ROW_MARGIN_BOTTOM: f32 = 10.0;
+
+fn shelf_separator(s: f32, alpha: f32) -> Stroke {
+    Stroke::new(s.max(1.0), Color32::from_white_alpha((51.0 * alpha) as u8))
+}
+
+/// Reserve the controls first, so collapsing the tiles never moves their toggle.
+fn split_footer(area: Rect, height: f32) -> (Rect, Rect) {
+    let y = (area.bottom() - height).max(area.top());
+    (Rect::from_min_max(area.min, Pos2::new(area.right(), y)),
+     Rect::from_min_max(Pos2::new(area.left(), y), area.max))
+}
 
 fn album_row_rect(content: Rect, s: f32) -> Rect {
     let h = ALBUM_ROW_H * s;
@@ -165,6 +177,10 @@ enum Nav {
 }
 
 impl Nav {
+    fn allows_widget_menu(&self, interactive: bool, mini: bool) -> bool {
+        interactive && !mini && matches!(self, Nav::Settled(View::Main))
+    }
+
     fn alpha(&self, v: View) -> f32 {
         match self {
             Nav::Settled(cur) => (v == *cur) as u8 as f32,
@@ -927,7 +943,7 @@ struct AesRustApp {
     /// and the mini slot's art. DISPLAYED art only: a fresh track's
     /// cover stages in `palette_pending` and lands here at the same
     /// promotion as its palette (playback actually audible).
-    playing_cover: Option<egui::TextureHandle>,
+    playing_cover: Option<PlayingCover>,
     widget_edit: bool,
     settings: settings::Settings,
     nav: Nav,
@@ -944,11 +960,11 @@ struct AesRustApp {
     /// Created lazily on first play — errors (no output device) just
     /// leave it None.
     player: Option<audio::AudioPlayer>,
-    waveform: Vec<f32>,
+    waveform: audio::waveform::Overview,
     /// Damped copy of `waveform` — the bar paints this so progressive
     /// generation snapshots ease in instead of popping.
     waveform_shown: Vec<f32>,
-    waveform_rx: Option<std::sync::mpsc::Receiver<Vec<f32>>>,
+    waveform_rx: Option<std::sync::mpsc::Receiver<audio::waveform::Overview>>,
     /// Flag the previous generation checks so stale results are dropped.
     waveform_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     waveform_loading: bool,
@@ -975,6 +991,7 @@ struct AesRustApp {
     /// armed — the promote gate compares against it to know the
     /// decode thread applied THIS open (not a stale one).
     palette_gen: u64,
+    recent_track: Option<(Option<u64>, shelves::Entry)>,
     /// The running palette crossfade (see PaletteFade).
     palette_fade: Option<PaletteFade>,
     search: search_pill::SearchPill,
@@ -1868,6 +1885,12 @@ fn app_font_definitions() -> egui::FontDefinitions {
         }
         false
     };
+    if load_font(&mut defs, "oxide-bold", r"C:\Windows\Fonts\segoeuib.ttf") {
+        defs.families.insert(
+            egui::FontFamily::Name("oxide-bold".into()),
+            vec!["oxide-bold".into()],
+        );
+    }
     if load_font(&mut defs, "consolas-bold", r"C:\Windows\Fonts\consolab.ttf") {
         defs.families.insert(
             egui::FontFamily::Name(logo::CONSOLAS_BOLD_FAMILY.into()),
@@ -1995,6 +2018,7 @@ impl AesRustApp {
     }
 
     fn new(cc: &eframe::CreationContext<'_>, mut settings: settings::Settings) -> Self {
+        icons::install_pointer(&cc.egui_ctx);
         // Migrate a persisted absolute ScaleFactor into the manual
         // offset: effective = monitor DPI base x manual. A factor that
         // matched the display maps to 1.0 (pure auto); anything else
@@ -2018,7 +2042,7 @@ impl AesRustApp {
         boot_mark("fonts loaded");
         emulation::prepare_ps2(&settings.emulation);
         let mut transport = transport::Transport::new();
-        transport.cover_layout = settings.carousel.layout_mode.min(2);
+        transport.cover_layout = settings.carousel.layout_mode.min(3);
         transport.repeat = match settings.audio.repeat_mode {
             1 => transport::RepeatMode::All,
             2 => transport::RepeatMode::One,
@@ -2064,7 +2088,7 @@ impl AesRustApp {
 
         let mut app = Self {
             icons: icons::load(&cc.egui_ctx),
-            menu_scales: [1.0; 4],
+            menu_scales: [0.0; 4],
             // Positions are session-only so this is always None on a
             // fresh launch → the work-area centering below runs.
             centered: if settings.window.mini {
@@ -2179,7 +2203,7 @@ impl AesRustApp {
             albums: initial_albums,
             album_row: album_row::AlbumRow::new(),
             player: None,
-            waveform: Vec::new(),
+            waveform: Default::default(),
             waveform_shown: Vec::new(),
             waveform_rx: None,
             waveform_cancel: None,
@@ -2192,10 +2216,15 @@ impl AesRustApp {
             spectrum_colors: None,
             palette_pending: None,
             palette_gen: 0,
+            recent_track: None,
             palette_fade: None,
             search: search_pill::SearchPill::default(),
             album_search: search_pill::SearchPill::default(),
-            carousel: carousel::Carousel::new(),
+            carousel: {
+                let mut c = carousel::Carousel::new();
+                c.shelves = shelves::Shelves::load("AudioShortcuts.json");
+                c
+            },
             track_info_rx: None,
             tag_editor: tag_editor::TagEditor::new(),
             url_prompt: url_prompt::UrlPrompt::new(),
@@ -2230,6 +2259,8 @@ impl AesRustApp {
             emu: emulation::EmuView::new(),
             started: std::time::Instant::now(),
         };
+        widgets::upgrade_home_layout(&mut app.clock, &mut app.player_widget,
+            &mut app.player_info, app.settings.widget_canvas);
         boot_mark("app struct built");
         // Capture-shader pipelines live on the GPU — created once with
         // the wgpu render state like the shadertoy background.
@@ -2245,6 +2276,9 @@ impl AesRustApp {
             .map(emulation::cap_shader::CaptureShader::new);
         boot_mark("cap_shader ready");
         // Restore persisted per-section game lists onto the tiles.
+        if let Some(root) = settings::data_root() {
+            emulation::EmuView::prepare_dos(&mut app.settings.emulation, &root.join("Settings/DOS.json"));
+        }
         app.emu.seed_games(&app.settings.emulation);
         // No scan runs without music roots — the last session's album
         // (virtual ones carry their tracks already) reopens now or
@@ -2291,6 +2325,14 @@ impl AesRustApp {
     /// working when nothing else schedules a repaint (minimized, or a
     /// view with no per-frame animation).
     fn tick_playback(&mut self, ctx: &egui::Context) {
+        if let Some((Some(generation), entry)) = &self.recent_track
+            && self.playing_track.as_ref() == Some(&entry.path)
+            && self.player.as_ref().is_some_and(|p| p.load_gen() != *generation
+                && !p.failed() && !p.position().is_zero())
+        {
+            let (_, entry) = self.recent_track.take().unwrap();
+            self.carousel.record_play(entry);
+        }
         // URL-item stream resolved — open the direct stream url
         // (Lacrima: OpenMediaItemAsync -> ResolveMediaSourceAsync ->
         // PlayFile; the worker already tried bestaudio then best).
@@ -2328,8 +2370,11 @@ impl AesRustApp {
                             // A dead decode thread reports Err — drop
                             // the bricked player so the next play
                             // lazily recreates a working one.
+                            let generation = p.load_gen();
                             if p.open_stream(&stream, &key).is_err() {
                                 self.player = None;
+                            } else if let Some((gen_at_open, _)) = &mut self.recent_track {
+                                *gen_at_open = Some(generation);
                             }
                         }
                         // Stream waveform: read-only consumer of that
@@ -2342,7 +2387,7 @@ impl AesRustApp {
                         // The outgoing waveform stayed up through the
                         // resolve — swap to the spinner only now that
                         // the new stream is actually starting.
-                        self.waveform.clear();
+                        self.waveform = Default::default();
                         self.waveform_shown.clear();
                         self.waveform_loading = true;
                         let cancel =
@@ -2475,6 +2520,8 @@ impl AesRustApp {
         // The new playing item owns the selection and gets scrolled
         // into view (transport steps land here too).
         self.carousel.reveal(&track);
+        // Keep the source album even if browsing changes while a stream resolves.
+        self.recent_track = self.carousel.shortcut(&track).map(|entry| (None, entry));
         // The gradient follows the track's own art.
         if library::is_url(&track) {
             // Play and prefetch share one canonical URL, even for mix links.
@@ -2580,15 +2627,18 @@ impl AesRustApp {
             if let Some(p) = self.player.as_ref() {
                 // Dead decode thread — recycle so the next play
                 // lazily creates a working player.
+                let generation = p.load_gen();
                 if p.open(&track).is_err() {
                     self.player = None;
+                } else if let Some((gen_at_open, _)) = &mut self.recent_track {
+                    *gen_at_open = Some(generation);
                 }
             }
             self.playing_track = Some(track.clone());
             if let Some(c) = self.waveform_cancel.take() {
                 c.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            self.waveform.clear();
+            self.waveform = Default::default();
             self.waveform_shown.clear();
             self.trailing_silence_s = 0.0;
             self.silence_entered = None;
@@ -2624,6 +2674,7 @@ impl AesRustApp {
             return;
         };
         self.carousel.reveal(&track);
+        self.recent_track = None;
         if library::is_url(&track) {
             // The remote thumb rides the same fetch worker as a real
             // play — the stream itself is NOT resolved (no playback).
@@ -2651,15 +2702,8 @@ impl AesRustApp {
                 &self.settings.spectrum.gradient,
                 img.clone(),
             );
-            if let Some(img) = &img {
-                self.playing_cover = Some(shared_tex::load_tex(
-                    ctx,
-                    "player-cover",
-                    img.clone(),
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
-            self.waveform.clear();
+            self.playing_cover = img.map(|image| PlayingCover::new(ctx, image));
+            self.waveform = Default::default();
             self.waveform_shown.clear();
             self.waveform_loading = true;
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3074,11 +3118,10 @@ impl AesRustApp {
             // crossfade stalls until the next OS event arrives.
             ui.ctx().request_repaint();
         }
-        self.logo.advance(dt, "AES Oxide");
-        // A glitch burst freezes mid-scramble if repaints stop —
-        // keep frames coming until it plays out.
-        if self.logo.glitching() {
-            ui.ctx().request_repaint();
+        if self.settings.effects.animate_title && !is_fullscreen {
+            // Use wall time across idle frames and wake only for the next glitch step.
+            self.logo.advance(ui.input(|i| i.unstable_dt), "AES Oxide");
+            ui.ctx().request_repaint_after(self.logo.next_step());
         }
 
         let radius = if maximized || is_fullscreen {
@@ -3116,6 +3159,7 @@ impl AesRustApp {
                     toy.callback(
                         f32::from(radius) * ui.ctx().pixels_per_point(),
                         alpha_main,
+                        self.settings.effects.song_tint,
                     ),
                 ));
                 // The shader animates — keep the frame loop going.
@@ -3303,7 +3347,8 @@ impl AesRustApp {
                             .as_ref()
                             .map(|p| p.duration().as_secs_f64())
                             .unwrap_or(0.0);
-                        self.trailing_silence_s = trailing_silence_seconds(&self.waveform, dur);
+                        let tail = self.waveform.silent_tail * dur;
+                        self.trailing_silence_s = if tail >= 1. { tail } else { 0. };
                         break;
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -3313,13 +3358,13 @@ impl AesRustApp {
         // Display-side smoothing: buckets damp toward the latest
         // snapshot so streamed generation sweeps in smoothly (and a
         // cache hit gets a quick grow-in rather than a pop).
-        if self.waveform_shown.len() != self.waveform.len() {
-            self.waveform_shown = vec![0.0; self.waveform.len()];
+        if self.waveform_shown.len() != self.waveform.levels.len() {
+            self.waveform_shown = vec![0.0; self.waveform.levels.len()];
         }
-        if !self.waveform.is_empty() {
+        if !self.waveform.levels.is_empty() {
             let k = 1.0 - (-14.0 * dt).exp();
             let mut settled = true;
-            for (s, &t) in self.waveform_shown.iter_mut().zip(self.waveform.iter()) {
+            for (s, &t) in self.waveform_shown.iter_mut().zip(self.waveform.levels.iter()) {
                 *s += (t - *s) * k;
                 if (t - *s).abs() > 0.003 {
                     settled = false;
@@ -3537,14 +3582,7 @@ impl AesRustApp {
                                 &settings.spectrum.gradient,
                                 img.clone(),
                             );
-                            if let Some(img) = img {
-                                *playing_cover = Some(shared_tex::load_tex(
-                                    ui.ctx(),
-                                    "player-cover",
-                                    img,
-                                    egui::TextureOptions::LINEAR,
-                                ));
-                            }
+                            *playing_cover = img.map(|image| PlayingCover::new(ui.ctx(), image));
                         }
                     }
                     *playing_cover_rx = None;
@@ -3605,14 +3643,7 @@ impl AesRustApp {
                     // The displayed cover (vinyl label, mini slot)
                     // lands with the palette — the mini view
                     // crossfades the swap itself.
-                    *playing_cover = pp.img.map(|img| {
-                        shared_tex::load_tex(
-                            ui.ctx(),
-                            "player-cover",
-                            img,
-                            egui::TextureOptions::LINEAR,
-                        )
-                    });
+                    *playing_cover = pp.img.map(|image| PlayingCover::new(ui.ctx(), image));
                 }
             }
         }
@@ -3647,7 +3678,7 @@ impl AesRustApp {
                 &mut settings.widget_canvas,
                 frame_rect,
                 content,
-                MENU_DOCK_HEIGHT - MENU_DOCK_OVERLAP + (MENU_BUTTON_HEIGHT + MENU_ICON_SIZE) * 0.5,
+                dock_scale(content, s) * DOCK_RESERVE / s,
                 s,
             )
         } else {
@@ -3808,15 +3839,9 @@ impl AesRustApp {
             && !emu_close.open
             && !app_exit.open
             && !shader_upd.open;
-        // The scrollbar grab zone owns the window's bottom edge in the
-        // Music view: suppress the resize grip over the same rect so
-        // presses reach the scrollbar instead of starting a resize.
-        // Inset horizontally by the grip width — the full-width band
-        // used to swallow the bottom corner resize handles, leaving no
-        // working grip in these views.
-        let resize_exclude = if !settings.window.mini
-            && ((nav.target() == View::Music && transport.album_list_open)
-                || (nav.target() == View::Emulation && emu.list_open))
+        // Only compact music can still put the scrollbar on the resize edge.
+        let resize_exclude = if !settings.window.mini && nav.target() == View::Music
+            && transport.album_list_open && transport.compact_mix() >= 0.999
         {
             let row = album_row_rect(content, s);
             let zone = album_row::AlbumRow::scroll_zone(row, s);
@@ -3827,10 +3852,24 @@ impl AesRustApp {
         } else {
             None
         };
+        let track_color = active_cover_color(settings.effects.song_tint, player.as_ref().map(|p| p.state()),
+            playing_cover.as_ref().map(|cover| cover.accent));
+        // Keep the decoded palette cached so re-enabling tint works mid-song.
+        let song_palette = spectrum_colors.as_deref().filter(|_| settings.effects.song_tint);
+        let oxide_accent = track_color.map(waveform_bar::readable_accent);
+        // Refresh before painting any view, even when playback stops outside Audio.
+        set_song_tint(ui.ctx(), if settings.window.mini { None } else { oxide_accent });
+        if let Some(color) = song_tint(ui.ctx()) {
+            let visuals = ui.visuals_mut();
+            visuals.selection.bg_fill = Color32::from_gray(24).lerp_to_gamma(color, 0.35);
+            visuals.selection.stroke.color = color;
+            visuals.hyperlink_color = color;
+        }
         lacrima_window_frame(
             ui,
             "AES Oxide",
             logo,
+            oxide_accent,
             elapsed,
             back_icon,
             back_alpha,
@@ -3845,23 +3884,20 @@ impl AesRustApp {
             resize_exclude,
             &mut fs_exit_req,
             &mut fs_enter_req,
-            |ui| {
-                // Right-click menu like Lacrima's view context menu —
-                // suppressed over the albums strip, which has its own.
-                let resp = ui.interact(content, egui::Id::unique("content-area"), Sense::click());
-                let over_album_row = nav.target() == View::Music
-                    && ui
-                        .ctx()
-                        .input(|i| i.pointer.latest_pos())
-                        .map(|p| album_row_rect(content, s).contains(p))
-                        .unwrap_or(false);
-                if !settings.window.mini
-                    && !tag_editor.is_open()
-                    && !url_prompt.is_open()
-                    && !fs_exit.open
-                {
-                    resp.context_menu(|ui| {
-                        if !over_album_row {
+            emu,
+            nav.target() == View::Emulation && !*settings_open,
+            search,
+            nav.target() == View::Music && !*settings_open && !tag_editor.is_open() && !upd.open,
+            decomp,
+            nav.target() == View::Recomp && !*settings_open && !upd.open,
+            |ui, emu, search, decomp| {
+                // Only the main view owns the widget menu. Don't register a
+                // full-area click target behind the other views' menus.
+                let widget_menu_active = nav.allows_widget_menu(view_interactive, settings.window.mini)
+                    && !*settings_open && !upd.open;
+                if widget_menu_active {
+                    ui.interact(content, egui::Id::unique("content-area"), Sense::click())
+                        .context_menu(|ui| {
                             widget_menu(
                                 ui,
                                 &mut clock.frame,
@@ -3873,8 +3909,7 @@ impl AesRustApp {
                                 frame_rect,
                                 s,
                             );
-                        }
-                    });
+                        });
                 }
 
                 let mut ended = false;
@@ -3934,7 +3969,7 @@ impl AesRustApp {
                             album_row,
                             player.as_ref(),
                             playing_track.as_deref(),
-                            playing_cover.as_ref(),
+                            playing_cover.as_ref().map(|cover| &cover.texture),
                             palette_pending.is_some(),
                             stream_loading,
                             waveform_shown,
@@ -3949,7 +3984,7 @@ impl AesRustApp {
                                 settings.carousel.grid_bg[1],
                                 settings.carousel.grid_bg[2],
                             ),
-                            spectrum_colors.as_deref(),
+                            song_palette,
                             Color32::from_rgb(
                                 settings.audio.volume_knob_color[0],
                                 settings.audio.volume_knob_color[1],
@@ -4166,7 +4201,7 @@ impl AesRustApp {
                     if a > 0.0 {
                         ui.set_opacity(a);
                         if let Some(i) =
-                            main_menu(ui, icons, menu_scales, view_interactive, *settings_open, s)
+                            main_menu(ui, icons, menu_scales, view_interactive, s, oxide_accent)
                         {
                             menu_activate(i, menu_entries(icons).len(), settings_open, nav);
                         }
@@ -4179,7 +4214,10 @@ impl AesRustApp {
                             widget_scale,
                         );
                         ended = cout.ended;
-                        let pout = player_widget.ui(
+                        let state = player.as_ref().map_or(audio::PlayerState::Stopped, |p| p.state());
+                        let playing = state == audio::PlayerState::Playing;
+                        let tint = track_color;
+                        let mut pout = player_widget.ui(
                             ui,
                             widget_area,
                             frame_rect,
@@ -4187,7 +4225,7 @@ impl AesRustApp {
                             view_interactive,
                             elapsed,
                             widget_scale,
-                            playing_cover.as_ref(),
+                            playing_cover.as_ref().map(|cover| &cover.texture),
                             player
                                 .as_ref()
                                 .map(|p| p.position().as_secs_f64())
@@ -4196,12 +4234,45 @@ impl AesRustApp {
                                 .as_ref()
                                 .map(|p| p.duration().as_secs_f64())
                                 .unwrap_or(0.0),
-                            player
-                                .as_ref()
-                                .map(|p| p.state() == audio::PlayerState::Playing)
-                                .unwrap_or(false),
+                            state,
                         );
                         ended = ended || pout.ended;
+                        // PlayerInfo strip — the active item's
+                        // title/artist/album + "position / duration".
+                        let info_track = playing_track
+                            .as_deref()
+                            .map(|tp| carousel.display_for(tp));
+                        let (iout, step, seek, toggle) = player_info.ui(
+                            ui,
+                            widget_area,
+                            frame_rect,
+                            *widget_edit && view_interactive,
+                            elapsed,
+                            widget_scale,
+                            info_track
+                                .as_ref()
+                                .map(|(t, a, al)| (t.as_str(), a.as_str(), al.as_str())),
+                            player
+                                .as_ref()
+                                .map(|p| p.position().as_secs_f64())
+                                .unwrap_or(0.0),
+                            player
+                                .as_ref()
+                                .map(|p| p.duration().as_secs_f64())
+                                .unwrap_or(0.0),
+                            playing, waveform_shown, tint, view_interactive, waveform_bar,
+                        );
+                        if let Some(cur) = playing_track.as_deref() {
+                            let wrap = transport.repeat == transport::RepeatMode::All;
+                            match step {
+                                transport::Step::Prev if player.as_ref().is_some_and(|p| p.position().as_secs_f64() > 3.) => pout.seek = Some(0.),
+                                transport::Step::Prev => play_path = carousel.step_path(cur, -1, wrap),
+                                transport::Step::Next => play_path = carousel.step_path(cur, 1, wrap),
+                                transport::Step::None => {}
+                            }
+                        }
+                        pout.seek = seek.or(pout.seek);
+                        pout.toggle_play |= toggle;
                         // The ring is a circular seek bar; the arm click
                         // toggles play/pause (SetPositionCommand /
                         // TogglePlayCommand).
@@ -4224,30 +4295,6 @@ impl AesRustApp {
                                 _ => transport.request_play(),
                             }
                         }
-                        // PlayerInfo strip — the active item's
-                        // title/artist/album + "position / duration".
-                        let info_track = playing_track
-                            .as_deref()
-                            .map(|tp| carousel.display_for(tp));
-                        let iout = player_info.ui(
-                            ui,
-                            widget_area,
-                            frame_rect,
-                            *widget_edit && view_interactive,
-                            elapsed,
-                            widget_scale,
-                            info_track
-                                .as_ref()
-                                .map(|(t, a, al)| (t.as_str(), a.as_str(), al.as_str())),
-                            player
-                                .as_ref()
-                                .map(|p| p.position().as_secs_f64())
-                                .unwrap_or(0.0),
-                            player
-                                .as_ref()
-                                .map(|p| p.duration().as_secs_f64())
-                                .unwrap_or(0.0),
-                        );
                         ended = ended || iout.ended;
                         if ended && widget_scale >= s * 0.999 {
                             // A layout edited at full size defines its own reference window.
@@ -4256,6 +4303,7 @@ impl AesRustApp {
                         for r in [cout.menu_resp, pout.menu_resp, iout.menu_resp]
                             .into_iter()
                             .flatten()
+                            .filter(|_| widget_menu_active)
                         {
                             r.context_menu(|ui| {
                                 widget_menu(
@@ -4318,6 +4366,8 @@ impl AesRustApp {
                                         carousel,
                                         player.as_ref(),
                                         playing_track.as_deref(),
+                                        playing_cover.as_ref(),
+                                        track_color,
                                         stream_loading,
                                         waveform_shown,
                                         *waveform_loading,
@@ -4327,12 +4377,11 @@ impl AesRustApp {
                                         &settings.spectrum,
                                         &settings.carousel,
                                         &mut settings.equalizer,
-                                        spectrum_colors.as_deref(),
-                                        Color32::from_rgb(
-                                            settings.audio.volume_knob_color[0],
-                                            settings.audio.volume_knob_color[1],
-                                            settings.audio.volume_knob_color[2],
-                                        ),
+                                        song_palette,
+                                        oxide_accent.unwrap_or_else(|| {
+                                            let [r, g, b] = settings.audio.volume_knob_color;
+                                            Color32::from_rgb(r, g, b)
+                                        }),
                                         search,
                                         album_search,
                                         radius,
@@ -4353,6 +4402,20 @@ impl AesRustApp {
                                     );
                                     seek_secs = sk;
                                     play_path = play;
+                                    if let Some(kind) = carousel.shelves.requested.take() {
+                                        search.text.clear();
+                                        album_row.clear_selection();
+                                        carousel.open_playlist(kind, |entry| {
+                                            if library::is_url(&entry.path) {
+                                                library::CoverSrc::web_for(&entry.path.to_string_lossy())
+                                            } else {
+                                                Some(library::CoverSrc::Tag(entry.path.clone()))
+                                            }
+                                        });
+                                        *album_cover_rx = None;
+                                        let paths = carousel.item_paths().map(|(_, p, _)| p.to_owned()).collect();
+                                        *url_info_rx = Some(library::spawn_url_info(paths, carousel.album_title()));
+                                    }
                                     edit_path = ed;
                                     prompt_kind = pr;
                                     delete_path = or_pending(delete_path.take(), del);
@@ -4430,7 +4493,7 @@ impl AesRustApp {
                 if emu.row.take_sel_touched() {
                     *emu_sel_owner = SelOwner::Albums;
                 }
-                if emu.cards.take_sel_touched() {
+                if emu.playlist.as_deref_mut().unwrap_or(&mut emu.cards).take_sel_touched() {
                     *emu_sel_owner = SelOwner::Cards;
                 }
                 // Emulation game-list edits (Add Roms / Scan Folder /
@@ -4515,11 +4578,10 @@ impl AesRustApp {
                     && !emu.mapping.open
                     && !ui.ctx().text_edit_focused()
                 {
-                    let owner = emu_key_owner(
-                        *emu_sel_owner,
-                        emu.list_open,
-                        emu.cards.has_items() && !cap_up,
-                    );
+                    let shelf_open = emu.shelf_open();
+                    let virtual_list = emu.playlist.is_some();
+                    let cards = emu.playlist.as_deref_mut().unwrap_or(&mut emu.cards);
+                    let owner = emu_key_owner(*emu_sel_owner, shelf_open, cards.has_items() && !cap_up);
                     let (mut dx, mut dy) = (0i32, 0i32);
                     let (mut mdx, mut mdy) = (0i32, 0i32);
                     ui.ctx().input_mut(|i| {
@@ -4556,14 +4618,14 @@ impl AesRustApp {
                                 emu.row.move_selection(&mut emu.sections, mdx + mdy)
                             }
                             SelOwner::Cards => {
-                                emu.cards.move_selection(&emu.search.text, mdx, mdy)
+                                cards.move_selection(&emu.search.text, mdx, mdy)
                             }
                             SelOwner::None => {}
                         }
                     } else if dx != 0 || dy != 0 {
                         match owner {
                             SelOwner::Albums => emu.row.arrow(dx + dy),
-                            SelOwner::Cards => emu.cards.arrow(&emu.search.text, dx, dy),
+                            SelOwner::Cards => cards.arrow(&emu.search.text, dx, dy),
                             SelOwner::None => {}
                         }
                     }
@@ -4573,15 +4635,15 @@ impl AesRustApp {
                     {
                         match owner {
                             SelOwner::Albums => emu.row.select_all(),
-                            _ => emu.cards.select_all(&emu.search.text),
+                            _ => cards.select_all(&emu.search.text),
                         }
                     }
                     if ui
                         .ctx()
                         .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
-                        && owner == SelOwner::Cards
+                        && !virtual_list && owner == SelOwner::Cards
                     {
-                        let paths = emu.cards.selected_paths();
+                        let paths = cards.selected_paths();
                         if !paths.is_empty() {
                             emu.pending_delete = Some(paths);
                         }
@@ -4600,18 +4662,17 @@ impl AesRustApp {
                         if cap_up {
                             emu.dismiss_viewport();
                             *emu_sel_owner = SelOwner::Cards;
-                            emu.cards.focus(&emu.search.text);
+                            emu.playlist.as_deref_mut().unwrap_or(&mut emu.cards).focus(&emu.search.text);
                         } else {
                             let next = if *emu_sel_owner == SelOwner::Cards {
                                 SelOwner::Albums
                             } else {
                                 SelOwner::Cards
                             };
-                            *emu_sel_owner =
-                                emu_key_owner(next, emu.list_open, emu.cards.has_items());
+                            *emu_sel_owner = emu_key_owner(next, shelf_open, cards.has_items());
                             match *emu_sel_owner {
                                 SelOwner::Albums => emu.row.focus(),
-                                SelOwner::Cards => emu.cards.focus(&emu.search.text),
+                                SelOwner::Cards => cards.focus(&emu.search.text),
                                 SelOwner::None => {}
                             }
                         }
@@ -4642,9 +4703,10 @@ impl AesRustApp {
                                 // queues behind the session's close.
                                 // A collapsed multi-disc card opens to
                                 // pick a disc first.
-                                if emu.cards.expand_selected_group() {
-                                } else if let Some(game) = emu.cards.primary_path() {
-                                    emu.play_card(&game, &settings.emulation);
+                                let cards = emu.playlist.as_deref_mut().unwrap_or(&mut emu.cards);
+                                if cards.expand_selected_group() {
+                                } else if let Some(game) = cards.primary_path() {
+                                    emu.play_visible(&game, &settings.emulation);
                                 }
                             }
                         }
@@ -4796,6 +4858,7 @@ impl AesRustApp {
                                 row_action = album_row::Action::DeleteAlbum(dirs);
                             }
                         }
+                        SelOwner::Cards if carousel.shelves.active.is_some() => {}
                         SelOwner::Cards => {
                             let paths = carousel.selected_paths();
                             delete_path = or_pending(
@@ -5000,9 +5063,13 @@ impl AesRustApp {
                 if view_interactive || fs_exit.open || del_prompt.open || emu_close.open
                     || app_exit.open || shader_upd.open
                 {
-                    let esc = ui
-                        .ctx()
-                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    // Holding Escape after cancelling a drag must not also navigate back.
+                    let esc = ui.ctx().input_mut(|i| {
+                        let fresh = i.events.iter().any(|e| matches!(e, egui::Event::Key {
+                            key: egui::Key::Escape, pressed: true, repeat: false, ..
+                        }));
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) && fresh
+                    });
                     if esc {
                         if fs_exit.open {
                             fs_exit.open = false;
@@ -5022,6 +5089,8 @@ impl AesRustApp {
                             // The compact transport's overflow panel
                             // dismisses before any navigation.
                             transport.overflow_open = false;
+                        } else if nav.target() == View::Recomp && decomp.dismiss_picker(ui.ctx()) {
+                            // Return to the originating project or library.
                         } else if search.is_open() {
                             search.close(ui.ctx());
                         } else if album_search.is_open() {
@@ -5032,6 +5101,9 @@ impl AesRustApp {
                             decomp.search.close(ui.ctx());
                         } else if emu.mapping.open && nav.target() == View::Emulation {
                             emu.close_mapping();
+                        } else if nav.target() == View::Recomp && (decomp.details || decomp.filter_open) {
+                            decomp.details = false;
+                            decomp.filter_open = false;
                         } else if emu.render_open || decomp.render_open {
                             // The capture render-options panel closes
                             // like the other overlays — either view's.
@@ -5219,7 +5291,7 @@ impl AesRustApp {
                             && !ui.ctx().text_edit_focused()
                             && nav.target() == View::Music
                         {
-                            transport.cover_layout = (transport.cover_layout + 1) % 3;
+                            transport.cover_layout = (transport.cover_layout + 1) % 4;
                         }
                         *alt_down = false;
                         *alt_clean = false;
@@ -5643,7 +5715,7 @@ impl AesRustApp {
                 // toggle and the Ui tab's mini-shell options compare
                 // separately instead of joining fx_before.
                 let title_bar_before = settings.effects.show_album_title_bar;
-                let ui_before = (settings.ui.progress_knob, settings.ui.mini_btn_scale);
+                let ui_before = (settings.ui.progress_knob, settings.ui.mini_btn_scale, settings.effects.song_tint);
                 let slide = overlay_slide;
                 if slide > 0.001 {
                     // Freeze the overlay's own scale while it's open —
@@ -5667,6 +5739,7 @@ impl AesRustApp {
                         content,
                         ease_out_cubic(slide),
                         radius,
+                        oxide_accent,
                         settings_tab,
                         settings_open,
                         settings,
@@ -5717,7 +5790,7 @@ impl AesRustApp {
                     let clip = frame_rect.shrink(1.0);
                     let painter = ui.painter().with_clip_rect(clip);
                     let tint = if settings.effects.lacrima_cover_color {
-                        spectrum_colors.as_deref()
+                        song_palette
                     } else {
                         None
                     };
@@ -5774,7 +5847,7 @@ impl AesRustApp {
                         settings.effects.lacrima_cover_color,
                     )
                     || settings.effects.show_album_title_bar != title_bar_before
-                    || (settings.ui.progress_knob, settings.ui.mini_btn_scale) != ui_before
+                    || (settings.ui.progress_knob, settings.ui.mini_btn_scale, settings.effects.song_tint) != ui_before
                     || settings.equalizer.bands != eq_before;
                 // Audio-tab changes apply live to the player — Lacrima
                 // mirrors the same set onto AudioPlayer and recomputes
@@ -6398,6 +6471,7 @@ fn lacrima_window_frame(
     ui: &mut egui::Ui,
     title: &str,
     logo: &logo::TitleLogo,
+    oxide_accent: Option<Color32>,
     elapsed: f32,
     back_icon: egui::TextureId,
     back_alpha: f32,
@@ -6412,7 +6486,13 @@ fn lacrima_window_frame(
     resize_exclude: Option<Rect>,
     fs_exit_req: &mut bool,
     fs_enter_req: &mut bool,
-    add_contents: impl FnOnce(&mut egui::Ui),
+    emu: &mut emulation::EmuView,
+    emu_page: bool,
+    music_search: &mut search_pill::SearchPill,
+    music_page: bool,
+    decomp: &mut emulation::decomp::DecompView,
+    project_page: bool,
+    add_contents: impl FnOnce(&mut egui::Ui, &mut emulation::EmuView, &mut search_pill::SearchPill, &mut emulation::decomp::DecompView),
 ) {
     let ctx = ui.ctx().clone();
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -6527,7 +6607,7 @@ fn lacrima_window_frame(
             } else {
                 title_bar_rect
             };
-            add_contents(ui);
+            add_contents(ui, emu, music_search, decomp);
 
             if !is_fullscreen {
                 // The bar is painted as an overlay IN FRONT of the
@@ -6588,9 +6668,6 @@ fn lacrima_window_frame(
             // Panel clip (not app_rect): the bar reaches past the
             // frame-stroke inset to the window edge.
             let painter = ui.painter().clone().with_clip_rect(panel_rect);
-            // The bar matches the back button's resting face (~#20)
-            // so the corner button reads as part of one surface —
-            // hover/press still tint the button for feedback.
             // The mini shell's cover gradient runs continuously from
             // the window top through the now-playing bar (painted by
             // mini::view under this overlay) — an opaque bar fill
@@ -6607,11 +6684,39 @@ fn lacrima_window_frame(
                 if mini_active {
                     Color32::from_black_alpha(70)
                 } else {
-                    Color32::from_rgb(0x20, 0x20, 0x20)
+                    BAND_BG
                 },
             );
 
-            logo.paint(&painter, chrome_rect, elapsed, title, animate_title);
+            if mini_active || chrome_rect.width() < 660.0 * scale {
+                logo.paint(&painter, chrome_rect, elapsed, title, animate_title);
+            } else {
+                logo.oxide(&painter, chrome_rect, scale, back_alpha, animate_title, oxide_accent);
+            }
+            if project_page && !mini_active && chrome_rect.width() >= 850. * scale
+                && (decomp.session.is_none() || decomp.viewport_dismissed) {
+                decomp.search.header(ui, chrome_rect.right() - 333. * scale, chrome_rect.center().y, scale, "Search projects");
+                if chrome_rect.width() >= 1170. * scale && !decomp.search.is_open() {
+                    painter.text(chrome_rect.center(), Align2::CENTER_CENTER, "De/Recompilation",
+                        FontId::proportional(27. * scale), Color32::WHITE);
+                }
+            }
+            if music_page && !mini_active && chrome_rect.width() >= 850.0 * scale {
+                music_search.header(ui, chrome_rect.right() - 333. * scale, chrome_rect.center().y, scale, "Search tracks");
+            }
+            if emu_page && !mini_active && chrome_rect.width() >= 850.0 * scale {
+                if let Some(session) = emu.session.as_ref().filter(|_| !emu.viewport_dismissed) {
+                    let (name, _, system) = emu.cards.display_for(session.game());
+                    let system = if system.is_empty() { emu.cards.album_title() } else { system };
+                    let label = if system.is_empty() { name } else { format!("{name}   /   {system}") };
+                    let font = FontId::proportional(24.0 * scale);
+                    let text = ellipsize(&painter, &label, &font, chrome_rect.width() - 760.0 * scale);
+                    let r = painter.text(chrome_rect.center(), Align2::CENTER_CENTER, text, font, Color32::WHITE);
+                    ui.interact(r, ui.scope_id().with("running-title"), Sense::hover()).on_hover_text(label);
+                } else {
+                    emu.search.header(ui, chrome_rect.right() - 333.0 * scale, chrome_rect.center().y, scale, "Search games");
+                }
+            }
 
             // Back button at the top-left of the bar, like Lacrima's
             // arrow button bound to NavigationService.NavigateBackCommand.
@@ -6686,7 +6791,7 @@ fn lacrima_window_frame(
                     Pos2::new(panel_rect.min.x, chrome_rect.max.y),
                     chrome_rect.right_bottom(),
                 ],
-                Stroke::new((1.5 * scale).max(1.0), Color32::from_gray(85)),
+                Stroke::new((1.5 * scale).max(1.0), Color32::from_gray(45)),
             );
 
             ui.scope_builder(UiBuilder::new().max_rect(chrome_rect), |ui| {
@@ -6845,42 +6950,12 @@ fn cursor_icon_for(dir: ResizeDirection) -> CursorIcon {
     }
 }
 
-// Main menu, `MainMenuView.axaml` virtual units: label (FontSize 24,
-// margin-bottom -15) stacked over a 120x120 icon button (70px icon), the
-// row overlapping the 700x40 dock bar by 10 (StackPanel spacing -10).
-const MENU_DOCK_HEIGHT: f32 = 40.0;
-const MENU_DOCK_WIDTH: f32 = 700.0;
-const MENU_ITEM_WIDTH: f32 = 120.0;
-const MENU_ITEM_SPACING: f32 = 12.0;
-// Lacrima's label block: FontSize 24 + Label padding ≈ 38px tall, then
-// the button overlaps it by 15 (its margin-bottom is -15).
-const MENU_LABEL_HEIGHT: f32 = 38.0;
-const MENU_LABEL_OVERLAP: f32 = 15.0;
-const MENU_LABEL_FONT: f32 = 24.0;
-const MENU_BUTTON_HEIGHT: f32 = 120.0;
-const MENU_ICON_SIZE: f32 = 70.0;
-const MENU_ITEM_HEIGHT: f32 = MENU_LABEL_HEIGHT - MENU_LABEL_OVERLAP + MENU_BUTTON_HEIGHT;
-const MENU_DOCK_OVERLAP: f32 = 10.0;
-
-// Dock magnification: hovered icon grows toward this scale, influence on
-// neighbors falls off as a gaussian over horizontal distance.
-const MENU_MAX_SCALE: f32 = 1.3;
-const MENU_SIGMA: f32 = MENU_ITEM_WIDTH * 0.9;
-const MENU_SMOOTHING: f32 = 16.0;
-const MENU_PRESS_SHRINK: f32 = 0.15;
-// Fixed gap between the label's baseline slot and the icon's top edge —
-// kept constant while the icon magnifies (the label rides up with it).
-const MENU_LABEL_GAP: f32 = 17.0;
-
-/// The main-menu entries in display order. The number keys bind
-/// 1..=N in this order — a new entry here automatically picks up
-/// the next number. The last entry is always Settings (toggles
-/// the overlay instead of navigating).
+// Keep the fourth (Settings) shortcut accessible through the header and key 4.
 fn menu_entries(icons: &icons::MenuIcons) -> [(&'static str, &egui::TextureHandle); 4] {
     [
         ("Emulation", &icons.emulation),
-        ("Re/Decompilation", &icons.recomp),
-        ("Music", &icons.music),
+        ("De/Recompilation", &icons.recomp),
+        ("Audio", &icons.music),
         ("Settings", &icons.settings),
     ]
 }
@@ -6894,160 +6969,116 @@ fn menu_activate(i: usize, menu_len: usize, settings_open: &mut bool, nav: &mut 
     }
 }
 
-fn main_menu(
-    ui: &mut egui::Ui,
-    icons: &icons::MenuIcons,
-    scales: &mut [f32; 4],
-    interactive: bool,
-    settings_active: bool,
-    s: f32,
-) -> Option<usize> {
-    let mut clicked = None;
-    let ctx = ui.ctx().clone();
-    let rect = ui.max_rect();
-    let painter = ui.painter();
+const DOCK_HEIGHT: f32 = 88.;
+const DOCK_BOTTOM: f32 = 20.;
+const DOCK_RESERVE: f32 = DOCK_HEIGHT + DOCK_BOTTOM + 6.;
 
-    // All dock metrics live inside the ScalableDecorator — virtual units
-    // scaled by `s` (1/ScaleFactor).
-    let dock_h = MENU_DOCK_HEIGHT * s;
-    let item_w = MENU_ITEM_WIDTH * s;
-    let item_h = MENU_ITEM_HEIGHT * s;
-    let spacing = MENU_ITEM_SPACING * s;
-    let icon_size = MENU_ICON_SIZE * s;
-    let sigma = MENU_SIGMA * s;
+fn dock_scale(rect: Rect, s: f32) -> f32 {
+    // Keep the dock near three-fifths of a normal landscape window,
+    // with legible labels on compact windows and a ceiling on ultrawide ones.
+    (rect.width()/1536.).clamp(s, 1.45*s).min(rect.width()/992.).min(rect.height()/970.)
+}
 
-    // Dock bar: white, top corners rounded, flush with the window bottom.
-    // Keep it inside the window's rounded corners.
-    let dock_w = (MENU_DOCK_WIDTH * s).min(rect.width() - 2.0 * f32::from(CORNER_RADIUS));
-    let dock = Rect::from_min_size(
-        Pos2::new(rect.center().x - dock_w / 2.0, rect.max.y - dock_h),
-        Vec2::new(dock_w, dock_h),
+fn main_menu(ui: &mut egui::Ui, icons: &icons::MenuIcons, hover: &mut [f32; 4],
+             interactive: bool, scale: f32, accent: Option<Color32>) -> Option<usize> {
+    let area = ui.max_rect();
+    let s = dock_scale(area, scale);
+    if s <= 0. { return None; }
+    let dock = Rect::from_center_size(
+        area.center_bottom() - Vec2::Y * (DOCK_BOTTOM + DOCK_HEIGHT * 0.5) * s,
+        Vec2::new(916., DOCK_HEIGHT) * s,
     );
-    painter.rect_filled(
-        dock,
-        CornerRadius {
-            nw: (8.0 * s).round() as u8,
-            ne: (8.0 * s).round() as u8,
-            se: 0,
-            sw: 0,
-        },
-        Color32::from_white_alpha(153),
-    );
-
-    let entries = menu_entries(icons);
-    let row_w = item_w * entries.len() as f32 + spacing * (entries.len() - 1) as f32;
-    let left = rect.center().x - row_w / 2.0;
-    // Items overlap the dock by 10 (Lacrima's StackPanel Spacing="-10").
-    let top = dock.min.y + MENU_DOCK_OVERLAP * s - item_h;
-
-    // Gear spin, same 0.3s easeOutCubic as the top-bar gear and the panel.
-    let gear_angle = ease_out_cubic(ctx.animate_bool_with_time(
-        egui::Id::unique("menu-gear-rot"),
-        settings_active,
-        0.3,
-    )) * std::f32::consts::FRAC_PI_2;
-
-    let pointer = ctx.input(|i| i.pointer.hover_pos());
-    let dt = ctx.input(|i| i.stable_dt).min(0.1);
-    let blend = 1.0 - (-dt * MENU_SMOOTHING).exp();
-    let mut animating = false;
-
-    for (i, (label, icon)) in entries.iter().enumerate() {
-        let item_rect = Rect::from_min_size(
-            Pos2::new(left + i as f32 * (item_w + spacing), top),
-            Vec2::new(item_w, item_h),
-        );
-        let center_x = item_rect.center().x;
-
-        let response = ui.interact(item_rect, ui.scope_id().with(("main_menu", i)), Sense::click());
-        if response.hovered() {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if interactive && response.clicked() {
-            clicked = Some(i);
-        }
-
-        // Gaussian influence of the pointer over each item (1.0 = hovered).
-        let influence = match pointer {
-            Some(p) if p.y > item_rect.min.y - 20.0 * s && p.y < dock.max.y => {
-                let dx = p.x - center_x;
-                (-dx * dx / (2.0 * sigma * sigma)).exp()
-            }
-            _ => 0.0,
-        };
-        let target = 1.0 + (MENU_MAX_SCALE - 1.0) * influence;
-        let scale = &mut scales[i];
-        *scale += (target - *scale) * blend;
-        animating |= influence > 0.0 || (target - *scale).abs() > 0.001;
-
-        // While pressed it shrinks slightly for click feedback.
-        let press = ctx.animate_bool_with_time(
-            response.id.with("press"),
-            response.is_pointer_button_down_on(),
-            0.09,
-        );
-        // The icon is centered in the 120px button so magnification
-        // grows symmetrically toward both edges.
-        let icon_center_y = item_rect.max.y - MENU_BUTTON_HEIGHT / 2.0 * s;
-        let size = icon_size * *scale * (1.0 - MENU_PRESS_SHRINK * press);
-        let icon_rect =
-            Rect::from_center_size(Pos2::new(center_x, icon_center_y), Vec2::splat(size));
-        let tint = Color32::WHITE;
-        if i == 3 {
-            // The dock gear spins 90° while the overlay opens, like the
-            // top-bar gear; pivot is the texture center.
-            egui::Image::new(egui::load::SizedTexture::new(icon.id(), icon_rect.size()))
-                .rotate(gear_angle, Vec2::splat(0.5))
-                .tint(tint)
-                .paint_at(ui, icon_rect);
-        } else {
-            painter.image(
-                icon.id(),
-                icon_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                tint,
-            );
-        }
-
-        // Labels fade in/out on item hover (0.18s DoubleTransition).
-        // Anchored to the icon's top edge minus a fixed gap, so the
-        // label rides up as the icon magnifies — the margin never changes.
-        let opacity =
-            ctx.animate_bool_with_time(response.id.with("label"), response.hovered(), 0.18);
-        if opacity > 0.0 {
-            painter.text(
-                Pos2::new(center_x, icon_rect.min.y - MENU_LABEL_GAP * s),
-                Align2::CENTER_BOTTOM,
-                *label,
-                FontId::proportional(MENU_LABEL_FONT * s),
-                Color32::WHITE.gamma_multiply(opacity),
-            );
-        }
+    let p = ui.painter();
+    let radius = 24.*s;
+    p.rect_filled(dock.translate(Vec2::Y*4.*s).expand(4.*s),radius+4.*s,Color32::from_black_alpha(65));
+    p.rect(dock, radius, Color32::from_rgba_unmultiplied(14,15,19,213),
+        Stroke::new(1.,Color32::from_white_alpha(98)),egui::StrokeKind::Inside);
+    for j in 0..8 {
+        p.rect_filled(dock.shrink(j as f32*s),radius-j as f32*s,Color32::from_white_alpha(2));
     }
-
-    if animating {
-        ctx.request_repaint();
+    let mut clicked = None;
+    let glow = accent.unwrap_or(Color32::from_rgb(22, 164, 235));
+    let highlight = accent.unwrap_or(carousel::oxide::ICE);
+    let edges = [0.,304.,642.,916.];
+    let dt = ui.input(|i| i.stable_dt);
+    for (i,(label,tex)) in menu_entries(icons).into_iter().take(3).enumerate() {
+        let c = Pos2::new(dock.left()+(edges[i]+edges[i+1])*0.5*s,dock.center().y);
+        let hit = Rect::from_center_size(c,Vec2::new(edges[i+1]-edges[i],DOCK_HEIGHT - 2.)*s);
+        let response = ui.interact(hit,ui.scope_id().with(("home-dock",i)),
+            if interactive {egui::Sense::click()} else {egui::Sense::hover()});
+        let hot = interactive && response.hovered();
+        if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+        if interactive && response.clicked() { clicked = Some(i); }
+        let target = if hot {1.} else {0.};
+        hover[i] += (target-hover[i])*(1.-(-dt*17.).exp());
+        if (target-hover[i]).abs()>0.002 { ui.ctx().request_repaint(); }
+        if i>0 {
+            p.vline(hit.left(), c.y-19.*s..=c.y+19.*s, Stroke::new(1., Color32::from_white_alpha(64)));
+        }
+        let t = hover[i];
+        if t>0.001 {
+            for j in 0..12 {
+                let w = (hit.width()-52.*s) * (1.-j as f32/18.);
+                p.rect_filled(Rect::from_center_size(c,Vec2::new(w,60.*s)),30.*s,
+                    Color32::from_rgba_unmultiplied(glow.r(), glow.g(), glow.b(), (6.*t) as u8));
+                for y in [c.y-30.*s,c.y+30.*s] {
+                    p.hline(c.x-w*0.36..=c.x+w*0.36,y,Stroke::new(s,highlight.gamma_multiply(0.08*t)));
+                }
+            }
+        }
+        let galley = p.layout_no_wrap(label.to_string(),FontId::proportional((21.*s).round().max(1.)),Color32::WHITE);
+        let left = c.x-(galley.size().x+62.*s)*0.5;
+        let icon = Rect::from_center_size(Pos2::new(left+23.*s,c.y),Vec2::splat((46.+3.*t)*s));
+        let tint = Color32::WHITE.lerp_to_gamma(highlight, t);
+        p.image(tex.id(),icon,Rect::from_min_max(Pos2::ZERO,Pos2::new(1.,1.)),tint);
+        p.galley(Pos2::new(left+62.*s,c.y-galley.size().y*0.5),galley,Color32::WHITE);
     }
     clicked
 }
 
-/// MusicView.axaml chrome heights (scaled by `s`): the media-buttons
-/// grid is Height=140 Background=#E6000000, the waveform row is the
-/// 60px bar plus its 5/10 margins, and the album menu band
-/// (#FF000000) wraps the 266px strip. Each boundary gets a 1px
-/// Separator (Fluent's ~20% white).
+/// Audio player dimensions in design points.
 const TRANSPORT_BAND_H: f32 = 140.0;
 /// Compact mode's now-playing bar at the top of the cover area.
 const COMPACT_BAR_H: f32 = 52.0;
 const WAVEFORM_BAR_H: f32 = 60.0;
 const WAVEFORM_ROW_H: f32 = 75.0; // 60 + 5 top + 10 bottom margins
-const BAND_BG: Color32 = Color32::from_black_alpha(247);
-const GRID_BG: Color32 = Color32::from_rgb(0x10, 0x10, 0x10);
+const BAND_BG: Color32 = Color32::from_gray(13);
+const GRID_BG: Color32 = Color32::from_gray(6);
 
-/// The Music view: player chrome fills the transport band later; the
-/// waveform seek bar sits directly above the albums strip
-/// (Lacrima's MusicListView) like MusicView's grid rows 1/2/3.
-#[allow(clippy::too_many_arguments)]
+fn active_cover_color(enabled: bool, state: Option<audio::PlayerState>, cover: Option<Color32>) -> Option<Color32> {
+    if !enabled { return None; }
+    match state {
+        Some(audio::PlayerState::Playing | audio::PlayerState::Paused) => cover,
+        _ => None,
+    }
+}
+
+// Custom painters and popup layers share this frame's accent without changing saved colors.
+fn set_song_tint(ctx: &egui::Context, tint: Option<Color32>) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("song-tint"), tint));
+}
+
+fn song_tint(ctx: &egui::Context) -> Option<Color32> {
+    ctx.data(|d| d.get_temp::<Option<Color32>>(egui::Id::unique("song-tint")).flatten())
+}
+
+// Keep the waveform accent attached to the displayed art, including during
+// staged track changes. The same hue vote powers the Coverflow backdrop.
+struct PlayingCover {
+    texture: egui::TextureHandle,
+    accent: Color32,
+}
+
+impl PlayingCover {
+    fn new(ctx: &egui::Context, image: egui::ColorImage) -> Self {
+        Self {
+            accent: carousel::oxide::accent(&image),
+            texture: shared_tex::load_tex(ctx, "player-cover", image, egui::TextureOptions::LINEAR),
+        }
+    }
+}
+
+/// The waveform and controls lift together as the EQ opens above Albums.
 #[allow(clippy::too_many_arguments)]
 fn music_view(
     ui: &mut egui::Ui,
@@ -7059,6 +7090,8 @@ fn music_view(
     carousel: &mut carousel::Carousel,
     player: Option<&audio::AudioPlayer>,
     playing_track: Option<&std::path::Path>,
+    playing_cover: Option<&PlayingCover>,
+    track_color: Option<Color32>,
     playing_loading: bool,
     waveform: &[f32],
     waveform_loading: bool,
@@ -7087,41 +7120,20 @@ fn music_view(
     bool,
     bool,
 ) {
-    let row_rect = album_row_rect(content, s);
-    // Bottom-up stack: album menu band, waveform row, transport band.
-    // The toggle button collapses the menu band — Lacrima's
-    // MaxHeightToggleBehavior animates it over 0.55s CubicEaseInOut.
+    let (above_footer, footer) = split_footer(content, 76. * s * (1. - transport.compact_mix()));
+    let row_rect = album_row_rect(above_footer, s);
     let list_t = ease_in_out_cubic(ui.ctx().animate_bool_with_time(
         ui.scope_id().with("albumlist-open"),
         transport.album_list_open,
         0.55,
     ));
-    let menu_top = content.max.y - (content.max.y - row_rect.min.y) * list_t;
-    let wave_top = (menu_top - WAVEFORM_ROW_H * s).max(content.min.y);
-    // The EQ drawer opens between the transport band and the waveform
-    // (AES-mini's MaxHeightToggleBehavior row): the band lifts on the
-    // same cubic ease, uncovering the strip.
-    // Exponential-damped reveal: max velocity at the start, smooth
-    // asymptotic settle — symmetric on open/close and continuous when
-    // toggled mid-flight (a reversed ease curve would pop).
-    let eq_t = {
-        let id = ui.scope_id().with("eq-drawer");
-        let mut t = ui.ctx().data_mut(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
-        let target = if transport.equalizer_open { 1.0 } else { 0.0 };
-        let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
-        t += (target - t) * (1.0 - (-dt * 8.0).exp());
-        if (target - t).abs() < 0.0015 {
-            t = target;
-        }
-        ui.ctx().data_mut(|d| d.insert_temp(id, t));
-        if t != target {
-            ui.ctx().request_repaint();
-        }
-        t
-    };
-    let eq_top = wave_top - equalizer::PANEL_H * s * eq_t;
+    let shelf_top = footer.top() - (footer.top() - row_rect.top()) * list_t;
+    let slide = row_rect.translate(Vec2::Y * (shelf_top - row_rect.top()));
+    let eq_t = transport.equalizer_reveal(ui.ctx());
+    let eq_scale = s.min(((shelf_top - content.top() - 350. * s) / equalizer::PANEL_H).max(0.35 * s));
+    let eq_top = shelf_top - equalizer::PANEL_H * eq_scale * eq_t;
     // The compact strip's overflow drawer reveals between the band
-    // and the EQ drawer — same damped lift as the EQ panel.
+    // and the EQ drawer — with its own damped lift.
     let ovf_t = {
         let id = ui.scope_id().with("ovf-drawer");
         let mut t = ui.ctx().data_mut(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
@@ -7142,6 +7154,7 @@ fn music_view(
     let cct = transport.compact_mix();
     let upper_top = content.min.y + COMPACT_BAR_H * s * cct;
     let band_top = (ovf_top - TRANSPORT_BAND_H * s).max(upper_top);
+    let wave_top = (band_top - WAVEFORM_ROW_H * s).max(upper_top);
     let band = Rect::from_min_max(
         Pos2::new(content.min.x, band_top),
         Pos2::new(content.max.x, ovf_top),
@@ -7152,23 +7165,17 @@ fn music_view(
     );
     let eq_rect = Rect::from_min_max(
         Pos2::new(content.min.x, eq_top),
-        Pos2::new(content.max.x, wave_top),
+        Pos2::new(content.max.x, shelf_top),
     );
     let wave_row = Rect::from_min_max(
         Pos2::new(content.min.x, wave_top),
-        Pos2::new(content.max.x, menu_top),
+        Pos2::new(content.max.x, band_top),
     );
-    let menu_band = Rect::from_min_max(Pos2::new(content.min.x, menu_top), content.max);
+    let menu_band = Rect::from_min_max(Pos2::new(content.min.x, shelf_top), above_footer.max);
 
-    // The loaded album's track items fill the content row behind the
-    // spectrum (MusicView's CompositionCoverControl, Grid.Row=0,
-    // ClipToBounds=False — the chrome bands painted next cover any
-    // overflow). Its interact widget registers before the pill/buttons
-    // so they always win their own hit areas. The top-right search
-    // pill's text filters the items (AlbumSearch -> CoverItems).
     let upper = Rect::from_min_max(
         Pos2::new(content.min.x, upper_top),
-        Pos2::new(content.max.x, band.min.y),
+        Pos2::new(content.max.x, wave_top),
     );
     // MusicView's row-spanning Border paints the content row with
     // CardGridBackgroundColor in every mode, behind the cover view —
@@ -7177,49 +7184,32 @@ fn music_view(
     ui.painter().rect_filled(
         Rect::from_min_max(Pos2::new(content.min.x, content.min.y), upper.max),
         0,
-        Color32::from_rgb(car_cfg.grid_bg[0], car_cfg.grid_bg[1], car_cfg.grid_bg[2])
-            .gamma_multiply(alpha),
+        (if car_cfg.grid_bg == [16; 3] { GRID_BG } else {
+            Color32::from_rgb(car_cfg.grid_bg[0], car_cfg.grid_bg[1], car_cfg.grid_bg[2])
+        }).gamma_multiply(alpha),
     );
     let cover_mode = match transport.cover_layout {
         1 => carousel::Mode::VerticalGrid,
         2 => carousel::Mode::HorizontalGrid,
+        3 => carousel::Mode::TextList,
         _ => carousel::Mode::Carousel,
     };
-    // Compact + horizontal grid: the compact bar ate a card-height of
-    // cover area — floor the grid at 2 rows (cards shrink to fit).
-    carousel.h_min_rows = if transport.compact() { 2 } else { 1 };
-    // Compact title lane is narrow — overflowed titles marquee
-    // instead of ellipsizing.
     carousel.marquee_title = transport.compact();
-    // The spectrum parks at the bottom of `upper` (above the
-    // transport band) and paints over the cover area in every
-    // layout — the horizontal grid keeps its full height like the
-    // vertical grid (Lacrima hides it there entirely:
-    // IsMusicSpectrumVisible).
-    let spec_h = if spec_cfg.show {
-        (spec_cfg.height * s).min(upper.height())
-    } else {
-        0.0
-    };
-    // Grid modes lay out against the pre-lift area: when the drawers
-    // raise the transport band, the grid keeps its rows and the band
-    // simply covers whatever slides under it (painted earlier).
-    let grid_area = Rect::from_min_max(
-        upper.min,
-        Pos2::new(
-            upper.max.x,
-            upper.max.y + (equalizer::PANEL_H * eq_t + transport::OVF_H * ovf_t) * s,
-        ),
-    );
+    carousel.audio_view = true;
+    let mut art = car_cfg.clone();
+    let height = (upper.height() / s).max(1.);
+    let factor = (height / 890.).min(upper.width() / s / 2000.).clamp(0.1, 1.35);
+    art.scale *= factor;
+    art.vertical_offset = -height * 0.155 + (car_cfg.vertical_offset + 165.) * factor;
     let carousel_action = carousel.ui(
         ui,
         upper,
-        grid_area,
+        upper,
         row,
         playing_track,
         playing_loading,
         &search.text,
-        car_cfg,
+        &art,
         cover_mode,
         alpha,
         interactive,
@@ -7227,6 +7217,19 @@ fn music_view(
         s,
     );
 
+    let list_alpha = alpha * carousel.layout_weight(carousel::Mode::TextList);
+    if let Some(header) = carousel::audio_list_header(upper, s).filter(|_| list_alpha > 0.001) {
+        let painter = ui.painter();
+        let name = carousel.album_title();
+        let font = carousel::oxide::bold(painter, 31. * s);
+        let name = ellipsize(painter, &name, &font, header.width() * 0.51);
+        crate::emoji::rich_text(painter, header.left_center() + Vec2::X * 28. * s, &name, &font,
+            Color32::WHITE.gamma_multiply(list_alpha));
+        for (x, label) in [(0.57, "Artist"), (0.82, "Duration")] {
+            painter.text(header.left_center() + Vec2::X * (header.width() * x), Align2::LEFT_CENTER,
+                label, FontId::proportional(21. * s), song_tint(ui.ctx()).unwrap_or(carousel::oxide::ICE).gamma_multiply(list_alpha));
+        }
+    }
     let painter = ui.painter().clone();
     painter.rect_filled(band, 0.0, BAND_BG.gamma_multiply(alpha));
     if eq_t > 0.001 {
@@ -7250,8 +7253,8 @@ fn music_view(
             Color32::BLACK.gamma_multiply(alpha),
         );
     }
-    let line = Stroke::new(s.max(1.0), Color32::from_white_alpha((51.0 * alpha) as u8));
-    for y in [band.min.y, wave_row.min.y, menu_top] {
+    let line = shelf_separator(s, alpha);
+    for y in [band.min.y, wave_row.min.y, shelf_top] {
         if y <= content.max.y {
             painter.hline(content.min.x..=content.max.x, y, line);
         }
@@ -7267,6 +7270,10 @@ fn music_view(
     // Fallback only: SMTC normally owns the media keys (global, works
     // unfocused/minimized — see `taskbar`); polling as well would fire
     // every press twice. Without SMTC, keys work while focused.
+    let mut edit = None;
+    if std::mem::take(&mut transport.edit_track) && interactive {
+        edit = playing_track.map(std::path::Path::to_path_buf).or_else(|| carousel.focused_path(&search.text));
+    }
     if !taskbar::smtc_active() && ui.ctx().input(|i| i.viewport().focused.unwrap_or(false)) {
         media_key_events(|k| match k {
             MediaKey::PlayPause => {
@@ -7313,8 +7320,8 @@ fn music_view(
             &mut eq.bands,
             alpha,
             interactive && eq_t > 0.95,
-            s,
-            None,
+            eq_scale,
+            song_tint(ui.ctx()),
         ) {
             if let Some(p) = player {
                 for (i, &db) in eq.bands.iter().enumerate() {
@@ -7343,6 +7350,7 @@ fn music_view(
             interactive && ovf_t > 0.95,
             s,
             &mut album_search.text,
+            &mut carousel.shelves,
         );
     }
 
@@ -7350,88 +7358,68 @@ fn music_view(
     // Margin 0,15,30,0) — filters the cover view when it exists.
     // In compact mode the bar's time takes the top-right corner, so
     // the pill drops just below the bar's bottom-right edge.
-    search.ui(
-        ui,
-        content.max.x - 30.0 * s,
-        content.min.y + (26.0 + (COMPACT_BAR_H + 8.0 - 26.0) * cct) * s,
-        "Search",
-        true,
-        false,
-        alpha,
-        interactive,
-        s,
-    );
-    // The band's search slot is the album filter itself — a bigger
-    // expanding pill that opens rightward from the magnifier instead
-    // of a toggle button (filters `shown` like the old strip pill).
-    album_search.ui_band(
-        ui,
-        transport.search_icon,
-        // The expanded box must stop short of the centered transport
-        // cluster — below FULL_SPAN the band is already compacting,
-        // but a hovering pill could still reach into it.
-        band.center().x - transport::CENTER_HALF * s - 8.0 * s,
-        "Filter Albums",
-        // Compact mode moves the album filter into the transport's
-        // overflow panel — the pill fades out here.
-        !transport.compact(),
-        false,
-        alpha,
-        interactive,
-        s,
-    );
-
-    let bar_rect = Rect::from_min_max(
-        Pos2::new(content.min.x + s, menu_top - 10.0 * s - WAVEFORM_BAR_H * s),
-        Pos2::new(content.max.x - s, menu_top - 10.0 * s),
-    );
-    // Now-playing track info, top-left (MusicView's Metadata
-    // StackPanel, Margin 25,20 — fades in with HasCurrentMediaLoaded).
-    // In compact mode it gives way to the narrow top bar below.
-    let meta_t =
-        ui.ctx()
-            .animate_bool_with_time(ui.scope_id().with("trackinfo"), playing_track.is_some(), 0.6);
-    if meta_t > 0.001 && cct < 0.999 {
-        if let Some(tp) = playing_track {
-            let (title, artist, album) = carousel.display_for(tp);
-            let x = content.min.x + 25.0 * s + 2.0 * s;
-            let mut y = content.min.y + 20.0 * s;
-            let paint = ui.painter();
-            let a = alpha * meta_t * (1.0 - cct);
-            crate::emoji::rich_text_top(
-                paint,
-                Pos2::new(x, y),
-                &title,
-                &FontId::proportional(28.0 * s),
-                Color32::WHITE.gamma_multiply(a),
-            );
-            y += 37.0 * s;
-            crate::emoji::rich_text_top(
-                paint,
-                Pos2::new(x, y),
-                &artist,
-                &FontId::proportional(22.0 * s),
-                Color32::from_rgb(0xCC, 0xCC, 0xCC).gamma_multiply(a),
-            );
-            y += 29.0 * s;
-            crate::emoji::rich_text_top(
-                paint,
-                Pos2::new(x, y),
-                &album,
-                &FontId::proportional(22.0 * s),
-                Color32::from_rgb(0x88, 0x88, 0x88).gamma_multiply(a),
-            );
-            y += 42.0 * s;
-            let (position, duration) = player
-                .map(|p| (p.position().as_secs_f64(), p.duration().as_secs_f64()))
-                .unwrap_or((0.0, 0.0));
-            paint.text(
-                Pos2::new(x, y),
-                Align2::LEFT_TOP,
-                format!("{} / {}", fmt_time(position), fmt_time(duration)),
-                FontId::proportional(33.0 * s),
-                Color32::WHITE.gamma_multiply(a),
-            );
+    // A fullscreen or narrow window has no room in the title bar.
+    if ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false)) || content.width() < 850. * s {
+        search.ui(ui, content.right() - 30. * s, content.top() + (26. + 34. * cct) * s,
+            "Search tracks", true, false, alpha, interactive, s);
+    }
+    let full = alpha * (1. - cct);
+    let cy = footer.center().y;
+    let x = content.left();
+    let (toggle, heading) = transport::shelf_heading(x, cy, s);
+    if full > 0.001 {
+        painter.rect_filled(footer, CornerRadius { sw: radius, se: radius, ..Default::default() },
+            BAND_BG.gamma_multiply(full));
+        painter.hline(footer.x_range(), footer.top(), line);
+        transport::icon_album_list(&painter, transport::toolbar_glyph(toggle, s), transport.album_list_open, full);
+        painter.text(heading, Align2::LEFT_CENTER, "Albums",
+            carousel::oxide::bold(&painter, 34. * s), Color32::WHITE.gamma_multiply(full));
+        let active = interactive && cct < 0.5;
+        if active && ui.interact(toggle, ui.scope_id().with("album-toggle"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            transport.album_list_open = !transport.album_list_open;
+        }
+        let centers = [311., 247.].map(|offset| Pos2::new(content.right() - offset * s, cy));
+        carousel.shelves.buttons(ui, centers, full, active, s);
+        if let Some(mode) = emulation::toolbar::layout(ui, content.right() - 55. * s, cy, true,
+            transport.cover_layout, full, active, s) {
+            transport.cover_layout = mode;
+        }
+    }
+    album_search.ui_band(ui, Pos2::new(x + 284. * s, cy), content.right() - 360. * s,
+        "Filter Albums", !transport.compact(), false, full, interactive && cct < 0.5, s * 0.72);
+    let bar_rect = wave_row.shrink2(Vec2::new(16., (WAVEFORM_ROW_H - WAVEFORM_BAR_H) * 0.5) * s);
+    let meta_t = ui.ctx().animate_bool_with_time(ui.scope_id().with("trackinfo"), playing_track.is_some(), 0.6);
+    if let Some(tp) = playing_track.filter(|_| full > 0.001) {
+        let a = full * meta_t;
+        let (title, artist, album) = carousel.display_for(tp);
+        let area = Rect::from_min_max(band.min + Vec2::new(25., 14.) * s,
+            Pos2::new(band.center().x - (transport::CENTER_HALF + 20.) * s, band.bottom() - 14. * s));
+        if area.width() > 150. * s {
+            let mut tx = area.left();
+            if let Some(tex) = playing_cover.map(|cover| &cover.texture) {
+                let r = Rect::from_center_size(area.left_center() + Vec2::X * 47. * s, Vec2::splat(94. * s));
+                painter.image(tex.id(), r, tag_editor::cover_uv(tex.size_vec2(), r.size()), Color32::WHITE.gamma_multiply(a));
+                tx = r.right() + 20. * s;
+            }
+            let subtitle = if artist.is_empty() { album }
+                else if album.is_empty() || album.eq_ignore_ascii_case(&artist) { artist }
+                else { format!("{artist}  ·  {album}") };
+            let w = area.right() - tx;
+            let font = carousel::oxide::bold(&painter, 27. * s);
+            let tw = painter.layout_no_wrap(title.clone(), font.clone(), Color32::WHITE).size().x;
+            let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
+            let offset = carousel.mini_marquee(&title, tw, w, s, dt).unwrap_or_default();
+            let lane = painter.with_clip_rect(area.with_min_x(tx));
+            let y = band.center().y - if subtitle.is_empty() { 0. } else { 18. * s };
+            crate::emoji::rich_text(&lane, Pos2::new(tx + offset, y), &title, &font, Color32::WHITE.gamma_multiply(a));
+            let subfont = FontId::proportional(22. * s);
+            crate::emoji::rich_text_top(&lane, Pos2::new(tx, band.center().y + 6. * s),
+                &ellipsize(&lane, &subtitle, &subfont, w), &subfont, Color32::from_rgb(180, 203, 222).gamma_multiply(a));
+            if interactive && cct < 0.5 && ui.interact(area, ui.scope_id().with("playing-track"), egui::Sense::click())
+                .on_hover_text(&title).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                carousel.reveal(tp);
+            }
         }
     }
     // Compact mode's now-playing bar: a semi-transparent strip across
@@ -7475,14 +7463,10 @@ fn music_view(
             );
         }
     }
-    // Spectrum: bottom of the content row, right above the transport
-    // band (MusicView's GlSpectrumControl, Height=SpectrumHeight,
-    // VerticalAlignment=Bottom, IsHitTestVisible=False). Cover-derived
-    // colors override the configured gradient when enabled and a cover
-    // was extracted (GetDominantColorGradient). Visible in every
-    // cover layout — it overlays the horizontal grid's cards like the
-    // vertical grid (Lacrima hides it there instead).
-    if spec_h > 0.0 {
+    // The analyzer belongs to the coverflow layer, including during a crossfade.
+    let spec_alpha = alpha * carousel.layout_weight(carousel::Mode::Carousel);
+    let spec_h = (spec_cfg.height * s).min(upper.height() * 0.33);
+    if spec_cfg.show && spec_alpha > 0.001 && spec_h > 0. {
         let manual = spec_cfg
             .gradient
             .map(|c| Color32::from_rgb(c[0], c[1], c[2]));
@@ -7493,18 +7477,7 @@ fn music_view(
         };
         let spec_rect =
             Rect::from_min_max(Pos2::new(content.min.x, upper.max.y - spec_h), upper.max);
-        // Compact + cards: fade the spectrum to 50% opacity so the
-        // bars sit behind the card text (lerped on cct — no pop).
-        let spec_alpha = if cover_mode != carousel::Mode::Carousel {
-            alpha * (1.0 - 0.5 * cct)
-        } else {
-            alpha
-        };
-        spectrum.paint(&painter, spec_rect, spec_cfg, colors, spec_alpha);
-        // The horizontal grid scrollbar docks at the same bottom edge
-        // — repaint it over the spectrum (it was painted inside
-        // carousel.ui, before this strip).
-        carousel.repaint_scrollbar(&painter);
+        spectrum.paint(&painter, spec_rect.shrink2(Vec2::new(20. * s, 0.)), spec_cfg, colors, spec_alpha);
     }
     let (position, duration) = player
         .map(|p| (p.position().as_secs_f64(), p.duration().as_secs_f64()))
@@ -7513,6 +7486,7 @@ fn music_view(
         ui,
         bar_rect,
         waveform,
+        track_color,
         position,
         duration,
         waveform_loading,
@@ -7544,11 +7518,9 @@ fn music_view(
     // at shown-space indices).
     row.filtered = !album_search.text.trim().is_empty();
     let action = if list_t > 0.001 {
-        let slide = row_rect.translate(Vec2::new(
-            0.0,
-            (1.0 - list_t) * (content.max.y - row_rect.min.y),
-        ));
-        row.ui(
+        let previous = ui.clip_rect();
+        ui.set_clip_rect(previous.intersect(above_footer));
+        let action = row.ui(
             ui,
             slide,
             shown,
@@ -7557,11 +7529,12 @@ fn music_view(
             s,
             scanning,
             row_reorder_armed,
-        )
+        );
+        ui.set_clip_rect(previous);
+        action
     } else {
         album_row::Action::None
     };
-    let mut edit = None;
     let mut prompt = None;
     let mut delete: Option<Vec<std::path::PathBuf>> = None;
     let mut clear = false;
@@ -7603,8 +7576,11 @@ fn music_view(
         | carousel::Action::Download(_)
         | carousel::Action::OpenFolder(_)
         | carousel::Action::Uninstall(_)
-        | carousel::Action::Favorite(_)
         | carousel::Action::ChooseExe(_) => None,
+        carousel::Action::Favorite(path) => {
+            carousel.toggle_favorite(&path);
+            None
+        }
         carousel::Action::None => None,
     };
     // Transport prev/next resolve against the loaded album's items
@@ -7652,7 +7628,7 @@ fn apply_delete_items(
     settings: &mut settings::Settings,
     player: &mut Option<audio::AudioPlayer>,
     playing_track: &mut Option<std::path::PathBuf>,
-    playing_cover: &mut Option<egui::TextureHandle>,
+    playing_cover: &mut Option<PlayingCover>,
     waveform_loading: &mut bool,
     ctx: &egui::Context,
 ) {
@@ -7717,7 +7693,7 @@ fn apply_delete_albums(
     settings: &mut settings::Settings,
     player: &mut Option<audio::AudioPlayer>,
     playing_track: &mut Option<std::path::PathBuf>,
-    playing_cover: &mut Option<egui::TextureHandle>,
+    playing_cover: &mut Option<PlayingCover>,
     waveform_loading: &mut bool,
 ) {
     for dir in dirs {
@@ -7849,7 +7825,7 @@ fn on_tag_saved(
     >,
     track_info_rx: &mut Option<std::sync::mpsc::Receiver<Vec<library::TrackInfo>>>,
     playing_track: Option<&std::path::Path>,
-    playing_cover: &mut Option<egui::TextureHandle>,
+    playing_cover: &mut Option<PlayingCover>,
     playing_cover_rx: &mut Option<
         std::sync::mpsc::Receiver<(std::path::PathBuf, Option<egui::ColorImage>)>,
     >,
@@ -7909,12 +7885,7 @@ fn on_tag_saved(
                     pp.colors = Some(spectrum_bar::dominant_colors(&img, 3));
                     pp.img = Some(img);
                 } else {
-                    *playing_cover = Some(shared_tex::load_tex(
-                        ctx,
-                        "playing-cover",
-                        img,
-                        egui::TextureOptions::LINEAR,
-                    ));
+                    *playing_cover = Some(PlayingCover::new(ctx, img));
                 }
             }
         }
@@ -8013,6 +7984,18 @@ fn pack_tab_rows(widths: &[f32], gap: f32, strip_w: f32) -> Vec<Vec<usize>> {
     rows
 }
 
+fn settings_accent(song: Option<Color32>) -> Color32 {
+    song.unwrap_or(Color32::from_gray(210))
+}
+
+fn settings_backdrop(p: &egui::Painter, panel: Rect, s: f32, song: Option<Color32>, accent: Color32) {
+    let charcoal = Color32::from_gray(29);
+    let top = song.map_or(charcoal, |c| charcoal.lerp_to_gamma(c, 0.075));
+    carousel::oxide::sheen(p, panel, 0., top.gamma_multiply(0.95),
+        Color32::from_gray(15).gamma_multiply(0.97));
+    p.vline(panel.left(), panel.y_range(), Stroke::new(s.max(1.), accent.gamma_multiply(0.34)));
+}
+
 /// Lacrima's `SettingsOverlay`: a dark panel that slides in from the right
 /// edge of the content area, with a tab strip and the app version pinned
 /// to the bottom-right.
@@ -8021,6 +8004,7 @@ fn settings_overlay(
     content: Rect,
     t: f32,
     radius: u8,
+    song: Option<Color32>,
     tab: &mut usize,
     open: &mut bool,
     settings: &mut settings::Settings,
@@ -8082,30 +8066,24 @@ fn settings_overlay(
 
     // In the mini shell the panel sits over the cover-color gradient, so
     // keep it translucent enough for that tint to bleed through.
-    let bg_alpha = if settings.window.mini { 200.0 } else { 242.0 };
-    painter.rect_filled(
-        panel,
-        CornerRadius {
-            nw: 0,
-            ne: 0,
-            sw: 0,
-            se: radius,
-        },
-        Color32::from_black_alpha((bg_alpha * t) as u8),
-    );
-    painter.line_segment(
-        [panel.left_top(), panel.left_bottom()],
-        Stroke::new(1.0, Color32::from_gray(50).gamma_multiply(t)),
-    );
+    let mini = settings.window.mini;
+    let accent = settings_accent(song);
+    if mini {
+        painter.rect_filled(panel, CornerRadius { se: radius, ..Default::default() },
+            Color32::from_black_alpha((200. * t) as u8));
+        painter.vline(panel.left(), panel.y_range(), Stroke::new(1., Color32::from_gray(50).gamma_multiply(t)));
+    } else {
+        let mut glass = painter.with_clip_rect(panel);
+        glass.multiply_opacity(t);
+        settings_backdrop(&glass, body_panel, scale, song, accent);
+    }
 
-    // Tab strip across the top (75px header band, tabs FontSize 30);
-    // selected tab is underlined. On narrow (compact) windows the
-    // strip wraps into extra rows instead of clipping tabs past the
-    // panel edge; each extra row pushes the body down by one row.
-    let font = FontId::proportional(30.0 * scale);
-    let gap = 28.0 * scale;
-    let row_h = 44.0 * scale;
-    let pad = 15.0 * scale;
+    let font = if mini { FontId::proportional(30. * scale) }
+        else { carousel::oxide::bold(&painter, 25. * scale) };
+    let gap = if mini { 28. } else { 20. } * scale;
+    let row_h = 44. * scale;
+    let pad = if mini { 15. } else { 24. } * scale;
+    let tab_top = 14. * scale;
     // The mini shell drops the Emulation and Carousel tabs; indices
     // stay real SETTINGS_TABS positions so a persisted selection
     // survives switching shells. A persisted hidden tab falls back
@@ -8130,22 +8108,22 @@ fn settings_overlay(
     let rows = pack_tab_rows(&vis_widths, gap, strip_w);
     for (r, row) in rows.iter().enumerate() {
         let mut x = panel.min.x + pad;
-        let y = panel.min.y + 14.0 * scale + r as f32 * row_h;
+        let y = panel.min.y + tab_top + r as f32 * row_h;
         for &vi in row {
             let i = vis_tabs[vi];
             let text_w = vis_widths[vi];
             let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(text_w, row_h));
             let resp = ui.interact(rect, ui.scope_id().with(("settings-tab", i)), Sense::click());
             let color = if i == *tab {
-                Color32::WHITE
+                if mini { Color32::WHITE } else { accent }
             } else if resp.hovered() {
                 Color32::from_gray(200)
             } else {
-                Color32::from_gray(140)
+                if mini { Color32::from_gray(140) } else { Color32::from_gray(170) }
             };
             painter.text(
-                rect.min,
-                Align2::LEFT_TOP,
+                if mini { rect.min } else { rect.left_center() },
+                if mini { Align2::LEFT_TOP } else { Align2::LEFT_CENTER },
                 SETTINGS_TABS[i],
                 font.clone(),
                 color.gamma_multiply(t),
@@ -8156,7 +8134,7 @@ fn settings_overlay(
                         Pos2::new(x, rect.max.y - 2.0 * scale),
                         Pos2::new(x + text_w, rect.max.y - 2.0 * scale),
                     ],
-                    Stroke::new(2.0 * scale, Color32::WHITE.gamma_multiply(t)),
+                    Stroke::new(2.0 * scale, color.gamma_multiply(t)),
                 );
             }
             if resp.hovered() {
@@ -8177,7 +8155,10 @@ fn settings_overlay(
         );
     }
 
-    // Body content per tab.
+    // Scope the accent to settings, including child widgets in scrollable tabs.
+    let mut body = ui.new_child(UiBuilder::new().id_salt("settings-body").max_rect(body_panel));
+    body.visuals_mut().selection.stroke.color = if mini { Color32::from_rgb(18, 192, 240) } else { accent };
+    let ui = &mut body;
     if *tab == 0 {
         ui_tab_effects(ui, body_panel, t, settings, toy_names, scale, dpi_base);
     } else if *tab == 1 {
@@ -8194,16 +8175,16 @@ fn settings_overlay(
     // version block pinned right, "Open AES Directory" button left.
     painter.line_segment(
         [
-            Pos2::new(panel.min.x + 15.0 * scale, panel.max.y - 70.0 * scale),
-            Pos2::new(body_panel.max.x - 12.0 * scale, panel.max.y - 70.0 * scale),
+            Pos2::new(panel.min.x + pad, panel.max.y - 70.0 * scale),
+            Pos2::new(body_panel.max.x - pad, panel.max.y - 70.0 * scale),
         ],
-        Stroke::new(1.0, Color32::from_gray(45).gamma_multiply(t)),
+        Stroke::new(1.0, accent.gamma_multiply(0.21 * t)),
     );
 
     // "Open AES Directory" — reveals the app's data root in the OS
     // file manager (settings, caches, tools, shaders all live there).
     let btn_rect = Rect::from_min_size(
-        Pos2::new(panel.min.x + 15.0 * scale, panel.max.y - 60.0 * scale),
+        Pos2::new(panel.min.x + pad, panel.max.y - 60.0 * scale),
         Vec2::new(320.0 * scale, 48.0 * scale),
     );
     let btn = ui.interact(btn_rect, ui.scope_id().with("open-aes-dir"), Sense::click());
@@ -8211,14 +8192,14 @@ fn settings_overlay(
     painter.rect_filled(
         btn_rect,
         CornerRadius::same((10.0 * scale).round() as u8),
-        Color32::from_white_alpha((if hot { 18.0 } else { 8.0 } * t) as u8),
+        if hot { Color32::from_gray(28).lerp_to_gamma(accent, 0.15) } else { Color32::from_gray(23) }.gamma_multiply(t),
     );
     painter.rect_stroke(
         btn_rect,
         CornerRadius::same((10.0 * scale).round() as u8),
         Stroke::new(
             1.0,
-            Color32::from_white_alpha(((if hot { 110.0 } else { 70.0 }) * t) as u8),
+            if hot { accent } else { Color32::from_gray(75) }.gamma_multiply(t),
         ),
         StrokeKind::Inside,
     );
@@ -8249,7 +8230,7 @@ fn settings_overlay(
         Align2::RIGHT_CENTER,
         "CURRENT VERSION",
         FontId::proportional(12.0 * scale),
-        Color32::from_gray(110).gamma_multiply(t),
+        Color32::from_gray(170).gamma_multiply(t),
     );
     painter.text(
         Pos2::new(body_panel.max.x - 24.0 * scale, panel.max.y - 26.0 * scale),
@@ -8451,6 +8432,12 @@ fn ui_tab_effects(
         &mut settings.effects.animate_title,
         "animate-title-toggle",
     );
+    let tint_x = x + 224. * s;
+    let tint_label = painter.text(Pos2::new(tint_x, y), Align2::LEFT_TOP, "Song tint",
+        label.clone(), Color32::from_gray(225).gamma_multiply(t));
+    let sw = Rect::from_min_size(Pos2::new(tint_label.right() + 8. * s, y - 2. * s),
+        Vec2::new(44. * s, 22. * s));
+    toggle_switch(ui, sw, "song-tint-toggle", &mut settings.effects.song_tint, t);
     y += 46.0 * s;
 
     // "ShaderToy" section — Show toggle + "Current" ComboBox listing
@@ -8492,14 +8479,12 @@ fn ui_tab_effects(
             .layout(Layout::left_to_right(Align::Center)),
     );
     cui.set_opacity(t);
-    egui::ComboBox::from_id_salt("shadertoy-pick")
-        .selected_text(settings.effects.shadertoy.clone())
-        .width(250.0 * s)
-        .show_ui(&mut cui, |ui| {
-            for name in toy_names {
-                ui.selectable_value(&mut settings.effects.shadertoy, name.clone(), name.as_str());
-            }
-        });
+    let current = settings.effects.shadertoy.clone();
+    emulation::settings_combo(&mut cui, combo_rect, s, "shadertoy-pick", &current, |ui| {
+        for name in toy_names {
+            ui.selectable_value(&mut settings.effects.shadertoy, name.clone(), name.as_str());
+        }
+    });
     y += 45.0 * s;
 
     // "Albums" section — port-only (Lacrima's UI tab has no album
@@ -8939,17 +8924,11 @@ fn ui_tab_audio(ui: &mut egui::Ui, panel: Rect, t: f32, settings: &mut settings:
             .layout(Layout::left_to_right(Align::Center)),
     );
     ccui.set_opacity(t);
-    egui::ComboBox::from_id_salt("audio-rg-source")
-        .selected_text(if audio.replay_gain_tag_source == 1 {
-            "Album"
-        } else {
-            "Track"
-        })
-        .width(110.0 * s)
-        .show_ui(&mut ccui, |ui| {
-            ui.selectable_value(&mut audio.replay_gain_tag_source, 0u8, "Track");
-            ui.selectable_value(&mut audio.replay_gain_tag_source, 1u8, "Album");
-        });
+    let current = if audio.replay_gain_tag_source == 1 { "Album" } else { "Track" };
+    emulation::settings_combo(&mut ccui, combo_rect, s, "audio-rg-source", current, |ui| {
+        ui.selectable_value(&mut audio.replay_gain_tag_source, 0u8, "Track");
+        ui.selectable_value(&mut audio.replay_gain_tag_source, 1u8, "Album");
+    });
     y += 54.0 * s;
 
     // ---- "Playback Options" (SettingsOverlay.axaml) -----------------
@@ -9126,24 +9105,6 @@ fn ui_tab_audio(ui: &mut egui::Ui, panel: Rect, t: f32, settings: &mut settings:
     }
 }
 
-/// Lacrima's trailing-silence measurement (AudioPlayer's waveform
-/// analysis): contiguous tail buckets under 5% of the global peak
-/// count as silence. Our buckets are normalized (÷ max, ×1.1, 0.01
-/// floor) so the raw 5% threshold lands at 0.055. Under one second of
-/// tail silence disables the early advance, same as Lacrima.
-fn trailing_silence_seconds(waveform: &[f32], duration: f64) -> f64 {
-    if waveform.is_empty() || duration <= 0.0 {
-        return 0.0;
-    }
-    let tail = waveform.iter().rev().take_while(|&&v| v < 0.055).count();
-    let secs = tail as f64 / waveform.len() as f64 * duration;
-    if secs >= 1.0 {
-        secs
-    } else {
-        0.0
-    }
-}
-
 /// "0.##" readout — trims trailing zeros like Lacrima's StringFormat.
 fn trim_dec(v: f32) -> String {
     let s = format!("{v:.2}");
@@ -9190,6 +9151,7 @@ fn ui_tab_carousel(
         (0u8, "Carousel"),
         (1u8, "Vertical Grid"),
         (2u8, "Horizontal Grid"),
+        (3u8, "Text List"),
     ] {
         let w = painter
             .layout_no_wrap(name.to_owned(), label.clone(), Color32::WHITE)
@@ -9432,6 +9394,8 @@ fn radio_button(
 /// Small Avalonia-style ToggleSwitch: a pill track with a sliding knob,
 /// cyan accent when on.
 fn toggle_switch(ui: &mut egui::Ui, rect: Rect, salt: &str, on: &mut bool, fade: f32) {
+    let accent = ui.visuals().selection.stroke.color;
+    let knob = Color32::from_gray(28);
     let resp = ui.interact(rect, ui.scope_id().with(salt), Sense::click());
     if resp.clicked() {
         *on = !*on;
@@ -9442,13 +9406,12 @@ fn toggle_switch(ui: &mut egui::Ui, rect: Rect, salt: &str, on: &mut bool, fade:
     let anim = ui
         .ctx()
         .animate_bool_with_time(resp.id.with("v"), *on, 0.12);
-    let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * anim) as u8;
     let painter = ui.painter();
     let radius = CornerRadius::same((rect.height() / 2.0) as u8);
     painter.rect_filled(
         rect,
         radius,
-        Color32::from_rgb(lerp(60, 0x12), lerp(60, 0xC0), lerp(60, 0xF0)).gamma_multiply(fade),
+        Color32::from_gray(60).lerp_to_gamma(accent, anim).gamma_multiply(fade),
     );
     painter.rect_stroke(
         rect,
@@ -9461,7 +9424,7 @@ fn toggle_switch(ui: &mut egui::Ui, rect: Rect, salt: &str, on: &mut bool, fade:
     painter.circle_filled(
         Pos2::new(cx, rect.center().y),
         r,
-        Color32::from_gray(235).gamma_multiply(fade),
+        Color32::from_gray(235).lerp_to_gamma(knob, anim).gamma_multiply(fade),
     );
 }
 
@@ -9501,7 +9464,7 @@ fn check_box(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let accent = Color32::from_rgb(0x12, 0xC0, 0xF0);
+    let accent = ui.visuals().selection.stroke.color;
     painter.rect_filled(
         brect,
         CornerRadius::same((4.0 * s) as u8),
@@ -9528,7 +9491,7 @@ fn check_box(
         let p = |fx: f32, fy: f32| Pos2::new(brect.min.x + bs * fx, brect.min.y + bs * fy);
         painter.add(Shape::line(
             vec![p(0.22, 0.55), p(0.44, 0.74), p(0.80, 0.28)],
-            Stroke::new(2.0 * s, Color32::WHITE.gamma_multiply(fade)),
+            Stroke::new(2.0 * s, Color32::from_gray(24).gamma_multiply(fade)),
         ));
     }
     painter.text(
@@ -9656,7 +9619,7 @@ fn pill_slider(
         painter.with_clip_rect(fill).rect_filled(
             track,
             radius,
-            Color32::from_white_alpha(140).gamma_multiply(fade),
+            song_tint(ui.ctx()).map_or(Color32::from_white_alpha(140), |c| c.gamma_multiply(0.82)).gamma_multiply(fade),
         );
     }
     painter.rect_stroke(
@@ -9716,6 +9679,16 @@ fn media_key_events(mut f: impl FnMut(MediaKey)) {
 #[cfg(not(windows))]
 fn media_key_events(_f: impl FnMut(MediaKey)) {}
 
+/// Keep the same glass surface as an update moves from confirmation to progress.
+fn ice_dialog(p: &egui::Painter, dlg: Rect, s: f32, vis: f32) {
+    use crate::carousel::oxide::sheen;
+    let accent = carousel::oxide::highlight(p.ctx());
+    sheen(p, dlg, 14. * s,
+        Color32::from_rgb(28, 43, 58).gamma_multiply(0.96 * vis),
+        Color32::from_rgb(8, 15, 23).gamma_multiply(0.98 * vis));
+    p.rect_stroke(dlg, 14. * s, Stroke::new(1., accent.gamma_multiply(0.42 * vis)), StrokeKind::Inside);
+}
+
 /// The Switch-style confirmation dialog: a translucent veil over the
 /// live content, a centered dialog, and two focusable buttons.
 /// Tab/arrows move the focus (the focus glow lerps between buttons
@@ -9737,6 +9710,10 @@ fn confirm_overlay(
     interactive: bool,
     salt: &str,
 ) -> DialogAction {
+    use crate::carousel::oxide::{bold, sheen};
+    let tint = song_tint(ui.ctx());
+    let accent = tint.unwrap_or(carousel::oxide::ICE);
+    let ice = matches!(salt, "emu-close" | "app-upd" | "emu-upd" | "shader-upd");
     let mut act = DialogAction::None;
     if interactive {
         ui.ctx().input_mut(|i| {
@@ -9774,8 +9751,8 @@ fn confirm_overlay(
     // Code: Veronica X (aikatore)?") widens the dialog instead of
     // spilling past the stroke; only a name that out-grows even the
     // content rect gets ellipsized.
-    let title_font = FontId::proportional(20.0 * s);
-    let sub_font = FontId::proportional(13.0 * s);
+    let title_font = if ice { bold(&painter, 22.0 * s) } else { FontId::proportional(20.0 * s) };
+    let sub_font = FontId::proportional(if ice { 14.0 * s } else { 13.0 * s });
     let measure = |t: &str, f: &FontId| {
         painter
             .layout_no_wrap(t.to_string(), f.clone(), Color32::WHITE)
@@ -9792,13 +9769,16 @@ fn confirm_overlay(
     let title = ellipsize(&painter, title, &title_font, text_w);
     let subtitle = ellipsize(&painter, subtitle, &sub_font, text_w);
     let dr = CornerRadius::same((14.0 * s).round() as u8);
-    painter.rect_filled(dlg, dr, Color32::from_black_alpha((240.0 * vis) as u8));
-    painter.rect_stroke(
-        dlg,
-        dr,
-        Stroke::new(1.0, Color32::from_white_alpha((70.0 * vis) as u8)),
-        StrokeKind::Inside,
-    );
+    if ice {
+        ice_dialog(&painter, dlg, s, vis);
+        let y = dlg.top() + 89. * s * pop;
+        painter.line_segment([Pos2::new(dlg.left() + 22. * s, y), Pos2::new(dlg.right() - 22. * s, y)],
+            Stroke::new(1., accent.gamma_multiply(0.16 * vis)));
+    } else {
+        painter.rect_filled(dlg, dr, Color32::from_black_alpha((240.0 * vis) as u8));
+        painter.rect_stroke(dlg, dr, Stroke::new(1.0, Color32::from_white_alpha((70.0 * vis) as u8)),
+            StrokeKind::Inside);
+    }
     painter.text(
         Pos2::new(dlg.center().x, dlg.min.y + 36.0 * s * pop),
         Align2::CENTER_CENTER,
@@ -9811,10 +9791,10 @@ fn confirm_overlay(
         Align2::CENTER_CENTER,
         subtitle,
         sub_font,
-        Color32::from_gray(190).gamma_multiply(vis),
+        (if ice { Color32::from_rgb(190, 208, 224) } else { Color32::from_gray(190) }).gamma_multiply(vis),
     );
 
-    let bw = 140.0 * s;
+    let bw = if ice { (dlg.width() - 64. * s) * 0.5 } else { 140.0 * s };
     let bh = 38.0 * s;
     let by = dlg.min.y + 108.0 * s * pop;
     for (i, label) in [confirm_label, cancel_label].iter().enumerate() {
@@ -9838,6 +9818,24 @@ fn confirm_overlay(
         // flash moving between buttons.
         let hot = ctx.animate_bool_with_time(ui.scope_id().with((salt, "sel", i)), *sel == i, 0.15);
         let br = CornerRadius::same((8.0 * s).round() as u8);
+        if ice {
+            let blend = |base: Color32, lit| base.lerp_to_gamma(lit, hot).gamma_multiply(vis);
+            if hot > 0.01 {
+                for i in 1..=5 {
+                    let d = i as f32 * s;
+                    painter.rect_stroke(b.expand(d), 8. * s + d,
+                        Stroke::new(s, accent.gamma_multiply(0.15 * hot * vis / i as f32)), StrokeKind::Inside);
+                }
+            }
+            sheen(&painter, b, 8. * s,
+                blend(Color32::from_rgb(36, 49, 62), tint.map_or(Color32::from_rgb(203, 238, 255), |c| c.lerp_to_gamma(Color32::WHITE, 0.35))),
+                blend(Color32::from_rgb(16, 25, 34), tint.map_or(Color32::from_rgb(111, 191, 239), |c| c.lerp_to_gamma(Color32::WHITE, 0.))));
+            painter.rect_stroke(b, br, Stroke::new(s, blend(Color32::from_rgb(74, 95, 113),
+                tint.map_or(Color32::from_rgb(223, 247, 255), |c| c.lerp_to_gamma(Color32::WHITE, 0.55)))), StrokeKind::Inside);
+            painter.text(b.center(), Align2::CENTER_CENTER, *label, bold(&painter, 15. * s),
+                blend(Color32::WHITE, Color32::from_rgb(7, 24, 39)));
+            continue;
+        }
         painter.rect_filled(
             b,
             br,
@@ -10477,6 +10475,64 @@ fn release_list(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn music_views_keep_spectrum_in_coverflow_and_respect_palette() {
+        let ctx = egui::Context::default();
+        let mut carousel = carousel::Carousel::new();
+        let tracks: Vec<_> = (0..35).map(|i| std::path::PathBuf::from(format!("track{i}.mp3"))).collect();
+        carousel.add_files(&tracks);
+        let mut row = album_row::AlbumRow::new();
+        let mut bar = waveform_bar::WaveformBar::new();
+        let mut controls = transport::Transport::new();
+        let mut spectrum = spectrum_bar::SpectrumBar::new();
+        let mut cfg = settings::Spectrum::default();
+        cfg.gradient = [[0, 0, 255]; 5];
+        spectrum.update(None, 0.016, &cfg);
+        let mut eq = settings::Equalizer::default();
+        for (layout, cover, width) in [(0, true, 1800.), (0, false, 1800.), (3, true, 1800.),
+            (1, true, 1800.), (2, true, 1800.), (0, true, 880.)] {
+            controls.cover_layout = layout;
+            controls.equalizer_open = !controls.equalizer_open;
+            cfg.cover_colors = cover;
+            let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1200.));
+            let mut frame = || {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
+                    music_view(ui, area, 1., true, &mut vec![], &mut row, &mut carousel, None,
+                        Some(&tracks[0]), None, None, false, &[0.4; 64], false, &mut bar, &mut controls,
+                        &spectrum, &cfg, &settings::Carousel::default(), &mut eq,
+                        Some(&[Color32::RED]), Color32::WHITE, &mut Default::default(),
+                        &mut Default::default(), 0, 1., false, false, false);
+                });
+                out.textures_delta.clear();
+                (out, carousel.layout_weight(carousel::Mode::Carousel))
+            };
+            let (mut out, mut weight) = frame();
+            if layout == 3 {
+                assert_eq!(weight, 1., "outgoing coverflow starts fully visible");
+                (out, weight) = frame();
+                assert!(weight > 0. && weight < 1.);
+                let fading = Color32::RED.gamma_multiply(0.17 * weight);
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == fading)));
+            }
+            for _ in 0..24 {
+                (out, weight) = frame();
+            }
+            assert_eq!(weight, if layout == 0 { 1. } else { 0. });
+            let expected = if cover { Color32::RED } else { Color32::BLUE }.gamma_multiply(0.17);
+            let bars: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == expected => Some(r.rect.center().x),
+                _ => None,
+            }).collect();
+            if layout == 0 {
+                assert!(bars.iter().any(|&x| x < width * 0.25));
+                assert!(bars.iter().any(|&x| x > width * 0.75));
+                assert!(bars.iter().all(|&x| (x - width * 0.5).abs() > width * 0.25));
+            } else {
+                assert!(bars.is_empty());
+            }
+        }
+    }
+
     use super::*;
 
     /// The release and pre-release lists share the rows that fit: the
@@ -10666,6 +10722,24 @@ mod tests {
         assert_eq!(lerp_palette(&[], &b, 0.5), b);
     }
 
+    #[test]
+    fn album_toolbars_stay_below_tiles_during_collapse() {
+        let area = Rect::from_min_size(Pos2::new(30., 70.), Vec2::new(1400., 900.));
+        for h in [76., 84.] {
+            let (above, footer) = split_footer(area, h);
+            assert_eq!(footer.bottom(), area.bottom());
+            assert_eq!(above.bottom(), footer.top());
+            let row = album_row_rect(above, 1.);
+            assert_eq!(row.bottom() + ALBUM_ROW_MARGIN_BOTTOM, footer.top());
+            for t in [0., 0.5, 1.] {
+                let top = footer.top() - (footer.top() - row.top()) * t;
+                let visible = row.translate(Vec2::Y * (top - row.top())).intersect(above);
+                assert!(visible.bottom() <= footer.top());
+            }
+        }
+        assert_eq!(split_footer(area, 0.).0, area);
+    }
+
     /// Regression: opening a different album while a track plays used
     /// to recolor the spectrum/mini header with the new album's first
     /// cover — the loaded element's palette must own the UI until the
@@ -10783,6 +10857,39 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn song_tint_resets_even_with_cached_artwork() {
+        use audio::PlayerState::*;
+        let ctx = egui::Context::default();
+        for state in [Some(Playing), Some(Paused), Some(Stopped), Some(Playing), Some(Finished), None] {
+            set_song_tint(&ctx, active_cover_color(true, state, Some(Color32::GOLD)));
+            assert_eq!(song_tint(&ctx).is_some(), matches!(state, Some(Playing | Paused)));
+        }
+        assert_eq!(active_cover_color(true, Some(Playing), None), None);
+        for state in [Playing, Paused] {
+            assert_eq!(active_cover_color(false, Some(state), Some(Color32::GOLD)), None);
+        }
+    }
+
+    #[test]
+    fn settings_backdrop_tints_charcoal_without_a_title_row() {
+        let ctx = egui::Context::default();
+        for (s, song) in [(0.6, None), (1.3, Some(Color32::GOLD)), (2.3, None)] {
+            let panel = Rect::from_min_size(Pos2::new(12., 20.), Vec2::new(520., 320.) * s);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                settings_backdrop(ui.painter(), panel, s, song, song.unwrap_or(Color32::GRAY));
+            });
+            out.textures_delta.clear();
+            assert!(!out.shapes.iter().any(|shape| matches!(shape.shape, Shape::Text(_))));
+            let top = out.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) => Some(mesh.vertices[0].color),
+                _ => None,
+            }).unwrap();
+            assert_eq!(top.r() > top.b(), song.is_some());
+            assert!(top.r() < 50);
+        }
+    }
+
     /// Settings tabs wrap into extra rows on narrow panels — before
     /// the wrap they painted past the panel edge and compact-mode
     /// windows lost Carousel entirely.
@@ -10824,6 +10931,73 @@ mod tests {
         let a = vec![std::path::PathBuf::from("a")];
         let b = vec![std::path::PathBuf::from("b")];
         assert_eq!(or_pending(Some(a), Some(b.clone())), Some(b));
+    }
+
+    #[test]
+    fn home_dock_matches_landscape_proportions_at_high_dpi() {
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(912.,596.));
+        let s = dock_scale(area, 1./2.3);
+        assert!((0.58..0.61).contains(&(916.*s/area.width())));
+        assert!(area.height()*(1.-0.844) > DOCK_RESERVE*s);
+    }
+
+    #[test]
+    fn home_dock_opens_each_view() {
+        let ctx = egui::Context::default();
+        let icons = icons::load(&ctx);
+        for width in [720., 1536.] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 972.));
+            let s = dock_scale(screen, 1.);
+            for (i, x) in [-306.,15.,321.].into_iter().enumerate() {
+                let pos = screen.center_bottom()+Vec2::new(x,-64.)*s;
+                let mut selected = None;
+                for press in [None, Some(true), Some(false)] {
+                    let mut events = vec![egui::Event::PointerMoved(pos)];
+                    if let Some(pressed) = press {
+                        events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+                    }
+                    let accent = (width > 720.).then_some(Color32::GOLD);
+                    let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                        selected = main_menu(ui, &icons, &mut [0.;4], true, 1., accent).or(selected);
+                    });
+                    frame.textures_delta.clear();
+                }
+                assert_eq!(selected, Some(i));
+            }
+        }
+    }
+
+    #[test]
+    fn widget_menu_belongs_only_to_the_interactive_main_view() {
+        let main = Nav::Settled(View::Main);
+        assert!(main.allows_widget_menu(true, false));
+        assert!(!main.allows_widget_menu(false, false));
+        assert!(!main.allows_widget_menu(true, true));
+        for other in View::SUB_VIEWS {
+            assert!(!Nav::Settled(other).allows_widget_menu(true, false));
+            for (from, to) in [(View::Main, other), (other, View::Main)] {
+                let fade = Nav::Fading { from, to, t: 0.75 };
+                assert!(!fade.allows_widget_menu(true, false));
+            }
+        }
+    }
+
+    #[test]
+    fn update_dialogs_share_the_close_prompt_glass() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 540.));
+        for key in ["app-upd", "emu-upd", "shader-upd", "emu-close"] {
+            let mut sel = 1;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                confirm_overlay(ui, area, "Update", "Version", "Update", "Skip",
+                    &mut sel, 1., 1., true, key);
+            });
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
+                egui::Shape::Mesh(mesh) if mesh.calc_bounds().contains(area.center())
+                    && mesh.vertices.iter().all(|v| v.color.b() > v.color.r()))));
+            assert_eq!(sel, 1);
+        }
     }
 
     /// The prompt stashes the payload while open, releases it exactly

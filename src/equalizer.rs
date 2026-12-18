@@ -29,9 +29,9 @@ const LABELS: [&str; 10] = [
 ];
 
 // Visual-handler palette (tint rgb(90,140,200), active rgb(100,180,255)).
-const TINT: Color32 = Color32::from_rgb(90, 140, 200);
-const ACTIVE: Color32 = Color32::from_rgb(100, 180, 255);
-const CURVE: Color32 = Color32::from_rgb(120, 190, 255);
+const TINT: Color32 = Color32::from_rgb(55, 180, 246);
+const ACTIVE: Color32 = Color32::from_rgb(52, 213, 255);
+const CURVE: Color32 = Color32::from_rgb(92, 238, 255);
 const TEXT: Color32 = Color32::from_rgb(210, 210, 210);
 
 /// (TINT, ACTIVE, CURVE) derived from one base color — the mini shell
@@ -86,7 +86,17 @@ pub fn panel(
         rect.max,
     );
     let painter = ui.painter().with_clip_rect(rect);
-    let font = FontId::proportional(10.5 * s);
+    let font = FontId::proportional(15. * s);
+    if tint == TINT {
+        crate::carousel::oxide::sheen(&painter, full, 0.,
+            crate::BAND_BG.gamma_multiply(alpha),
+            crate::GRID_BG.gamma_multiply(alpha));
+        for n in 0..=10 {
+            let y = full.top() + 14. * s + (full.height() - 38. * s) * n as f32 / 10.;
+            painter.hline(full.left() + 80. * s..=full.right() - 24. * s, y,
+                Stroke::new(1., curve.gamma_multiply(if n == 5 { 0.23 } else { 0.055 } * alpha)));
+        }
+    }
 
     // Left dB label block (right-aligned "10dB/0dB/-10dB") then the
     // slider span — the same paddings as the visual handler scaled in.
@@ -184,7 +194,7 @@ pub fn panel(
                 mesh.vertices.push(Vertex {
                     pos: p,
                     uv: Pos2::ZERO,
-                    color: fill,
+                    color: if p.y == geom.track_bottom { Color32::TRANSPARENT } else { fill.gamma_multiply(2.) },
                 });
             }
             mesh.indices
@@ -211,7 +221,7 @@ pub fn panel(
         );
         painter.line_segment(
             [Pos2::new(p.x, geom.track_bottom), p],
-            Stroke::new(4.0 * s, active.gamma_multiply(0.86 * alpha)),
+            Stroke::new(2.0 * s, active.gamma_multiply(0.65 * alpha)),
         );
         // Pressed knob gets the double glow halo.
         if active_band == Some(i) {
@@ -221,7 +231,9 @@ pub fn panel(
                 Stroke::new(6.0 * s, active.gamma_multiply(0.3 * alpha)),
             );
         }
-        painter.circle_filled(p, geom.knob_r, active.gamma_multiply(alpha));
+        painter.circle_filled(p, geom.knob_r * 1.6, active.gamma_multiply(0.14 * alpha));
+        painter.circle_filled(p, geom.knob_r * 0.78, active.gamma_multiply(alpha));
+        painter.circle_stroke(p, geom.knob_r * 0.78, Stroke::new(2. * s, Color32::WHITE.gamma_multiply(alpha)));
         // Frequency label under the track.
         painter.text(
             Pos2::new(p.x, geom.track_bottom + 14.0 * s),

@@ -82,6 +82,7 @@ aruannex = { git = "https://github.com/aruantec/AES_NEX", branch = "main" }
 # Built-in replacement BIOS images (AruanBX: AES-PSX); local builds use
 # the working checkout via the same ~/.cargo/config.toml `paths` override.
 aruanbx = { git = "https://github.com/aruantec/AruanBX", branch = "main" }
+aruanbox = { path = "../AruanDOS" }
 aruanps2 = { path = "../AruanPS2" }
 aruanpsp = { path = "../AruanPSP" }
 aruanarcade = { path = "../AruanArcade" }

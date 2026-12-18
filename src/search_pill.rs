@@ -108,6 +108,31 @@ impl SearchPill {
     /// the pill in/out; `forced_open` keeps it expanded regardless of
     /// hover. Expands leftward.
     #[allow(clippy::too_many_arguments)]
+    pub fn header(&mut self, ui: &mut egui::Ui, right: f32, y: f32, s: f32, hint: &str) {
+        let spec = Spec {
+            w_min: 48.0,
+            w_max: ((right - ui.max_rect().left()) / s - 380.0).clamp(128.0, 370.0),
+            h: 48.0,
+            radius: 24.0,
+            font: 21.0,
+            icon_d: 29.0,
+            ..PILL
+        };
+        let id = ui.scope_id().with(("oxide-search", hint));
+        let t = self.open_t(ui, id);
+        let width = (spec.w_min + (spec.w_max - spec.w_min) * t) * s;
+        let rect = Rect::from_min_size(
+            Pos2::new(right - width, y - spec.h * s * 0.5),
+            Vec2::new(width, spec.h * s),
+        );
+        let press = ui.interact(rect, id.with("button"), egui::Sense::click());
+        if press.clicked() {
+            self.open();
+        }
+        self.track_expand(ui, rect, true, false);
+        self.draw(ui, id, rect, t, 1.0, true, s, &spec, hint);
+    }
+
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -264,7 +289,14 @@ impl SearchPill {
                 ),
             )
         };
-        stadium_stroke(painter, rect, Stroke::new(bw, bcol));
+        let header = !spec.grow_right && spec.h > PILL.h;
+        if !header || t > 0.01 {
+            stadium_stroke(
+                painter,
+                rect,
+                Stroke::new(bw, if header { bcol.gamma_multiply(t) } else { bcol }),
+            );
+        }
 
         // Magnifier, docked left (InnerLeftContent, Margin 10,0,5,0).
         let ic = Pos2::new(
@@ -287,7 +319,7 @@ impl SearchPill {
                 ic,
                 k,
                 Color32::from_white_alpha(
-                    (0xCC as f32 * alpha * (0.5 + 0.5 * t)) as u8,
+                    (0xEE as f32 * alpha * if header { 1.0 } else { 0.44 + 0.42 * t }) as u8,
                 ),
             );
         }

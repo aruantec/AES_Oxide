@@ -1,9 +1,4 @@
-//! The waveform seek bar above the albums strip (Lacrima's
-//! CompositionWaveformProgressBar as bound in MusicView.axaml):
-//! symmetric bars — DimGray with the played head in RoyalBlue — a 2px
-//! gray indicator, a white triangle hanging above the playhead, a
-//! hover time tooltip, and the 12-spoke loading spinner. Press/drag
-//! scrubs the preview; release returns the seek position.
+//! Mirrored audio levels, scrub preview and playback timing.
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2,
@@ -13,26 +8,48 @@ use eframe::egui::{
 // defaults, in base units scaled by `s` at draw time.
 const V_OFFSET: f32 = 5.0; // WaveformVerticalOffset
 const INDICATOR_W: f32 = 2.0;
-const TRI_OFFSET: f32 = -14.0; // TriangleOffset — hangs above the bar
-const TRI_W: f32 = 14.0; // TriangleWidth
-const TRI_H: f32 = 12.0; // TriangleHeight
-const TEXT_SIZE: f32 = 16.0; // TextSize
-const TOOLTIP_GAP: f32 = 5.0;
 const MIN_BAR_H: f32 = 1.5;
 const SPINNER_R: f32 = 15.0; // LoadingIndicatorSize 30 / 2
 const SPINNER_SPOKES: usize = 12;
 
-const BG: Color32 = Color32::from_rgb(0x10, 0x10, 0x10); // CardGridBackgroundColor
-const PLAYED: Color32 = Color32::from_rgb(0x41, 0x69, 0xE1); // RoyalBlue
-const UNPLAYED: Color32 = Color32::from_rgb(0x69, 0x69, 0x69); // DimGray
-const INDICATOR: Color32 = Color32::GRAY; // IndicatorColor="Gray"
-const TRIANGLE: Color32 = Color32::WHITE;
-const TEXT: Color32 = Color32::LIGHT_GRAY; // TextForegroundColor
-// MinView's plain progress pill: dark track, light elapsed fill,
-// thin lighter outline.
+const PLAYED: Color32 = Color32::from_rgb(77, 227, 255);
+const UNPLAYED: Color32 = Color32::from_rgb(84, 84, 84);
+const INDICATOR: Color32 = Color32::from_rgb(212, 250, 255);
+
+// Grey artwork can disappear against the unplayed bars. Compare
+// before brightening so a near match gets the familiar cyan instead.
+fn progress_color(accent: Option<Color32>) -> Color32 {
+    let Some(c) = accent else { return PLAYED };
+    let rgb = [c.r(), c.g(), c.b()].map(f32::from);
+    let [r, g, b] = rgb;
+    let dr = r - f32::from(UNPLAYED.r());
+    let dg = g - f32::from(UNPLAYED.g());
+    let db = b - f32::from(UNPLAYED.b());
+    if dr * dr + dg * dg + db * db < 85. * 85. {
+        return PLAYED;
+    }
+    readable_accent(c)
+}
+
+// Lift dark artwork toward white while retaining its hue on black surfaces.
+pub(crate) fn readable_accent(c: Color32) -> Color32 {
+    let rgb = [c.r(), c.g(), c.b()].map(f32::from);
+    let [r, g, b] = rgb;
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    let lift = ((165. - luma) / (255. - luma).max(1.)).max(0.);
+    let [r, g, b] = rgb.map(|v| (v + lift * (255. - v)).round() as u8);
+    Color32::from_rgb(r, g, b)
+}
+
 const MINI_TRACK: Color32 = Color32::from_rgb(0x4D, 0x4D, 0x4D);
 const MINI_FILL: Color32 = Color32::from_rgb(0xC8, 0xC8, 0xC8);
 const MINI_BORDER: Color32 = Color32::from_rgb(0x8A, 0x8A, 0x8A);
+
+// A bar in a long mix can span several seconds. Average its energy so
+// isolated beats cannot lift an entire quiet passage to full height.
+fn bar_level(levels: &[f32]) -> f32 {
+    levels.iter().sum::<f32>() / levels.len().max(1) as f32
+}
 
 /// Scrub state: while the pointer is held the bar previews `scrub`
 /// seconds locally (Lacrima's _dragValue); the player only hears
@@ -59,6 +76,7 @@ impl WaveformBar {
         ui: &mut egui::Ui,
         rect: Rect,
         waveform: &[f32],
+        accent: Option<Color32>,
         position: f64,
         duration: f64,
         loading: bool,
@@ -66,9 +84,21 @@ impl WaveformBar {
         interactive: bool,
         s: f32,
     ) -> Option<f64> {
+        let played = progress_color(accent);
         let mut seek = None;
         let painter = ui.painter();
-        painter.rect_filled(rect, 0.0, BG.gamma_multiply(alpha));
+        let font = FontId::proportional(22. * s);
+        let edge = (if duration >= 3600. { 125. } else { 94. } * s).min(rect.width().max(0.) * 0.24);
+        let mut rect = rect;
+        if rect.width() > 350. * s {
+            for (p, time) in [(rect.left_center() + Vec2::X * edge * 0.5, self.scrub.unwrap_or(position)),
+                              (rect.right_center() - Vec2::X * edge * 0.5, duration)] {
+                painter.text(p, Align2::CENTER_CENTER, crate::fmt_time(time), font.clone(),
+                    Color32::WHITE.gamma_multiply(alpha));
+            }
+            rect = rect.shrink2(Vec2::new(edge, 0.));
+        }
+        if !rect.is_positive() { return None; }
 
         // --- Scrub interaction ----------------------------------------
         let resp = ui.interact(rect, ui.scope_id().with("waveform-bar"), Sense::click_and_drag());
@@ -114,18 +144,15 @@ impl WaveformBar {
 
         if !waveform.is_empty() && avail_h > 0.0 {
             let count = waveform.len();
-            // Gapped capsule bars: rounded pill columns (~35% gap) with
-            // a sheen cap, so the strip reads as glossy bars instead of
-            // hard-edged pixel columns. Each bar's peak is the max of
-            // the samples in its bin.
+            // Leave a clear gap between neighboring capsules at every scale.
             let slot = (4.0 * s).max(3.0);
-            let bar_w = (slot - 1.4 * s).max(slot * 0.6);
+            let bar_w = slot * 0.58;
             let n_bars = ((rect.width() + slot - bar_w) / slot).floor() as usize;
             let radius = (bar_w * 0.5).min(2.5 * s);
             let min_h = bar_w.max(MIN_BAR_H * s);
             for pass in 0..2 {
-                let base = if pass == 0 { UNPLAYED } else { PLAYED };
-                let sheen = if pass == 0 { 0.07 } else { 0.16 };
+                let base = if pass == 0 { UNPLAYED } else { played };
+                let sheen = if pass == 0 { 0.035 } else { 0.12 };
                 let p = match pass {
                     0 => painter.with_clip_rect(rect),
                     _ => painter.with_clip_rect(Rect::from_min_max(
@@ -136,7 +163,7 @@ impl WaveformBar {
                 for b in 0..n_bars {
                     let i0 = b * count / n_bars;
                     let i1 = (((b + 1) * count) / n_bars).max(i0 + 1).min(count);
-                    let v = waveform[i0..i1].iter().fold(0.0f32, |a, &v| a.max(v));
+                    let v = bar_level(&waveform[i0..i1]);
                     let bar_h = (v * avail_h).clamp(0.0, avail_h).max(min_h);
                     let cx = rect.min.x + (b as f32 + 0.5) * slot;
                     let r = Rect::from_center_size(
@@ -169,7 +196,7 @@ impl WaveformBar {
             let glow_w = 10.0 * s;
             let mut gm = egui::epaint::Mesh::default();
             let gc = |a: f32| {
-                Color32::from_rgb(0x8B, 0xA7, 0xF9).gamma_multiply(a * alpha)
+                played.gamma_multiply(a * alpha)
             };
             for (x, a) in [
                 (indicator_x - glow_w, 0.0),
@@ -204,18 +231,10 @@ impl WaveformBar {
 
         // Triangle hanging above the playhead, tip 2px off the bar top
         // (base at TriangleOffset, apex base+TriangleHeight).
-        let base_y = rect.min.y + TRI_OFFSET * s;
-        painter.add(Shape::convex_polygon(
-            vec![
-                Pos2::new(indicator_x, base_y + TRI_H * s),
-                Pos2::new(indicator_x - TRI_W * 0.5 * s, base_y),
-                Pos2::new(indicator_x + TRI_W * 0.5 * s, base_y),
-            ],
-            TRIANGLE.gamma_multiply(alpha),
-            Stroke::NONE,
-        ));
+        let pin = Pos2::new(indicator_x, rect.top());
+        painter.circle_filled(pin, 11. * s, played.gamma_multiply(0.17 * alpha));
+        painter.circle_filled(pin, 5. * s, INDICATOR.gamma_multiply(alpha));
 
-        // Hover/scrub time tooltip (hh:mm:ss above the pointer).
         let tip_x = if self.scrub.is_some() {
             ui.ctx().input(|i| i.pointer.interact_pos())
         } else {
@@ -224,18 +243,16 @@ impl WaveformBar {
         if let Some(p) = tip_x {
             if duration > 0.0 {
                 let ratio = ((p.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
-                let t = (ratio * duration).max(0.0) as u64;
-                let text = format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60);
-                let ty = rect.min.y
-                    + (p.y - rect.min.y - (TEXT_SIZE + TOOLTIP_GAP) * s).max(0.0)
-                    + TEXT_SIZE * s;
-                painter.text(
-                    Pos2::new(p.x, ty),
-                    Align2::LEFT_BOTTOM,
-                    text,
-                    FontId::proportional(TEXT_SIZE * s),
-                    TEXT.gamma_multiply(alpha),
-                );
+                let text = crate::fmt_time(ratio * duration);
+                let x = p.x.clamp(rect.left(), rect.right());
+                painter.vline(x, rect.y_range(), Stroke::new(1., Color32::WHITE.gamma_multiply(alpha * 0.7)));
+                let galley = painter.layout_no_wrap(text, font, Color32::WHITE.gamma_multiply(alpha));
+                let size = galley.size() + Vec2::new(28., 10.) * s;
+                let tip = Rect::from_center_size(Pos2::new(x, rect.top() - size.y * 0.5 - 10. * s), size);
+                let (mesh, edge) = crate::carousel::oxide::bubble(tip, x, s, alpha);
+                painter.add(Shape::mesh(mesh));
+                painter.add(Shape::closed_line(edge, Stroke::new(1., INDICATOR.gamma_multiply(alpha * 0.72))));
+                painter.galley(tip.center() - galley.size() * 0.5, galley, Color32::WHITE);
             }
         }
 
@@ -389,5 +406,28 @@ impl WaveformBar {
             );
         }
         ui.ctx().request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveform_gray_and_quiet_passages() {
+        assert_eq!(UNPLAYED, Color32::from_gray(84));
+        assert!(bar_level(&[0.05, 0.05, 1., 0.05, 0.05]) < 0.25);
+        assert_eq!(bar_level(&[0.5; 16]), 0.5);
+    }
+
+    #[test]
+    fn waveform_progress_uses_artwork_with_contrast_fallback() {
+        let gold = Color32::from_rgb(220, 184, 12);
+        assert_eq!(progress_color(Some(gold)), gold);
+        for accent in [None, Some(UNPLAYED), Some(Color32::from_rgb(90, 98, 102))] {
+            assert_eq!(progress_color(accent), PLAYED);
+        }
+        let red = progress_color(Some(Color32::from_rgb(110, 22, 22)));
+        assert!(red.r() > 180 && red.r() > red.g() && red.g() == red.b());
     }
 }

@@ -56,8 +56,6 @@ const WEB_WORKERS: usize = 3;
 // --- Drag-to-reorder (CompositionAlbumRowControl) ----------------------
 /// Pointer travel before a press becomes a drag (DragStartThreshold).
 const DRAG_START_PX: f32 = 4.0;
-/// Scale of the tile while it floats under the cursor (DragLiftScale).
-const DRAG_LIFT: f32 = 1.04;
 /// Glide-into-slot duration after release (DragCommitMs 300).
 const COMMIT_SECS: f32 = 0.3;
 /// Exponential time-constant for the other tiles sliding aside
@@ -225,6 +223,31 @@ impl Clone for Drag {
     }
 }
 
+/// Consume Escape before navigation and ignore the cancelled gesture's
+/// release, even when egui would classify a stationary hold as a click.
+#[derive(Default)]
+pub(crate) struct DragCancel {
+    suppress_release: bool,
+}
+
+impl DragCancel {
+    pub fn check(&mut self, ctx: &egui::Context, dragging: bool) -> bool {
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            self.suppress_release = false;
+        }
+        if dragging && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.suppress_release = true;
+            ctx.request_repaint();
+            return true;
+        }
+        false
+    }
+
+    pub fn suppress_click(&self) -> bool {
+        self.suppress_release
+    }
+}
+
 pub struct AlbumRow {
     current_scroll: f32,
     target_scroll: f32,
@@ -257,11 +280,13 @@ pub struct AlbumRow {
     sb_grab_dx: f32,
     fans: Vec<Fan>,
     drag: Option<Drag>,
+    cancel: DragCancel,
     /// Album index the context menu was opened on (PointedFolder).
     menu_album: Option<usize>,
     /// Cached cover decodes keyed by source, stamped with the file
     /// signature read at decode time (`cover_sig`) — a changed file
     /// re-decodes instead of serving the stale frame forever.
+    accents: HashMap<egui::TextureId, Color32>,
     textures: HashMap<CoverSrc, (CoverTex, u64)>,
     /// Lacrima's `PlaceholderGenerator` music-note cover, used for any
     /// layer with no real art (uploaded lazily on first use).
@@ -308,12 +333,14 @@ pub struct AlbumRow {
     /// Dirs of the list last rendered — `ui` may receive a
     /// filter-cloned list, so every outward-facing selection API
     /// resolves through this snapshot instead of raw indices.
+    pub(crate) reveal_dir: Option<String>,
     last_dirs: Vec<String>,
     /// Set by the caller when the shown list is a filtered subset —
     /// a reorder then can't map back to the real list, so drag/arrow
     /// reorders are dropped instead of silently reordering a clone
     /// (or worse, the real list at shown-space indices).
     pub filtered: bool,
+    pub read_only: bool,
     /// Settings toggle: tiles keep their bottom title bar painted.
     /// Off hides the bar + count badge behind a per-tile hover
     /// reveal (see `title_fade`) so the strip shows bare covers.
@@ -406,7 +433,9 @@ impl AlbumRow {
             sel_touched: false,
             defer_collapse: false,
             drag: None,
+            cancel: DragCancel::default(),
             menu_album: None,
+            accents: HashMap::new(),
             textures: HashMap::new(),
             placeholder: None,
             rom: None,
@@ -424,8 +453,10 @@ impl AlbumRow {
             edit_armed: false,
             pending_reveal: None,
             nav_view: None,
+            reveal_dir: None,
             last_dirs: Vec::new(),
             filtered: false,
+            read_only: false,
             show_titles: true,
             title_fade: HashMap::new(),
             focus_flash: 0.0,
@@ -545,6 +576,7 @@ impl AlbumRow {
     /// Drop cached textures/fan state (e.g. after a rescan).
     pub fn reset(&mut self) {
         self.textures.clear();
+        self.accents.clear();
         self.sig_cache.clear();
         self.stand_ins.clear();
         self.fans.clear();
@@ -753,15 +785,16 @@ impl AlbumRow {
                     .iter()
                     .enumerate()
                     .all(|(k, &i)| i == bs + k);
-                if !already {
-                    let mut pulled: Vec<Album> = Vec::with_capacity(d.indices.len());
-                    for &i in d.indices.iter().rev() {
-                        pulled.push(albums.remove(i));
-                    }
-                    pulled.reverse();
-                    for (k, a) in pulled.into_iter().enumerate() {
-                        albums.insert(bs + k, a);
-                    }
+                if already {
+                    return;
+                }
+                let mut pulled: Vec<Album> = Vec::with_capacity(d.indices.len());
+                for &i in d.indices.iter().rev() {
+                    pulled.push(albums.remove(i));
+                }
+                pulled.reverse();
+                for (k, a) in pulled.into_iter().enumerate() {
+                    albums.insert(bs + k, a);
                 }
                 let pr = d
                     .indices
@@ -785,7 +818,6 @@ impl AlbumRow {
         if !interactive || !down {
             enum Rel {
                 Click,
-                SnapBack,
                 Glide { start: Pos2, offs: Vec<Vec2> },
             }
             let rel = {
@@ -793,44 +825,33 @@ impl AlbumRow {
                 if !d.has_moved {
                     Rel::Click
                 } else {
-                    let bs = Self::block_start(d, count);
-                    if d
+                    // Freeze each tile's offset from the primary
+                    // center so the group glides in formation.
+                    let stride = m.tile_w + SPACING * self.scale;
+                    let glue_e =
+                        (d.glue.min(1.0) * std::f32::consts::FRAC_PI_2).sin();
+                    let pr = d
+                        .indices
+                        .iter()
+                        .position(|&i| i == d.index)
+                        .unwrap_or(0);
+                    let pc = self.tile_rect(rect, m, d.index).center();
+                    let offs: Vec<Vec2> = d
                         .indices
                         .iter()
                         .enumerate()
-                        .all(|(k, &i)| i == bs + k)
-                    {
-                        // Landing on the start slots snaps back.
-                        Rel::SnapBack
-                    } else {
-                        // Freeze each tile's offset from the primary
-                        // center so the group glides in formation.
-                        let stride = m.tile_w + SPACING * self.scale;
-                        let glue_e =
-                            (d.glue.min(1.0) * std::f32::consts::FRAC_PI_2).sin();
-                        let pr = d
-                            .indices
-                            .iter()
-                            .position(|&i| i == d.index)
-                            .unwrap_or(0);
-                        let pc = self.tile_rect(rect, m, d.index).center();
-                        let offs: Vec<Vec2> = d
-                            .indices
-                            .iter()
-                            .enumerate()
-                            .map(|(k, &i)| {
-                                let home = self.tile_rect(rect, m, i).center() - pc;
-                                let glued = Vec2::new(
-                                    (k as f32 - pr as f32) * stride,
-                                    0.0,
-                                );
-                                home + (glued - home) * glue_e
-                            })
-                            .collect();
-                        Rel::Glide {
-                            start: d.center,
-                            offs,
-                        }
+                        .map(|(k, &i)| {
+                            let home = self.tile_rect(rect, m, i).center() - pc;
+                            let glued = Vec2::new(
+                                (k as f32 - pr as f32) * stride,
+                                0.0,
+                            );
+                            home + (glued - home) * glue_e
+                        })
+                        .collect();
+                    Rel::Glide {
+                        start: d.center,
+                        offs,
                     }
                 }
             };
@@ -849,9 +870,6 @@ impl AlbumRow {
                         }
                         self.defer_collapse = false;
                     }
-                    self.drag = None;
-                }
-                Rel::SnapBack => {
                     self.drag = None;
                 }
                 Rel::Glide { start, offs } => {
@@ -877,14 +895,9 @@ impl AlbumRow {
                 if p.distance(d.press) <= DRAG_START_PX {
                     return;
                 }
-                // Visual drag begins (ActivateVisualDrag): hover/fans
-                // shut off so the row is still while tiles slide aside.
+                // Clear hover and let the existing springs close the fans.
                 d.has_moved = true;
                 self.hovered = -1;
-                for fan in &mut self.fans {
-                    fan.spread = 0.0;
-                    fan.vel = 0.0;
-                }
             }
             d.center = p + d.grab_offset;
             center = d.center;
@@ -944,6 +957,13 @@ impl AlbumRow {
 
     /// Upload covers the decode workers finished. Shared by the album
     /// row and the cover view so both see freshly decoded textures.
+    pub(crate) fn accent(&self, id: egui::TextureId) -> Color32 {
+        self.accents
+            .get(&id)
+            .copied()
+            .unwrap_or(Color32::from_rgb(45, 99, 141))
+    }
+
     fn drain_cover_results(&mut self, ctx: &egui::Context) {
         let frame = ctx.cumulative_frame_nr();
         if self.uploads.0 != frame {
@@ -961,12 +981,18 @@ impl AlbumRow {
                 Some(img) => {
                     self.uploads.1 += 1;
                     self.stand_ins.remove(&src);
-                    CoverTex::Ready(crate::shared_tex::load_tex(
+                    let accent = crate::carousel::oxide::accent(&img);
+                    let texture = crate::shared_tex::load_tex(
                         ctx,
                         format!("cover:{src:?}"),
                         img,
                         egui::TextureOptions::LINEAR,
-                    ))
+                    );
+                    if let Some((CoverTex::Ready(old), _)) = self.textures.get(&src) {
+                        self.accents.remove(&old.id());
+                    }
+                    self.accents.insert(texture.id(), accent);
+                    CoverTex::Ready(texture)
                 }
                 // A failed re-decode (the file caught mid-write) keeps
                 // the picture already shown; the next signature change
@@ -1094,15 +1120,19 @@ impl AlbumRow {
             .collect();
         // Reorders are meaningless on a filtered subset — disarm the
         // lift cue (the drop commit itself is gated below).
-        let reorder_armed = reorder_armed && !self.filtered;
+        if let Some(dir) = self.reveal_dir.take()
+            && let Some(i) = self.last_dirs.iter().position(|d| d == &dir)
+        {
+            self.select_tile(i as i32);
+        }
+        let reorder_armed = reorder_armed && !self.filtered && !self.read_only;
         let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
         // Shift held = reorder armed — the selected tiles lift
         // slightly to signal they can be moved. A tile press that
         // could become a drag arms it the same way (the press
         // selects on down, so the cue lands on the grabbed tile).
         // Eases in fast, settles on release.
-        let press_armed =
-            matches!(&self.drag, Some(d) if !d.has_moved && d.commit.is_none());
+        let press_armed = matches!(&self.drag, Some(d) if d.commit.is_none());
         let lift_target = if (reorder_armed
             && !albums.is_empty()
             && self.selected >= 0)
@@ -1232,6 +1262,10 @@ impl AlbumRow {
 
         // Drag-reorder bookkeeping: threshold, drop target, edge
         // auto-scroll, release → commit glide → model move.
+        let moving = self.drag.as_ref().is_some_and(|d| d.has_moved);
+        if self.cancel.check(ui.ctx(), interactive && moving) {
+            self.drag = None;
+        }
         self.update_drag(ui.ctx(), rect, &m, albums, dt, interactive);
         // The app is event-driven; a drag keeps animating without
         // pointer events (edge auto-scroll, the drop glide), so keep
@@ -1337,7 +1371,7 @@ impl AlbumRow {
                             vec![hit]
                         };
                         let center = self.tile_rect(rect, &m, hit).center();
-                        self.drag = Some(Drag {
+                        self.drag = (!self.read_only).then_some(Drag {
                             index: hit,
                             indices,
                             press: p,
@@ -1359,7 +1393,7 @@ impl AlbumRow {
                 }
             }
         }
-        if interactive && resp.double_clicked() {
+        if interactive && !self.cancel.suppress_click() && resp.double_clicked() {
             if let Some(p) = ui.ctx().input(|i| i.pointer.interact_pos()) {
                 let hit = self.hit_tile(rect, &m, albums.len(), p);
                 if hit >= 0 {
@@ -1550,7 +1584,7 @@ impl AlbumRow {
                 Color32::from_rgba_unmultiplied(0x78, 0x78, 0x78, (0x88 as f32 * alpha) as u8),
             );
             if interactive {
-                resp.context_menu(|ui| self.context_menu(ui, &mut action, albums));
+                if !self.read_only { resp.context_menu(|ui| self.context_menu(ui, &mut action, albums)); }
             }
             return action;
         }
@@ -1624,9 +1658,7 @@ impl AlbumRow {
                 self.draw_tile(ui.ctx(), &painter, rect, &m, albums, i, off, None, alpha);
             }
         }
-        // The dragged block floats on top (DrawDraggedTile): the
-        // primary is pointer-glued at DRAG_LIFT, the rest ride
-        // contiguous beside it, all gliding home during commit.
+        // Float the block above the row without clipping its glow to the strip.
         if let Some(d) = dragged.as_ref() {
             let stride = m.tile_w + SPACING * s;
             let pr = d
@@ -1639,31 +1671,28 @@ impl AlbumRow {
             let prim_center = self.tile_rect(rect, &m, d.index).center();
             for (k, &i) in d.indices.iter().enumerate() {
                 let glued = Vec2::new((k as f32 - pr as f32) * stride, 0.0);
-                let (center, lift) = match &d.commit {
+                let center = match &d.commit {
                     Some(c) => {
                         let t = 1.0 - (1.0 - c.progress.clamp(0.0, 1.0)).powi(3);
                         let target =
                             self.tile_rect(rect, &m, bs + k).center();
-                        (
-                            c.start + c.offs[k] + (target - c.start - c.offs[k]) * t,
-                            DRAG_LIFT + (1.0 - DRAG_LIFT) * t,
-                        )
+                        c.start + c.offs[k] + (target - c.start - c.offs[k]) * t
                     }
                     None => {
                         let home =
                             self.tile_rect(rect, &m, i).center() - prim_center;
-                        (d.center + home + (glued - home) * glue_e, DRAG_LIFT)
+                        d.center + home + (glued - home) * glue_e
                     }
                 };
                 self.draw_tile(
                     ui.ctx(),
-                    &painter,
+                    ui.painter(),
                     rect,
                     &m,
                     albums,
                     i,
                     0.0,
-                    Some((center, lift)),
+                    Some(center),
                     alpha,
                 );
             }
@@ -1753,11 +1782,10 @@ impl AlbumRow {
         if self.scrollbar_opacity > 0.01 && m.max_scroll > 1.0 {
             let a = self.scrollbar_opacity * alpha;
             painter.rect_filled(
-                thumb.expand2(Vec2::new(2.0 * s, s)),
-                4.0 * s,
-                Color32::WHITE.gamma_multiply(0.25 * a),
+                Rect::from_center_size(thumb.center(), Vec2::new(thumb.width(), (4. * s).max(2.))),
+                3.,
+                crate::carousel::oxide::highlight(painter.ctx()).gamma_multiply(0.7 * a),
             );
-            painter.rect_filled(thumb, 4.0 * s, Color32::WHITE.gamma_multiply(0.7 * a));
         }
 
         // Tab focus-in flash — a soft border around the strip that
@@ -1782,7 +1810,7 @@ impl AlbumRow {
         }
 
         if interactive {
-            resp.context_menu(|ui| self.context_menu(ui, &mut action, albums));
+            if !self.read_only { resp.context_menu(|ui| self.context_menu(ui, &mut action, albums)); }
         }
         action
     }
@@ -1804,6 +1832,13 @@ impl AlbumRow {
     }
 
     /// Drop `dir` from the multi-selection (it left the list).
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected = -1;
+        self.sel_dirs.clear();
+        self.sel_anchor.clear();
+        self.reveal_dir = None;
+    }
+
     pub fn deselect_dir(&mut self, dir: &str) {
         self.sel_dirs.remove(dir);
         if self.sel_anchor == dir {
@@ -1833,6 +1868,10 @@ impl AlbumRow {
         if new == self.selected && !self.sel_dirs.is_empty() {
             return;
         }
+        self.select_tile(new);
+    }
+
+    fn select_tile(&mut self, new: i32) {
         self.selected = new;
         let dir_key = self.last_dirs[new as usize].clone();
         self.sel_dirs.clear();
@@ -2060,7 +2099,7 @@ impl AlbumRow {
         albums: &[Album],
         index: usize,
         offset_x: f32,
-        placement: Option<(Pos2, f32)>,
+        placement: Option<Pos2>,
         alpha: f32,
     ) {
         let album = &albums[index];
@@ -2072,45 +2111,22 @@ impl AlbumRow {
         // when no multi-selection is populated (legacy single path) —
         // a Ctrl-toggled-off tile must not keep the ring.
         let dir_key = album.dir.to_string_lossy();
-        let is_selected = self.sel_dirs.contains(dir_key.as_ref())
+        let is_selected = placement.is_some()
+            || self.sel_dirs.contains(dir_key.as_ref())
             || (self.sel_dirs.is_empty() && index as i32 == self.selected);
-        let fade = if placement.is_none() && is_selected {
-            self.selection_fade
-        } else {
-            0.0
-        };
-        // `placement` is the dragged tile's (center, scale) override;
-        // normal tiles derive both from their slot + hover/selection.
-        let (center, scale) = if let Some(p) = placement {
-            p
+        // Dragging changes only the anchor. Carry the same animated lift and rim
+        // through pickup and landing, including when returning to the original slot.
+        let fade = if is_selected { self.selection_fade } else { 0.0 };
+        let pe = if is_selected { self.pop } else { 0.0 };
+        let center = placement.unwrap_or_else(|| base.center())
+            + Vec2::new(0.0, -4.0 * pe * self.scale);
+        let scale = (if is_selected {
+            1.0 + SELECT_LIFT * fade
         } else {
             let lift = self.hover_lift.get(&index).copied().unwrap_or((0.0, 0.0)).0;
-            let eased = 1.0 - (1.0 - lift).powi(3);
-            // Shift held — the selected tiles float slightly off the
-            // strip, signaling they can be reordered with arrows.
-            let pe = if is_selected { self.pop } else { 0.0 };
-            (
-                base.center() + Vec2::new(0.0, -4.0 * pe * self.scale),
-                (if is_selected {
-                    1.0 + SELECT_LIFT * fade
-                } else {
-                    1.0 + HOVER_LIFT * eased
-                }) * (1.0 + 0.06 * pe),
-            )
-        };
+            1.0 + HOVER_LIFT * (1.0 - (1.0 - lift).powi(3))
+        }) * (1.0 + 0.06 * pe);
         let tile = Rect::from_center_size(center, base.size() * scale);
-        let pe = if is_selected && placement.is_none() {
-            self.pop
-        } else {
-            0.0
-        };
-        if pe > 0.001 {
-            painter.rect_filled(
-                tile.translate(Vec2::new(0.0, 8.0 * self.scale)),
-                TILE_RADIUS * self.scale,
-                Color32::BLACK.gamma_multiply(0.3 * pe * alpha),
-            );
-        }
 
         painter.rect_filled(tile, TILE_RADIUS * self.scale, TILE_BG.gamma_multiply(alpha));
         painter.rect_stroke(
@@ -2299,10 +2315,24 @@ impl AlbumRow {
         // Selection ring: crisp white border, drawn un-clipped so it can
         // bleed outside the tile (Lacrima draws it after Restore).
         if is_selected && fade > 0.001 {
+            let ice = crate::carousel::oxide::highlight(painter.ctx());
+            for k in [4., 8., 12.] {
+                painter.rect_stroke(
+                    tile,
+                    TILE_RADIUS * self.scale,
+                    Stroke::new(k * self.scale, ice.gamma_multiply(0.09 * fade * alpha)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            painter.hline(
+                tile.left() + 14. * self.scale..=tile.right() - 14. * self.scale,
+                tile.bottom() + 4. * self.scale,
+                Stroke::new(3. * self.scale, ice.gamma_multiply(alpha * fade)),
+            );
             painter.rect_stroke(
                 tile,
                 TILE_RADIUS * self.scale,
-                Stroke::new(2.1 * self.scale, Color32::WHITE.gamma_multiply(0.9 * fade * alpha)),
+                Stroke::new(2.1 * self.scale, ice.gamma_multiply(0.9 * fade * alpha)),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2417,6 +2447,55 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     /// A fresh temp folder for cover files.
+    #[test]
+    fn dragged_tile_keeps_selected_glow_and_geometry() {
+        let ctx = egui::Context::default();
+        let mut row = AlbumRow::new();
+        row.selected = 0;
+        row.selection_fade = 1.0;
+        row.pop = 0.75;
+        let albums = [Album {
+            title: "Test".into(),
+            dir: "test".into(),
+            tracks: vec![],
+            covers: vec![],
+            url_count: 0,
+            added: vec![],
+        }];
+        let rect = Rect::from_min_size(Pos2::new(100., 200.), Vec2::new(800., 200.));
+        let m = row.metrics(rect, 1);
+        let home = row.tile_rect(rect, &m, 0).center();
+        let mut rings = |placement| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                row.draw_tile(&ctx, ui.painter(), rect, &m, &albums, 0, 0., placement, 1.);
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.stroke_kind == egui::StrokeKind::Outside && r.stroke.width > 0.0 =>
+                    Some((r.rect, r.stroke)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let original = rings(None);
+        crate::set_song_tint(&ctx, Some(Color32::GOLD));
+        let resting = rings(None);
+        assert_ne!(resting, original);
+        crate::set_song_tint(&ctx, None);
+        assert_eq!(rings(None), original);
+        crate::set_song_tint(&ctx, Some(Color32::GOLD));
+        assert_eq!(resting.len(), 3);
+        assert_eq!(rings(Some(home)), resting);
+        let delta = Vec2::new(80., -40.);
+        let moving = rings(Some(home + delta));
+        assert_eq!(moving.len(), resting.len());
+        for ((r, stroke), (orig, rim)) in moving.into_iter().zip(resting) {
+            assert_eq!(stroke, rim);
+            assert!((r.center() - orig.center() - delta).length() < 0.001);
+            assert!((r.size() - orig.size()).length() < 0.001);
+        }
+    }
+
     fn cover_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "aes_cover_{tag}_{}_{}",

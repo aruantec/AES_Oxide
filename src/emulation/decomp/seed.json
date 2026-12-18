@@ -1,0 +1,531 @@
+[
+  {
+    "repo": "2ship2harkinian/2ship2harkinian",
+    "name": "The Legend of Zelda: Majora's Mask",
+    "console": "n64",
+    "kind": "port",
+    "tag": "5.0.1",
+    "date": "2026-08-25T17:54:43Z",
+    "assets": [
+      "2Ship-Battler-Bravo-Linux.zip",
+      "2Ship-Battler-Bravo-Mac.zip",
+      "2Ship-Battler-Bravo-Win64.zip"
+    ]
+  },
+  {
+    "repo": "BanjoRecomp/BanjoRecomp",
+    "name": "Banjo-Kazooie",
+    "console": "n64",
+    "kind": "recomp",
+    "tag": "v1.0.2",
+    "date": "2026-07-31T19:43:17Z",
+    "assets": [
+      "BanjoRecompiled-v1.0.2-Linux-ARM64.tar.gz",
+      "BanjoRecompiled-v1.0.2-Linux-Flatpak-X64.zip",
+      "BanjoRecompiled-v1.0.2-Linux-X64.tar.gz",
+      "BanjoRecompiled-v1.0.2-macOS.zip",
+      "BanjoRecompiled-v1.0.2-Windows.zip"
+    ]
+  },
+  {
+    "repo": "deadinside28/bloodborne_pc",
+    "name": "Bloodborne",
+    "console": "ps4",
+    "kind": "port",
+    "tag": "0.7",
+    "date": "2026-10-28T23:58:29Z",
+    "assets": [
+      "Bloodborne-bbport-0.7-linux-x86_64.tar.zst",
+      "Bloodborne-bbport-0.7-windows-x64.zip",
+      "Bloodborne-bbport-0.7-x86_64.AppImage"
+    ]
+  },
+  {
+    "repo": "diasurgical/DevilutionX",
+    "name": "Diablo",
+    "console": "pc",
+    "kind": "port",
+    "tag": "1.5.5",
+    "date": "2025-10-30T17:00:17Z",
+    "assets": [
+      "devilutionx-android.apk",
+      "devilutionx-linux-aarch64.tar.xz",
+      "devilutionx-linux-i386.tar.xz",
+      "devilutionx-linux-x86_64.appimage",
+      "devilutionx-linux-x86_64.tar.xz",
+      "devilutionx-macOS-10.4-tiger-ppc.dmg",
+      "devilutionx-macOS-intel-x86.dmg",
+      "devilutionx-macOS-universal.dmg",
+      "devilutionx-miyoo-mini-miniui.zip",
+      "devilutionx-miyoo-mini-onion-os.zip",
+      "devilutionx-ps4.pkg",
+      "devilutionx-windows-i386.zip",
+      "devilutionx-windows-x86_64.zip",
+      "devilutionx-windows-xp-32bit.zip",
+      "devilutionx-xbox-one-series.zip",
+      "devilutionx-xbox.zip"
+    ]
+  },
+  {
+    "repo": "alexbatalov/fallout2-ce",
+    "name": "Fallout 2",
+    "console": "pc",
+    "kind": "port",
+    "tag": "v1.3.0",
+    "date": "2024-04-21T10:16:02Z",
+    "assets": [
+      "fallout2-ce-android.apk",
+      "fallout2-ce-linux-x64.tar.gz",
+      "fallout2-ce-linux-x86.tar.gz",
+      "fallout2-ce-macos.dmg",
+      "fallout2-ce-windows-x64.zip",
+      "fallout2-ce-windows-x86.zip"
+    ]
+  },
+  {
+    "repo": "open-goal/jak-project",
+    "name": "Jak and Daxter: The Precursor Legacy",
+    "console": "ps2",
+    "kind": "decomp",
+    "tag": "v0.3.9",
+    "date": "2026-10-15T23:15:46Z",
+    "assets": [
+      "opengoal-linux-v0.3.9.tar.gz",
+      "opengoal-macos-arm-v0.3.9.tar.gz",
+      "opengoal-macos-intel-v0.3.9.tar.gz",
+      "opengoal-windows-v0.3.9.zip"
+    ]
+  },
+  {
+    "repo": "XProger/OpenLara",
+    "name": "Tomb Raider",
+    "console": "pc",
+    "kind": "reimpl",
+    "tag": "latest",
+    "date": "2019-01-11T07:42:30Z",
+    "assets": [
+      "OpenLara_32x.zip",
+      "OpenLara_3do.zip",
+      "OpenLara_3ds.zip",
+      "OpenLara_android.zip",
+      "OpenLara_e2k.zip",
+      "OpenLara_gba.zip",
+      "OpenLara_gcw0.zip",
+      "OpenLara_ios.zip",
+      "OpenLara_nix.zip",
+      "OpenLara_osx.zip",
+      "OpenLara_psv.zip",
+      "OpenLara_rpi.zip",
+      "OpenLara_switch.zip",
+      "OpenLara_win.zip",
+      "OpenLara_wp8.zip",
+      "OpenLara_xb1.zip",
+      "OpenLara_xbox.zip"
+    ]
+  },
+  {
+    "repo": "perfect-dark-pc-port/perfect_dark",
+    "name": "Perfect Dark",
+    "console": "n64",
+    "kind": "port",
+    "tag": "ci-dev-build",
+    "date": "2024-05-14T09:41:23Z",
+    "assets": [
+      "pd-arm64-nswitch.zip",
+      "pd-arm64-osx.tar.xz",
+      "pd-i686-linux.tar.gz",
+      "pd-i686-windows.zip",
+      "pd-x86_64-linux.tar.gz",
+      "pd-x86_64-osx.tar.xz",
+      "pd-x86_64-windows.zip"
+    ],
+    "profile": {
+      "title": "Perfect Dark (USA, Rev 1)",
+      "executable": "pd.x86_64",
+      "target": "data/pd.ntsc-final.z64",
+      "hashes": [
+        "af8788ac4d1a57260eae9c53ffe851fcf2a3319b"
+      ]
+    }
+  },
+  {
+    "repo": "aikatore/recvx-enhanced-port",
+    "name": "Resident Evil \u2013 Code: Veronica X",
+    "console": "ps2",
+    "kind": "port",
+    "tag": "v0.8.4",
+    "date": "2026-12-10T18:30:17Z",
+    "assets": [
+      "recvx-enhanced-port-0.8.4-android-arm64_experimental.apk",
+      "recvx-enhanced-port-0.8.4-linux-arm64.tar.gz",
+      "recvx-enhanced-port-0.8.4-linux-i686.tar.gz",
+      "recvx-enhanced-port-0.8.4-linux-x86_64.tar.gz",
+      "recvx-enhanced-port-0.8.4-windows-x64.zip",
+      "recvx-enhanced-port-0.8.4-windows-x86.zip",
+      "recvx-server-0.8.4-linux-x86_64.tar.gz"
+    ]
+  },
+  {
+    "repo": "HarbourMasters/Shipwright",
+    "name": "The Legend of Zelda: Ocarina of Time",
+    "console": "n64",
+    "kind": "port",
+    "tag": "9.3.2",
+    "date": "2026-12-07T04:34:05Z",
+    "assets": [
+      "SoH-Dewey-Charlie-Mac.zip",
+      "SoH-Dewey-Charlie-Win64.zip",
+      "SoH-Dewey-Charlie.appimage"
+    ]
+  },
+  {
+    "repo": "k4zmu2a/SpaceCadetPinball",
+    "name": "Space Cadet Pinball",
+    "console": "pc",
+    "kind": "decomp",
+    "tag": "Release_2.1.0",
+    "date": "2023-10-16T06:31:47Z",
+    "assets": [
+      "SpaceCadetPinballMac.zip",
+      "SpaceCadetPinballx64Win.zip",
+      "SpaceCadetPinballx86Win.zip",
+      "SpaceCadetPinballx86WinXP.zip"
+    ]
+  },
+  {
+    "repo": "HarbourMasters/SpaghettiKart",
+    "name": "Mario Kart 64",
+    "console": "n64",
+    "kind": "port",
+    "tag": "1.0.0",
+    "date": "2026-02-25T02:26:04Z",
+    "assets": [
+      "spaghetti-linux.zip",
+      "spaghetti-mac-arm64.zip",
+      "spaghetti-mac-intel-x64.zip",
+      "spaghetti-windows.zip"
+    ],
+    "profile": {
+      "title": "Mario Kart 64 (USA)",
+      "executable": "spaghettify",
+      "hashes": [
+        "579c48e211ae952530ffc8738709f078d5dd215e"
+      ]
+    }
+  },
+  {
+    "repo": "HarbourMasters/Starship",
+    "name": "Star Fox 64",
+    "console": "n64",
+    "kind": "port",
+    "tag": "v2.0.0",
+    "date": "2025-05-25T03:43:32Z",
+    "assets": [
+      "Starship-Barnard-Alfa-Linux.zip",
+      "Starship-Barnard-Alfa-Switch.zip",
+      "Starship-Barnard-Alfa-Windows.zip"
+    ],
+    "profile": {
+      "title": "Star Fox 64 (USA)",
+      "executable": "starship",
+      "hashes": [
+        "d8b1088520f7c5f81433292a9258c1184afa1457",
+        "09f0d105f476b00efa5303a3ebc42e60a7753b7a"
+      ]
+    }
+  },
+  {
+    "repo": "hedge-dev/UnleashedRecomp",
+    "name": "Sonic Unleashed",
+    "console": "x360",
+    "kind": "recomp",
+    "tag": "v1.0.3",
+    "date": "2025-04-03T22:04:45Z",
+    "assets": [
+      "UnleashedRecomp-Flatpak.zip",
+      "UnleashedRecomp-Windows.zip"
+    ]
+  },
+  {
+    "repo": "Zelda64Recomp/Zelda64Recomp",
+    "name": "The Legend of Zelda: Majora's Mask",
+    "console": "n64",
+    "kind": "recomp",
+    "tag": "v1.2.2",
+    "date": "2025-08-27T00:58:35Z",
+    "assets": [
+      "Zelda64Recompiled-v1.2.2-Linux-ARM64.zip",
+      "Zelda64Recompiled-v1.2.2-Linux-Flatpak-X64.zip",
+      "Zelda64Recompiled-v1.2.2-Linux-X64.zip",
+      "Zelda64Recompiled-v1.2.2-macOS.zip",
+      "Zelda64Recompiled-v1.2.2-Windows.zip"
+    ]
+  },
+  {
+    "repo": "snesrev/zelda3",
+    "name": "The Legend of Zelda: A Link to the Past",
+    "console": "snes",
+    "kind": "decomp",
+    "tag": "v0.3",
+    "date": "2023-08-17T01:18:40Z",
+    "assets": [
+      "zelda3_v0.3.zip"
+    ]
+  },
+  {
+    "repo": "Awakenchan/LanternEngine",
+    "name": "Bloodborne (Lantern Engine)",
+    "console": "ps4",
+    "kind": "port",
+    "tag": "v0.9.43",
+    "date": "2026-11-17T06:28:05Z",
+    "assets": [
+      "Bloodborne.Launcher.exe",
+      "Lantern.Engine.exe",
+      "LanternEngine-v0.9.43-linux-x64.tar.gz",
+      "LanternEngine-v0.9.43-win64.zip"
+    ]
+  },
+  {
+    "repo": "nsmbu-recomp/nsmbu-recomp",
+    "name": "New Super Mario Bros. U",
+    "console": "wiiu",
+    "kind": "recomp",
+    "tag": "v0.15.1",
+    "date": "2026-12-15T22:25:11Z",
+    "assets": [
+      "NSMBU-v0.15.1-android-arm64.apk",
+      "NSMBU-v0.15.1-android-x86_64.apk",
+      "NSMBU-v0.15.1-linux-aarch64.AppImage",
+      "NSMBU-v0.15.1-linux-aarch64.zip",
+      "NSMBU-v0.15.1-linux-x86_64.AppImage",
+      "NSMBU-v0.15.1-linux-x86_64.zip",
+      "NSMBU-v0.15.1-macos-arm64.zip",
+      "NSMBU-v0.15.1-windows-arm64.zip",
+      "NSMBU-v0.15.1-windows-x86_64.zip"
+    ]
+  },
+  {
+    "repo": "bvschaik/julius",
+    "name": "Caesar III (Julius)",
+    "console": "pc",
+    "kind": "port",
+    "tag": "v1.8.0",
+    "date": "2025-07-31T17:46:57Z",
+    "assets": [
+      "julius-1.8.0-android.apk",
+      "julius-1.8.0-emscripten.zip",
+      "julius-1.8.0-linux-x86_64.zip",
+      "julius-1.8.0-linux.AppImage",
+      "julius-1.8.0-mac.dmg",
+      "julius-1.8.0-switch.zip",
+      "julius-1.8.0-windows.zip"
+    ]
+  },
+  {
+    "repo": "TwilitRealm/dusklight",
+    "name": "Twilight Princess (Dusklight)",
+    "console": "gamecube",
+    "kind": "port",
+    "tag": "v2.0.3",
+    "date": "2026-09-30T07:06:44Z",
+    "assets": [
+      "Dusklight-v2.0.3-android-arm64.apk",
+      "Dusklight-v2.0.3-linux-arm64.AppImage",
+      "Dusklight-v2.0.3-linux-x86_64.AppImage",
+      "Dusklight-v2.0.3-macos-arm64.zip",
+      "Dusklight-v2.0.3-macos-x86_64.zip",
+      "Dusklight-v2.0.3-win32-arm64.zip",
+      "Dusklight-v2.0.3-win32-x86_64.zip"
+    ]
+  },
+  {
+    "repo": "OpenMW/openmw",
+    "name": "The Elder Scrolls III: Morrowind (OpenMW)",
+    "console": "pc",
+    "kind": "port",
+    "tag": "openmw-0.51.0",
+    "date": "2026-06-19T19:58:46Z",
+    "assets": [
+      "openmw-0.51.0-Linux-64Bit.tar.gz",
+      "OpenMW-0.51.0-macOS-arm64.dmg",
+      "OpenMW-0.51.0-macOS-x86_64.dmg",
+      "OpenMW-0.51.0-Windows-x64.exe"
+    ]
+  },
+  {
+    "repo": "alexbatalov/fallout1-ce",
+    "name": "Fallout (Fallout CE)",
+    "console": "pc",
+    "kind": "port",
+    "tag": "v1.1.0",
+    "date": "2024-03-03T19:08:06Z",
+    "assets": [
+      "fallout-ce-android.apk",
+      "fallout-ce-linux-x64.tar.gz",
+      "fallout-ce-linux-x86.tar.gz",
+      "fallout-ce-macos.dmg",
+      "fallout-ce-windows-x64.zip",
+      "fallout-ce-windows-x86.zip"
+    ]
+  },
+  {
+    "repo": "ZDoom/gzdoom",
+    "name": "GZDoom",
+    "console": "pc",
+    "kind": "port",
+    "tag": "g4.14.2",
+    "date": "2025-05-03T10:10:18Z",
+    "assets": [
+      "gzdoom-4-14-2-macos.zip",
+      "gzdoom-4-14-2-windows-pdb.7z",
+      "gzdoom-4-14-2-windows.zip",
+      "gzdoom_4.14.2_amd64.deb",
+      "gzdoom_4.14.2_arm64.deb"
+    ]
+  },
+  {
+    "repo": "ihhub/fheroes2",
+    "name": "Heroes of Might and Magic II (fheroes2)",
+    "console": "dos",
+    "kind": "port",
+    "tag": "1.1.18",
+    "date": "2026-11-08T20:45:36Z",
+    "assets": [
+      "fheroes2_android.zip",
+      "fheroes2_macos_x86-64_SDL2.zip",
+      "fheroes2_psv.zip",
+      "fheroes2_switch.zip",
+      "fheroes2_ubuntu_arm64_SDL2.zip",
+      "fheroes2_ubuntu_x86-64_SDL2.zip",
+      "fheroes2_windows_x64_SDL2.zip",
+      "fheroes2_windows_x64_SDL2_installer.exe",
+      "fheroes2_windows_x86_SDL2.zip",
+      "fheroes2_windows_x86_SDL2_installer.exe"
+    ]
+  },
+  {
+    "repo": "vcmi/vcmi",
+    "name": "Heroes of Might and Magic III (VCMI)",
+    "console": "pc",
+    "kind": "port",
+    "tag": "1.7.5",
+    "date": "2026-08-15T12:02:44Z",
+    "assets": [
+      "pdb-arm64.zip",
+      "pdb-x64.zip",
+      "pdb-x86.zip",
+      "VCMI-Android-arm64-v8a.apk",
+      "VCMI-Android-armeabi-v7a.apk",
+      "VCMI-Android-x86_64.apk",
+      "VCMI-Linux-arm64.AppImage",
+      "VCMI-Linux-x64.AppImage",
+      "VCMI-macOS-arm.dmg",
+      "VCMI-macOS-intel.dmg",
+      "VCMI-Windows-arm64.exe",
+      "VCMI-Windows-x64.exe",
+      "VCMI-Windows-x86.exe",
+      "VCMI-Windows.zip"
+    ]
+  },
+  {
+    "repo": "OpenRA/OpenRA",
+    "name": "OpenRA",
+    "console": "pc",
+    "kind": "port",
+    "tag": "release-20250330",
+    "date": "2025-03-30T17:36:43Z",
+    "assets": [
+      "OpenRA-Dune-2000-x86_64.AppImage",
+      "OpenRA-Red-Alert-x86_64.AppImage",
+      "OpenRA-release-20250330-x64-winportable.zip",
+      "OpenRA-release-20250330-x64.exe",
+      "OpenRA-release-20250330-x86-winportable.zip",
+      "OpenRA-release-20250330-x86.exe",
+      "OpenRA-release-20250330.dmg",
+      "OpenRA-Tiberian-Dawn-x86_64.AppImage"
+    ]
+  },
+  {
+    "repo": "OpenRCT2/OpenRCT2",
+    "name": "RollerCoaster Tycoon 2 (OpenRCT2)",
+    "console": "pc",
+    "kind": "port",
+    "tag": "v0.5.8",
+    "date": "2026-12-06T11:51:39Z",
+    "assets": [
+      "OpenRCT2-v0.5.8-android.apk",
+      "OpenRCT2-v0.5.8-Linux-noble-x86_64.tar.gz",
+      "OpenRCT2-v0.5.8-Linux-resolute-x86_64.tar.gz",
+      "OpenRCT2-v0.5.8-Linux-trixie-x86_64.tar.gz",
+      "OpenRCT2-v0.5.8-linux-x86_64.AppImage",
+      "OpenRCT2-v0.5.8-macos-universal.zip",
+      "OpenRCT2-v0.5.8-windows-installer-arm64.exe",
+      "OpenRCT2-v0.5.8-windows-installer-win32.exe",
+      "OpenRCT2-v0.5.8-windows-installer-x64.exe",
+      "OpenRCT2-v0.5.8-windows-portable-arm64.zip",
+      "OpenRCT2-v0.5.8-windows-portable-win32.zip",
+      "OpenRCT2-v0.5.8-windows-portable-x64.zip"
+    ]
+  },
+  {
+    "repo": "CorsixTH/CorsixTH",
+    "name": "Theme Hospital (CorsixTH)",
+    "console": "dos",
+    "kind": "port",
+    "tag": "v0.70.3",
+    "date": "2026-11-22T12:33:02Z",
+    "assets": [
+      "CorsixTH-0.70.3.dmg",
+      "CorsixTH-v0.70.3-Windows-x64.zip",
+      "CorsixTH-v0.70.3-x86_64.AppImage",
+      "CorsixTHInstaller.exe"
+    ]
+  },
+  {
+    "repo": "Warzone2100/warzone2100",
+    "name": "Warzone 2100",
+    "console": "pc",
+    "kind": "port",
+    "tag": "4.7.0",
+    "date": "2026-04-07T15:47:54Z",
+    "assets": [
+      "warzone2100_macOS_universal.zip",
+      "warzone2100_macOS_universal_novideos.zip",
+      "warzone2100_ubuntu22.04_amd64.deb",
+      "warzone2100_ubuntu24.04_amd64.deb",
+      "warzone2100_web_wasm32_archive.zip",
+      "warzone2100_win_arm64_archive.zip",
+      "warzone2100_win_installer.exe",
+      "warzone2100_win_x64_archive.zip",
+      "warzone2100_win_x86_archive.zip"
+    ]
+  },
+  {
+    "repo": "peiikai/LASRecomp",
+    "name": "The Legend of Zelda: Link's Awakening",
+    "console": "switch",
+    "kind": "recomp",
+    "tag": "v0.6.3",
+    "date": "2026-12-12T01:59:49Z",
+    "assets": [
+      "LAS.Recomp-v0.6.3-android.apk",
+      "LAS.Recomp-v0.6.3-linux-aarch64.AppImage",
+      "LAS.Recomp-v0.6.3-linux-x86_64.AppImage",
+      "LAS.Recomp-v0.6.3-macOS.dmg",
+      "LAS.Recomp-v0.6.3-windows.zip"
+    ]
+  },
+  {
+    "repo": "valentderah/totk-pc-recomp",
+    "name": "The Legend of Zelda: Tears of the Kingdom (valentderah)",
+    "console": "switch",
+    "kind": "recomp",
+    "tag": "v0.5.3",
+    "date": "2026-12-14T19:56:12Z",
+    "assets": [
+      "TotK-Setup-0.5.3-windows.zip",
+      "TotK-Setup-0.5.3-x86_64-pgo.AppImage"
+    ]
+  }
+]

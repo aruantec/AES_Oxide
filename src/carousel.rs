@@ -20,16 +20,19 @@ use eframe::egui::{self, Align2, Color32, FontId, Mesh, Pos2, Rect, Sense, Shape
 use crate::album_row::AlbumRow;
 use crate::library::{Album, CoverSrc, TrackInfo};
 use crate::settings;
+use crate::shelves::{Entry, Playlist};
 
 // ------------------------------------------------------------------
 // Lacrima tuning constants (CompositionCarouselVisualHandler)
 // ------------------------------------------------------------------
+pub(crate) mod oxide;
+
 /// Item frame — Lacrima's ItemWidth x ItemHeight (240x200).
 const BASE_W: f32 = 240.0;
 const BASE_H: f32 = 200.0;
 const SIDE_ROT: f32 = 0.95;
 const PROJECTION_DIST: f32 = 1000.0;
-const VISIBLE_RANGE: f32 = 5.0;
+const VISIBLE_RANGE: f32 = 6.65;
 /// Px of pointer travel per item index while dragging.
 const DRAG_PX_PER_ITEM: f32 = 250.0;
 const DRAG_START_PX: f32 = 8.0;
@@ -81,8 +84,6 @@ const MODE_FADE_SECS: f32 = 0.3;
 /// enough to feel instant, long enough that drag-scrolls never
 /// trigger it (Fluent/iOS pick-up convention).
 const REORDER_HOLD_MS: u128 = 280;
-/// Floating card scale while held (the album row's DRAG_LIFT analog).
-const ITEM_DRAG_LIFT: f32 = 1.05;
 /// Drop glide duration — the card eases home, then the move commits.
 const ITEM_COMMIT_SECS: f32 = 0.45;
 /// Chase speed for neighbors sliding aside (exponential, seconds).
@@ -99,6 +100,39 @@ pub enum Mode {
     Carousel,
     VerticalGrid,
     HorizontalGrid,
+    TextList,
+}
+
+// Keep the paint order and fractional opacity of interrupted transitions.
+// Only one entry per layout, even when the user repeatedly changes direction.
+#[derive(Clone, Copy)]
+struct LayoutLayer {
+    mode: Mode,
+    start: f32,
+    scroll: f32,
+}
+
+impl LayoutLayer {
+    fn weight(self, target: Mode, progress: f32) -> f32 {
+        let t = progress * progress * (3. - 2. * progress);
+        self.start * (1. - t) + if self.mode == target { t } else { 0. }
+    }
+}
+
+pub(crate) fn audio_list_header(area: Rect, s: f32) -> Option<Rect> {
+    (area.height() > 210. * s && area.width() > 650. * s)
+        .then(|| area.with_max_y(area.top() + 70. * s))
+}
+
+fn layout_bounds(mut grid: Rect, mut view: Rect, mode: Mode, indexed: bool, s: f32) -> (Rect, Rect) {
+    if indexed && oxide::vertical(mode) && view.width() > 216. * s {
+        view.max.x -= 76. * s;
+        grid.max.x = view.max.x;
+    } else if indexed && mode == Mode::HorizontalGrid && view.height() > 160. * s {
+        view.max.y -= 76. * s;
+        grid.max.y = view.max.y;
+    }
+    (grid, view)
 }
 
 pub enum Action {
@@ -230,6 +264,22 @@ impl ResizeWatch {
     }
 }
 
+/// Freeze the projected pose at pickup, independently of subsequent edge scrolling.
+#[derive(Clone, Copy)]
+struct LiftedCover {
+    tx: f32,
+    tz: f32,
+    rot: f32,
+    scale: f32,
+    distance: f32,
+}
+
+impl LiftedCover {
+    fn offset(self) -> Vec2 {
+        Vec2::X * (self.tx * PROJECTION_DIST / (PROJECTION_DIST - self.tz))
+    }
+}
+
 /// In-flight item reorder: the card floated off its slot and follows
 /// the pointer while neighbors slide aside. Committing applies the
 /// actual `items` move — `display_slot` is exactly the post-move
@@ -243,7 +293,8 @@ struct ItemDrag {
     index: usize,
     /// Sorted dragged block — moves as one contiguous run.
     indices: Vec<usize>,
-    /// Grab point kept constant: pointer - card center at lift.
+    covers: Vec<LiftedCover>,
+    /// Pointer minus the projected card center at lift.
     grab: Vec2,
     /// Floating primary card's current center.
     center: Pos2,
@@ -287,6 +338,13 @@ enum Click {
 const EXPAND_CLICK_WINDOW: f64 = 0.5;
 
 pub struct Carousel {
+    pub(crate) shelves: crate::shelves::Shelves,
+    // Snapshot the source for every card, including identical paths on different systems.
+    playlist: Vec<Entry>,
+    menu_index: Option<usize>,
+    playback_order: Vec<PathBuf>,
+    light: oxide::Light,
+    legend: oxide::Legend,
     items: Vec<Item>,
     /// Multi-disc group (ROM lists) expanded in place — every other
     /// group shows as one card (see `visible()`). Collapses as soon as
@@ -329,10 +387,6 @@ pub struct Carousel {
     /// Scrollbar auto-fade, matching the album row's behavior.
     sb_opacity: f32,
     sb_visible_until: Instant,
-    /// Last rendered scrollbar geometry + hot state — the horizontal
-    /// bar docks at the bottom edge where the spectrum paints AFTER
-    /// this view, so `repaint_scrollbar` redraws it on top.
-    last_sb: Option<(SbGeo, bool)>,
     /// Screen-rect watch — a resize drops in-flight press/drag state
     /// and blocks new presses while coordinates re-map.
     resize: ResizeWatch,
@@ -348,6 +402,9 @@ pub struct Carousel {
     menu_item: Option<PathBuf>,
     /// In-flight hold-to-lift item reorder.
     item_drag: Option<ItemDrag>,
+    // A cancelled drag returns immediately, but its reflection still fades in.
+    returning_reflection: Option<(Vec<usize>, f32)>,
+    cancel: crate::album_row::DragCancel,
     /// Set when a drop committed an items move — the app consumes it
     /// via `take_reorder_dirty` to persist the new url order.
     reorder_dirty: bool,
@@ -360,10 +417,9 @@ pub struct Carousel {
     album_title: String,
     /// Global fade when a new album's items arrive (0.35s).
     transition_alpha: f32,
-    /// Layout-mode crossfade: the mode `ui()` was last called with,
-    /// the outgoing ghost mode, and fade progress 0→1.
+    /// Active input layout and the visible layers at the last switch.
     mode: Mode,
-    prev_mode: Option<Mode>,
+    layers: Vec<LayoutLayer>,
     mode_t: f32,
     /// Caller-computed path subset `visible()` intersects with the
     /// text filter — the Re/Decomp kind tabs (All/Ports/Recomps/…)
@@ -382,6 +438,7 @@ pub struct Carousel {
     /// vocabulary — Add Roms / Scan Folder / Play / Remove /
     /// Clear Section instead of the URL/playlist entries.
     pub rom_mode: bool,
+    pub audio_view: bool,
     /// ROM mode + Xenia handler — shows the Lacrima "Patches" /
     /// "Custom Config" item menu entries (XeniaPatchesMenuItem /
     /// XeniaCustomConfigMenuItem).
@@ -403,6 +460,7 @@ pub struct Carousel {
     /// marker exists — gates the menu's "Uninstall" entry. The
     /// view refreshes it per frame from its stamp cache.
     pub decomp_installed: BTreeSet<PathBuf>,
+    pub decomp_available: BTreeSet<PathBuf>,
     /// Re/Decomp catalog mode: favorited slugs — flips the menu
     /// label between "Add to" and "Remove from Favorites".
     pub decomp_favorites: BTreeSet<PathBuf>,
@@ -429,6 +487,8 @@ pub struct Carousel {
 impl Carousel {
     pub fn new() -> Self {
         Self {
+            light: Default::default(),
+            legend: Default::default(),
             expanded_group: None,
             group_anim_pending: None,
             expanded_by_click: None,
@@ -450,32 +510,39 @@ impl Carousel {
             sb_drag: None,
             sb_opacity: 0.0,
             sb_visible_until: Instant::now(),
-            last_sb: None,
             resize: ResizeWatch::default(),
             pulse: 0.0,
             preview: None,
             pending_reveal: None,
             menu_item: None,
             item_drag: None,
+            returning_reflection: None,
+            cancel: Default::default(),
             reorder_dirty: false,
             album_key: None,
             album_title: String::new(),
             transition_alpha: 1.0,
             mode: Mode::Carousel,
-            prev_mode: None,
+            layers: Vec::with_capacity(4),
             mode_t: 1.0,
             subset: None,
             nav_geo: None,
             focus_flash: 0.0,
             pop: 0.0,
             rom_mode: false,
+            audio_view: false,
             xenia_menu: false,
             rpcs3_menu: false,
             shadps4_menu: false,
             cemu_menu: false,
             decomp_menu: false,
             decomp_installed: BTreeSet::new(),
+            decomp_available: BTreeSet::new(),
             decomp_favorites: BTreeSet::new(),
+            shelves: Default::default(),
+            playlist: Vec::new(),
+            menu_index: None,
+            playback_order: Vec::new(),
             decomp_multiexe: BTreeSet::new(),
             h_min_rows: 1,
             marquee_title: false,
@@ -707,7 +774,51 @@ impl Carousel {
 
     /// Shared post-load reset (spring, selection, drag/menu state)
     /// so `open` and `open_roms` can't drift apart.
+    pub(crate) fn open_playlist(&mut self, list: Playlist, cover: impl Fn(&Entry) -> Option<CoverSrc>) {
+        self.reset_view();
+        self.shelves.active = Some(list);
+        self.album_key = None;
+        self.album_title = list.title().into();
+        self.playlist = self.shelves.entries(list).to_vec();
+        if !self.rom_mode {
+            let mut seen = std::collections::HashSet::new();
+            self.playlist.retain(|e| seen.insert(e.path.clone()));
+            if list == Playlist::Recent {
+                self.playback_order = self.playlist.iter().map(|e| e.path.clone()).collect();
+            }
+        }
+        self.items = self.playlist.iter().map(|entry| {
+            let mut item = Self::rom_item(entry.path.clone(), &|_| cover(entry), &None, &entry.source);
+            item.title = entry.title.clone();
+            item
+        }).collect();
+        self.sel_touched = true;
+    }
+
+    pub(crate) fn record_play(&mut self, entry: Entry) {
+        if self.shelves.active == Some(Playlist::Recent)
+            && let Some(i) = self.playlist.iter().position(|e| e.dir == entry.dir && e.path == entry.path)
+            && i != 0
+        {
+            // Moving the visual selection must not change the audio queue.
+            self.items[..=i].rotate_right(1);
+            self.playlist[..=i].rotate_right(1);
+            self.reset_positions();
+        }
+        self.shelves.played(entry);
+    }
+
     fn reset_view(&mut self) {
+        self.shelves.active = None;
+        self.playlist.clear();
+        self.playback_order.clear();
+        self.reset_positions();
+    }
+
+    fn reset_positions(&mut self) {
+        self.returning_reflection = None;
+        self.menu_index = None;
+        self.legend = Default::default();
         self.expanded_group = None;
         self.group_anim_pending = None;
         self.group_anim = None;
@@ -728,12 +839,15 @@ impl Carousel {
         self.pending_reveal = None;
         self.menu_item = None;
         self.transition_alpha = 0.0;
+        self.layers.clear();
+        self.mode_t = 1.;
     }
 
     /// Push one URL item (deduped like Lacrima's IsMediaDuplicate —
     /// same string or same canonical YouTube video id). Caller persists
     /// the url into settings.
     pub fn add_url(&mut self, url: &str) -> bool {
+        if self.shelves.active.is_some() { return false; }
         // Canonical form (Lacrima's GetCleanVideoLink): the same video
         // submitted as a playlist/mix link must not become a distinct
         // item — or a distinct stream-cache key — from the watch url.
@@ -772,6 +886,7 @@ impl Carousel {
     /// that actually landed; persist_url_items records them in
     /// `library.added_items`.
     pub fn add_files(&mut self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        if self.shelves.active.is_some() { return Vec::new(); }
         let fallback = self.items.iter().find_map(|i| i.fallback.clone());
         let album = self.album_title.clone();
         let mut added = Vec::new();
@@ -944,6 +1059,16 @@ impl Carousel {
             .collect()
     }
 
+    // Audio decorations outside the carousel follow the same interrupted
+    // crossfade as their layout, including on the very first switch frame.
+    pub(crate) fn layout_weight(&self, mode: Mode) -> f32 {
+        if self.layers.is_empty() {
+            return if self.mode == mode { 1. } else { 0. };
+        }
+        self.layers.iter().find(|l| l.mode == mode)
+            .map_or(0., |l| l.weight(self.mode, self.mode_t))
+    }
+
     /// The loaded album's title — the suggested .apl export name.
     pub fn album_title(&self) -> String {
         self.album_title.clone()
@@ -958,6 +1083,7 @@ impl Carousel {
     /// Unload the album entirely (the album row's Delete Album on the
     /// loaded album — Lacrima sets LoadedAlbum = null).
     pub fn close(&mut self) {
+        self.reset_view();
         self.items.clear();
         self.item_drag = None;
         self.album_key = None;
@@ -1274,6 +1400,7 @@ impl Carousel {
     /// contiguous run, gated on an unfiltered view). Same stepping
     /// as `arrow` — ±1 horizontally, ±columns vertically in grids.
     pub fn move_selection(&mut self, filter: &str, dx: i32, dy: i32) {
+        if self.shelves.active.is_some() { return; }
         if (dx == 0 && dy == 0) || !filter.trim().is_empty() {
             return;
         }
@@ -1298,15 +1425,12 @@ impl Carousel {
         if indices.is_empty() {
             return;
         }
-        let cols = self
-            .nav_geo
-            .as_ref()
-            .map(|(g, _)| g.columns.max(1))
-            .unwrap_or(1);
-        let delta = match self.mode {
-            Mode::Carousel => dx + dy,
-            _ => dx + dy * cols as i32,
-        };
+        let delta = self.nav_geo.as_ref().map_or(dx + dy, |(g, _)| {
+            match g.column_rows {
+                Some(rows) => dx * rows as i32 + dy,
+                None => dx + dy * g.columns as i32,
+            }
+        });
         let pr = indices.iter().position(|&v| v == sel_v).unwrap_or(0);
         // Primary card's landing slot → block start, same formula as
         // the drag-commit.
@@ -1443,6 +1567,11 @@ impl Carousel {
     /// transport's Previous/Next target. `wrap` (RepeatAll) loops at
     /// the ends; otherwise the edge item returns `None`.
     pub fn step_path(&self, playing: &Path, dir: i32, wrap: bool) -> Option<PathBuf> {
+        if !self.playback_order.is_empty() {
+            let i = self.playback_order.iter().position(|p| p == playing)? as i32 + dir;
+            let n = self.playback_order.len() as i32;
+            return self.playback_order.get(if wrap { i.rem_euclid(n) } else { i } as usize).cloned();
+        }
         let n = self.items.len();
         if n == 0 {
             return None;
@@ -1460,6 +1589,47 @@ impl Carousel {
 
     /// Title/artist/album for the top-left metadata block — the item's
     /// tags when `path` is a loaded track, filename fallbacks otherwise.
+    pub(crate) fn shortcut(&self, path: &Path) -> Option<crate::shelves::Entry> {
+        if self.shelves.active.is_some() {
+            return self.playlist.get(self.sel).filter(|e| e.path == path)
+                .or_else(|| self.playlist.iter().find(|e| e.path == path)).cloned();
+        }
+        let item = &self.items[self.index_of(path)?];
+        let dir = self.album_key.as_deref()?;
+        // A newly opened album may still be waiting for its metadata worker.
+        let placeholder = path.file_stem().is_some_and(|s| s == item.title.as_str())
+            || (crate::library::is_url(path)
+                && crate::youtube::extract_video_id(&path.to_string_lossy()).as_deref() == Some(item.title.as_str()));
+        let title = if placeholder {
+            self.shelves.saved_title(dir, path).unwrap_or(&item.title)
+        } else {
+            &item.title
+        };
+        Some(crate::shelves::Entry {
+            dir: dir.to_owned(),
+            title: title.to_owned(),
+            source: self.album_title.clone(),
+            path: path.to_owned(),
+        })
+    }
+
+    pub(crate) fn toggle_favorite(&mut self, path: &Path) {
+        let index = self.menu_index.take().filter(|&i| self.playlist.get(i).is_some_and(|e| e.path == path));
+        if let Some(entry) = index.map(|i| self.playlist[i].clone()).or_else(|| self.shortcut(path)) {
+            if self.shelves.active == Some(Playlist::Favorites)
+                && let Some(i) = self.playlist.iter().position(|e| *e == entry)
+            {
+                self.playlist.remove(i);
+                self.items.remove(i);
+                self.reset_positions();
+                if let Some(next) = self.items.get(i.min(self.items.len().saturating_sub(1))) {
+                    self.reveal(&next.path.clone());
+                }
+            }
+            self.shelves.toggle(entry);
+        }
+    }
+
     pub fn display_for(&self, path: &Path) -> (String, String, String) {
         if let Some(i) = self.index_of(path) {
             let it = &self.items[i];
@@ -1530,7 +1700,7 @@ impl Carousel {
     /// `(group key, display title, disc number)` for a ROM item named
     /// as one disc of a set; `None` outside ROM lists.
     fn disc_info(&self, idx: usize) -> Option<(String, String, u32)> {
-        if !self.rom_mode {
+        if !self.rom_mode || self.shelves.active.is_some() {
             return None;
         }
         let it = self.items.get(idx)?;
@@ -1888,7 +2058,12 @@ impl Carousel {
                 let e = 1.0 - (1.0 - d.glue).powi(3);
                 home + (glued - home) * e
             }
-            None => Vec2::new((k as f32 - pr as f32) * 36.0 * s, 0.0),
+            None => {
+                let stack = Vec2::new((k as f32 - pr as f32) * 36.0 * s, 0.0);
+                if d.covers.is_empty() { return stack; }
+                let home = d.covers[k].offset() - d.covers[pr].offset();
+                home + (stack - home) * ease_out_cubic(d.lift)
+            }
         }
     }
 
@@ -1978,7 +2153,7 @@ impl Carousel {
             let Some(c) = self.slot_center(vi, mode, geo, grid_area, row, ctx, cfg, s) else {
                 return;
             };
-            let grab = pr.start - c;
+            let grab = pointer.unwrap_or(pr.start) - c;
             // Drag set: the selection when the held card is part of
             // it, else just the held card (Lacrima's _draggedIndices).
             let indices: Vec<usize> = if self.sel_set.contains(&vis[vi]) {
@@ -1990,7 +2165,19 @@ impl Carousel {
             } else {
                 vec![vi]
             };
+            let mut covers = Vec::new();
+            if mode == Mode::Carousel {
+                for &v in &indices {
+                    let tex = Self::item_tex(row, ctx, &self.items[vis[v]]);
+                    let (tx, tz, rot, sc, _, _) = self.item_geo(v as f32, &tex, cfg, s);
+                    covers.push(LiftedCover {
+                        tx, tz, rot, scale: sc * (1. + 0.08 * self.pop),
+                        distance: (v as f32 - self.current).abs(),
+                    });
+                }
+            }
             self.item_drag = Some(ItemDrag {
+                covers,
                 index: vi,
                 indices,
                 grab,
@@ -2053,8 +2240,7 @@ impl Carousel {
             // Smoothed follow — the card trails the pointer instead
             // of hard-gluing, so the pickup glides out of its slot
             // and fast flicks stay fluid rather than teleporting.
-            let follow = 1.0 - (-dt * 16.0).exp();
-            d.center = lerp_pos(d.center, p + d.grab, follow);
+            d.center = p - d.grab;
             d.lift = (d.lift + dt / 0.14).min(1.0);
         }
         let center = self.item_drag.as_ref().unwrap().center;
@@ -2211,17 +2397,70 @@ impl Carousel {
         // Layout-mode switch: the outgoing view stays painted as a
         // fading ghost while the new one fades in (see the paint
         // dispatch below). `mode_t` drives the crossfade.
-        if mode != self.mode {
-            self.prev_mode = Some(std::mem::replace(&mut self.mode, mode));
-            self.mode_t = 0.0;
-            // A held card belongs to the old layout — drop it.
-            self.item_drag = None;
-        }
-        if self.mode_t < 1.0 {
-            self.mode_t = (self.mode_t + dt / MODE_FADE_SECS).min(1.0);
-            if self.mode_t >= 1.0 {
-                self.prev_mode = None;
+        let indexed = self.rom_mode || self.audio_view || self.decomp_menu;
+        // Reserve the audio header only for the list layer, never for the
+        // outgoing covers. Use these same bounds for input and painting.
+        let audio = self.audio_view;
+        let area_for = |area: Rect, layout| {
+            if audio && layout == Mode::TextList {
+                if let Some(header) = audio_list_header(area, s) {
+                    return area.with_min_y(header.bottom());
+                }
             }
+            area
+        };
+        let bounds_for = |layout| layout_bounds(
+            area_for(grid_area, layout), area_for(rect, layout), layout, indexed, s,
+        );
+        let rail_for = |layout| {
+            let area = area_for(rect, layout);
+            if audio && layout == Mode::Carousel {
+                area.shrink2(Vec2::new(area.width() * 0.235, 0.))
+            } else { area }
+        };
+        let (grid_area, rect) = bounds_for(mode);
+        let switched = mode != self.mode;
+        if switched {
+            if indexed {
+                self.sb_drag = None;
+                self.legend = Default::default();
+                if let Some(idx) = if self.mode == Mode::Carousel {
+                    self.overlay_index(&self.visible(filter))
+                } else {
+                    Some(self.sel)
+                } {
+                    self.pending_reveal = self.items.get(idx).map(|it| it.path.clone());
+                }
+            }
+            let scroll = if self.mode == Mode::Carousel { self.current } else { self.grid_current };
+            if self.layers.is_empty() {
+                self.layers.push(LayoutLayer { mode: self.mode, start: 1., scroll });
+            } else {
+                for layer in &mut self.layers {
+                    layer.start = layer.weight(self.mode, self.mode_t);
+                    if layer.mode == self.mode { layer.scroll = scroll; }
+                }
+                self.layers.retain(|l| l.start > 0.001);
+            }
+            if !self.layers.iter().any(|l| l.mode == mode) {
+                self.layers.push(LayoutLayer { mode, start: 0., scroll: 0. });
+            }
+            if indexed && mode != Mode::Carousel {
+                // Pixel offsets have meaning only within the same layout.
+                let offset = self.layers.iter().find(|l| l.mode == mode).map_or(0., |l| l.scroll);
+                self.grid_target = offset;
+                self.grid_current = offset;
+            }
+            self.mode = mode;
+            self.mode_t = 0.;
+            self.press = None;
+            self.item_drag = None;
+            self.group_anim = None;
+            self.group_anim_pending = None;
+            self.last_rects.clear();
+        } else if self.mode_t < 1. {
+            self.mode_t = (self.mode_t + dt.min(1. / 30.) / MODE_FADE_SECS).min(1.);
+            if self.mode_t >= 1. { self.layers.clear(); }
         }
 
         self.collapse_if_left(filter);
@@ -2235,14 +2474,14 @@ impl Carousel {
         let visible = self.visible(filter);
         // Reorder permutes `items` by visible position — under a
         // filter that mapping is ambiguous, so the gesture is off.
-        let reorderable = filter.trim().is_empty();
+        let reorderable = filter.trim().is_empty() && self.shelves.active.is_none();
         // Shift held = reorder armed — the selection lifts slightly,
         // signaling it can be moved. A still press on an item arms it
         // the same way (the hold-to-lift cue) and a live drag keeps
         // it up until the drop lands. Eases in fast, settles out.
         let press_armed = matches!(&self.press, Some(p) if !p.moved && p.item.is_some());
         let lift_target = if (reorder_armed && reorderable && !visible.is_empty())
-            || (interactive && (press_armed || self.item_drag.is_some()))
+            || (interactive && press_armed)
         {
             1.0
         } else {
@@ -2262,7 +2501,12 @@ impl Carousel {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                if self.rom_mode || self.decomp_menu {
+                if let Some(list) = self.shelves.active.filter(|_| self.items.is_empty()) {
+                    match list {
+                        Playlist::Favorites => "Right-click an item to add it to Favorites",
+                        Playlist::Recent => "Nothing played yet",
+                    }
+                } else if self.rom_mode || self.decomp_menu {
                     "No items"
                 } else {
                     "No album loaded"
@@ -2350,9 +2594,10 @@ impl Carousel {
         // arrow-key navigation between frames.
         let geo = match mode {
             Mode::Carousel => None,
+            Mode::TextList => Some(GridGeo::list(grid_area, n, s)),
             Mode::VerticalGrid => Some(GridGeo::vertical(grid_area, n, cfg, s)),
             Mode::HorizontalGrid => {
-                Some(GridGeo::horizontal(grid_area, n, cfg, s, self.h_min_rows))
+                Some(self.horizontal_grid(grid_area, n, cfg, s, indexed))
             }
         };
         self.nav_geo = geo.clone().map(|g| (g, rect));
@@ -2397,6 +2642,18 @@ impl Carousel {
                 }
             }
         }
+        // Position the destination before it becomes visible. Never fly
+        // through a previous grid's pixel offset or spring across the library.
+        if switched && indexed {
+            self.velocity = 0.;
+            self.grid_vel = 0.;
+            if let Some(g) = &geo {
+                self.grid_current = self.grid_target.clamp(0., g.max_scroll);
+                self.grid_target = self.grid_current;
+            } else {
+                self.current = self.target;
+            }
+        }
         if let Some(g) = &geo {
             self.step_grid(
                 dt,
@@ -2409,6 +2666,7 @@ impl Carousel {
         // content fits without scrolling.
         let sb = geo
             .as_ref()
+            .filter(|_| !indexed)
             .and_then(|g| g.scrollbar(rect, self.grid_current, s));
         // Hot while dragged or hovered — brightens the thumb.
         let sb_hot = self.sb_drag.is_some()
@@ -2424,24 +2682,28 @@ impl Carousel {
         // --- Input --------------------------------------------------
         // The pill slider's rect — computed here so wheel/press input
         // can skip it before the widget itself is painted.
-        let slider_rect = (mode == Mode::Carousel && n > 1)
-            .then(|| {
-                Rect::from_center_size(
-                    Pos2::new(
-                        grid_area.center().x,
-                        grid_area.center().y + (190.0 + 62.0) * s,
-                    ),
-                    Vec2::new(520.0 * s, 28.0 * s),
-                )
-            })
-            // Same rule as the paint side — a slider that doesn't fit
-            // isn't there, for hit-testing either.
-            .filter(|r| rect.contains_rect(*r));
+        // Leave the two analyzer banks free even with thousands of tracks.
+        let rail_area = rail_for(mode);
+        let slider_rect = if indexed && n > 1 {
+            Some(oxide::rail(rail_area, s, mode, n))
+        } else {
+            (mode == Mode::Carousel && n > 1)
+                .then(|| {
+                    Rect::from_center_size(
+                        Pos2::new(grid_area.center().x, grid_area.center().y + (190.0 + 62.0) * s),
+                        Vec2::new(520.0 * s, 28.0 * s),
+                    )
+                })
+                // Same rule as the paint side — a slider that doesn't fit
+                // isn't there, for hit-testing either.
+                .filter(|r| rect.contains_rect(*r))
+        };
         let layer = ui.layer_id();
         let scroll_in = pointer
             .map(|p| {
                 rect.contains(p)
-                    && !slider_rect.map(|r| r.contains(p)).unwrap_or(false)
+                    && !slider_rect.is_some_and(|r| r.contains(p))
+                    && !self.legend.panel.is_some_and(|r| r.contains(p))
                     && crate::input_gate::pointer_free(&ctx, layer, p)
             })
             .unwrap_or(false);
@@ -2503,7 +2765,8 @@ impl Carousel {
                     })
                     .map(|f| f == ctx.cumulative_frame_nr())
                     .unwrap_or(false);
-                let over_slider = slider_rect.map(|r| r.contains(p)).unwrap_or(false);
+                let over_slider = slider_rect.is_some_and(|r| r.contains(p))
+                    || self.legend.panel.is_some_and(|r| r.contains(p));
                 if rect.contains(p) && !over_slider && !grip_press {
                     // Press inside the scrollbar's grab zone owns the
                     // drag — store the offset within the thumb (or the
@@ -2580,7 +2843,7 @@ impl Carousel {
         } else if self.press.is_some() && primary_down {
             let press = self.press.as_mut().unwrap();
             if let Some(p) = pointer {
-                let axis_x = mode != Mode::VerticalGrid;
+                let axis_x = !matches!(mode, Mode::VerticalGrid | Mode::TextList);
                 let d = if axis_x {
                     p.x - press.start.x
                 } else {
@@ -2640,6 +2903,16 @@ impl Carousel {
 
         // Hold-to-lift item reorder — converts a still press into a
         // floating card, or runs the drop glide after release.
+        if let Some((_, fade)) = &mut self.returning_reflection {
+            *fade = (*fade - dt / 0.18).max(0.);
+            if *fade == 0. { self.returning_reflection = None; }
+        }
+        if self.cancel.check(&ctx, interactive && self.item_drag.is_some()) {
+            if let Some(d) = self.item_drag.take() {
+                self.returning_reflection = Some((d.indices, d.lift));
+            }
+            self.press = None;
+        }
         self.update_item_drag(
             &ctx,
             grid_area,
@@ -2660,7 +2933,8 @@ impl Carousel {
         // (MusicView's OpenMetadataCommand, gated on IsItemPointed).
         if interactive && resp.secondary_clicked() {
             if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
-                let skip = slider_rect.map(|r| r.contains(p)).unwrap_or(false);
+                let skip = slider_rect.is_some_and(|r| r.contains(p))
+                    || self.legend.panel.is_some_and(|r| r.contains(p));
                 if !skip {
                     let hit = match mode {
                         Mode::Carousel => {
@@ -2668,13 +2942,32 @@ impl Carousel {
                         }
                         _ => self.hit_grid(p, &visible, geo.as_ref().unwrap()),
                     };
+                    self.menu_index = hit.map(|vi| visible[vi]);
                     self.menu_item = hit.map(|vi| self.items[visible[vi]].path.clone());
                 } else {
                     self.menu_item = None;
                 }
             }
         }
-        if interactive {
+        if interactive && self.shelves.active.is_some() {
+            if self.menu_item.is_some() {
+                resp.context_menu(|ui| {
+                    let Some(i) = self.menu_index else { return };
+                    let Some(entry) = self.playlist.get(i) else { return };
+                    if ui.button("Play").clicked() {
+                        self.sel = i;
+                        self.sel_set = BTreeSet::from([i]);
+                        action = Action::Play(entry.path.clone());
+                        ui.close();
+                    }
+                    let on = self.shelves.contains(&entry.dir, &entry.path);
+                    if ui.button(if on { "Remove from Favorites" } else { "Add to Favorites" }).clicked() {
+                        action = Action::Favorite(entry.path.clone());
+                        ui.close();
+                    }
+                });
+            }
+        } else if interactive {
             resp.context_menu(|ui| {
                 // Lacrima's cover-view menu: Add entries always,
                 // item entries only while one is pointed. ROM mode
@@ -2709,17 +3002,17 @@ impl Carousel {
                     if self.decomp_menu {
                         // Catalog item actions — the view resolves
                         // Install vs Update vs Reinstall from state.
-                        if ui.button("Install / Update").clicked() {
+                        if self.decomp_available.contains(&p) && ui.button("Install / Update").clicked() {
                             action = Action::Download(p.clone());
                             self.menu_item = None;
                             ui.close();
                         }
-                        if ui.button("Play").clicked() {
+                        if self.decomp_installed.contains(&p) && ui.button("Play").clicked() {
                             action = Action::Play(p.clone());
                             self.menu_item = None;
                             ui.close();
                         }
-                        if ui.button("Open install folder").clicked() {
+                        if self.decomp_installed.contains(&p) && ui.button("Open install folder").clicked() {
                             action = Action::OpenFolder(p.clone());
                             self.menu_item = None;
                             ui.close();
@@ -2755,6 +3048,14 @@ impl Carousel {
                         action = Action::Play(p.clone());
                         self.menu_item = None;
                         ui.close();
+                    }
+                    if self.rom_mode || self.audio_view {
+                        let on = self.shelves.contains(self.album_key.as_deref().unwrap_or_default(), &p);
+                        if ui.button(if on { "Remove from Favorites" } else { "Add to Favorites" }).clicked() {
+                            action = Action::Favorite(p.clone());
+                            self.menu_item = None;
+                            ui.close();
+                        }
                     }
                     if ui.button("Edit Metadata").clicked() {
                         action = Action::Edit(p.clone());
@@ -2842,9 +3143,12 @@ impl Carousel {
         // A lifted card's release registers as a click (the pointer
         // never crossed the drag threshold) — suppress it so a reorder
         // never re-selects or plays.
-        if interactive && self.item_drag.is_none() && (resp.clicked() || resp.double_clicked()) {
+        if interactive && self.item_drag.is_none() && !self.cancel.suppress_click()
+            && (resp.clicked() || resp.double_clicked())
+        {
             if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
-                let skip = slider_rect.map(|r| r.contains(p)).unwrap_or(false);
+                let skip = slider_rect.is_some_and(|r| r.contains(p))
+                    || self.legend.panel.is_some_and(|r| r.contains(p));
                 if !skip {
                     let hit = match mode {
                         Mode::Carousel => {
@@ -2870,6 +3174,7 @@ impl Carousel {
                                 self.target = vi as f32;
                                 self.velocity = 0.0;
                             }
+                            if self.shelves.active.is_some() { self.sel = idx; }
                             action = Action::Play(self.items[idx].path.clone());
                         } else if mode == Mode::Carousel {
                             self.target = (vi as f32).clamp(0.0, max_index);
@@ -2882,51 +3187,56 @@ impl Carousel {
 
         // --- Paint --------------------------------------------------
         let global_alpha = alpha * self.transition_alpha;
-        let mt = ease_out_cubic(self.mode_t);
-        if let Some(pm) = self.prev_mode {
-            // Outgoing view fades out in place.
-            self.paint_mode(
-                ui,
-                grid_area,
-                rect,
-                pm,
-                &visible,
-                row,
-                playing_vidx,
-                loading_vidx,
-                cfg,
-                global_alpha * (1.0 - mt),
-                0.0,
-                false,
-                s,
-            );
+        let mut incoming = 1.;
+        let mut rail_alpha = 0.;
+        let mut layers = std::mem::take(&mut self.layers);
+        if layers.is_empty() {
+            layers.push(LayoutLayer { mode, start: 1., scroll: 0. });
         }
-        // Incoming view fades in and drifts up into place.
-        let drift = (1.0 - mt) * 26.0 * s;
-        self.paint_mode(
-            ui,
-            grid_area,
-            rect,
-            mode,
-            &visible,
-            row,
-            playing_vidx,
-            loading_vidx,
-            cfg,
-            global_alpha * mt,
-            drift,
-            interactive,
-            s,
-        );
-        if mode != Mode::Carousel {
-            self.last_sb = sb.map(|b| (b, sb_hot));
-            if let Some(b) = &sb {
-                if self.sb_opacity > 0.01 {
-                    Self::paint_scrollbar(ui.painter(), b, sb_hot, self.sb_opacity);
+        for layer in &layers {
+            let weight = layer.weight(mode, self.mode_t);
+            let active = layer.mode == mode;
+            if active { incoming = weight; }
+            let (bounds, view) = bounds_for(layer.mode);
+            let old = (self.current, self.grid_current);
+            if !active {
+                if layer.mode == Mode::Carousel { self.current = layer.scroll; }
+                else { self.grid_current = layer.scroll; }
+            }
+            self.paint_mode(
+                ui, bounds, view, layer.mode, &visible, row, playing_vidx, loading_vidx,
+                cfg, global_alpha * weight, (1. - weight) * 12. * s,
+                active && interactive, s,
+            );
+            (self.current, self.grid_current) = old;
+        }
+        if indexed {
+            // Audio rails can change span even with the same orientation.
+            // Keep identical rails fully visible and fade distinct ones in place.
+            let mut selected = None;
+            for layer in &layers {
+                let area = rail_for(layer.mode);
+                let weight = layer.weight(mode, self.mode_t);
+                if oxide::vertical(layer.mode) == oxide::vertical(mode) && area == rail_area {
+                    rail_alpha += weight;
+                } else if weight > 0. {
+                    let cur = *selected.get_or_insert_with(|| visible.iter().position(|&i| i == self.sel).unwrap_or(0));
+                    oxide::fading_index(ui, area, layer.mode, n, cur, s, global_alpha * weight, crate::song_tint(ui.ctx()));
                 }
             }
-        } else {
-            self.last_sb = None;
+            self.index_ui(
+                ui, rail_area, &visible, global_alpha * rail_alpha,
+                interactive && self.item_drag.is_none(), s,
+            );
+        }
+        if self.mode_t >= 1. { layers.clear(); }
+        self.layers = layers;
+        if mode != Mode::Carousel {
+            if let Some(b) = &sb {
+                if self.sb_opacity > 0.01 {
+                    Self::paint_scrollbar(ui.painter(), b, sb_hot, self.sb_opacity * incoming);
+                }
+            }
         }
 
         // Tab focus-in flash — a soft border around the view that
@@ -2962,6 +3272,7 @@ impl Carousel {
             || self.wheel_settle_at.is_some()
             || self.press.is_some()
             || self.item_drag.is_some()
+            || self.returning_reflection.is_some()
             || self.sb_opacity > 0.01
             || self.mode_t < 1.0;
         if animating {
@@ -2973,19 +3284,6 @@ impl Carousel {
     // ================================================================
     // GRID SCROLLBAR
     // ================================================================
-
-    /// Repaint the horizontal scrollbar after the spectrum — its
-    /// track docks at the bottom edge of the cover view, exactly
-    /// where `music_view` paints the spectrum strip *after* this
-    /// view, so without this pass the spectrum covers the bar.
-    /// Vertical bars live on the right edge and are never touched.
-    pub fn repaint_scrollbar(&self, painter: &egui::Painter) {
-        if let Some((b, hot)) = self.last_sb {
-            if b.horizontal && self.sb_opacity > 0.01 {
-                Self::paint_scrollbar(painter, &b, hot, self.sb_opacity);
-            }
-        }
-    }
 
     /// Pill scrollbar like the album row's — a soft halo under a bright
     /// core, brighter while hot (hovered/dragged).
@@ -3008,6 +3306,17 @@ impl Carousel {
     // ================================================================
     // MODE PAINT / CROSSFADE
     // ================================================================
+
+    fn horizontal_grid(&self, area: Rect, count: usize, cfg: &settings::Carousel, s: f32, indexed: bool) -> GridGeo {
+        if self.audio_view {
+            // Reserve exactly two rows, even if a small card preference would fit more.
+            let mut cards = cfg.clone();
+            cards.card_size = area.height().max(120.) / (s * CARD_RATIO);
+            GridGeo::horizontal(area, count, &cards, s, 2, indexed)
+        } else {
+            GridGeo::horizontal(area, count, cfg, s, self.h_min_rows, indexed)
+        }
+    }
 
     /// Paints one layout mode — used for both the live view and the
     /// outgoing ghost during a mode crossfade. `drift_y` offsets the
@@ -3036,6 +3345,7 @@ impl Carousel {
                 self.paint_carousel(
                     ui,
                     r,
+                    if self.decomp_menu { v } else { r },
                     visible,
                     row,
                     playing_vidx,
@@ -3048,8 +3358,9 @@ impl Carousel {
             }
             _ => {
                 let mut geo = match mode {
+                    Mode::TextList => GridGeo::list(rect, visible.len(), s),
                     Mode::VerticalGrid => GridGeo::vertical(rect, visible.len(), cfg, s),
-                    _ => GridGeo::horizontal(rect, visible.len(), cfg, s, self.h_min_rows),
+                    _ => self.horizontal_grid(rect, visible.len(), cfg, s, self.rom_mode || self.audio_view || self.decomp_menu),
                 };
                 geo.origin.y += drift_y;
                 self.paint_grid(
@@ -3060,6 +3371,7 @@ impl Carousel {
                     playing_vidx,
                     loading_vidx,
                     &geo,
+                    mode,
                     self.grid_current,
                     alpha * cfg.card_opacity,
                     s,
@@ -3150,6 +3462,12 @@ impl Carousel {
         opacity: f32,
         reflection: bool,
     ) -> Mesh {
+        if self.rom_mode || self.audio_view || self.decomp_menu {
+            return oxide::glass(
+                tx, tz, rot, sc, center, w, h, tex_size, texture, opacity, reflection,
+            )
+            .0;
+        }
         let segs = (4.0 + (rot.abs() * 8.0).ceil()).clamp(4.0, 10.0) as usize;
         // UniformToFill uv crop.
         let (tw, th) = (tex_size[0] as f32, tex_size[1] as f32);
@@ -3229,11 +3547,82 @@ impl Carousel {
         (tx, tz, rot, sc, w, h)
     }
 
+    fn cover_opacity(&self, distance: f32) -> f32 {
+        if self.rom_mode || self.audio_view || self.decomp_menu {
+            (1. - distance * 0.05).max(0.) * (VISIBLE_RANGE - distance).clamp(0., 1.)
+        } else {
+            (1. - distance * 0.2).max(0.)
+        }
+    }
+
+    /// Draw the same projected rim on stationary, floating and settling covers.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_cover_face(
+        &self, painter: &egui::Painter, tx: f32, tz: f32, rot: f32, sc: f32,
+        center: Pos2, w: f32, h: f32, tex: &egui::TextureHandle, opacity: f32,
+        focus: f32, playing: bool, loading: bool, s: f32,
+    ) {
+        let playing_edge = if self.rom_mode || self.audio_view || self.decomp_menu {
+            let (mesh, edge) = oxide::glass(
+                tx, tz, rot, sc, center, w, h, tex.size(), tex.id(), opacity, false,
+            );
+            if focus > 0. {
+                for (width, strength) in [(24., 0.055), (13., 0.12), (6., 0.33)] {
+                    painter.add(Shape::closed_line(
+                        edge.clone(),
+                        Stroke::new(width * s, oxide::highlight(painter.ctx()).gamma_multiply(focus * strength * opacity)),
+                    ));
+                }
+            }
+            oxide::bevel(painter, &edge, rot, h * sc * PROJECTION_DIST / (PROJECTION_DIST - tz), opacity);
+            painter.add(Shape::mesh(mesh));
+            let playing_edge = playing.then(|| edge.clone());
+            painter.add(Shape::closed_line(
+                edge,
+                Stroke::new(
+                    ((2.1 + focus * 1.7) * s).max(1.2),
+                    crate::song_tint(painter.ctx()).filter(|_| focus > 0.).unwrap_or(Color32::from_rgb(212, 237, 255)).gamma_multiply((0.42 + focus * 0.58) * opacity),
+                ),
+            ));
+            playing_edge
+        } else {
+            painter.add(Shape::mesh(self.item_mesh(
+                tx, tz, rot, sc, center, w, h, tex.size(), tex.id(), opacity, false,
+            )));
+            playing.then(|| self.item_corners(tx, tz, rot, sc, center, w, h).to_vec())
+        };
+
+        if let Some(edge) = playing_edge {
+            let pulse = 0.5 + 0.5 * self.pulse.sin();
+            let glow = 0.55 + 0.45 * pulse;
+            painter.add(Shape::closed_line(
+                edge.clone(),
+                Stroke::new((4.2 + 1.4 * pulse) * s.max(1.0), crate::song_tint(painter.ctx()).unwrap_or(Color32::WHITE).gamma_multiply(0.22 * glow * opacity)),
+            ));
+            painter.add(Shape::closed_line(
+                edge,
+                Stroke::new((1.2 + 0.3 * pulse) * s.max(1.0),
+                    crate::song_tint(painter.ctx()).unwrap_or(Color32::WHITE).gamma_multiply((225.0 + 30.0 * pulse) / 255.0 * opacity)),
+            ));
+            if loading {
+                let corners = self.item_corners(tx, tz, rot, sc, center, w, h);
+                let cc = Pos2::new(
+                    corners.iter().map(|p| p.x).sum::<f32>() / 4.0,
+                    corners.iter().map(|p| p.y).sum::<f32>() / 4.0,
+                );
+                let rr = corners.iter().map(|p| p.distance(cc)).sum::<f32>() / 4.0 * 0.22;
+                let phase = painter.ctx().input(|i| i.time) as f32 * 7.5;
+                spinner(painter, cc, rr, phase, opacity, s);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_carousel(
         &mut self,
         ui: &mut egui::Ui,
         rect: Rect,
+        glow: Rect,
         visible: &[usize],
         row: &mut AlbumRow,
         playing_vidx: Option<usize>,
@@ -3254,18 +3643,32 @@ impl Carousel {
         // continuously instead of snapping at the halfway point.
         // Displaced neighbors evaluate at their eased slot position;
         // dragged-group members paint floating instead.
+        if self.rom_mode || self.audio_view || self.decomp_menu {
+            if let Some(idx) = self.overlay_index(visible) {
+                let tex = Self::item_tex(row, &ctx, &self.items[idx]);
+                self.light
+                    .paint(&ui.painter().with_clip_rect(glow), glow, center, row.accent(tex.id()), alpha);
+            }
+        }
+        // The lifted face follows the pointer, but its reflection belongs
+        // to the shelf. Keep painting that slot through pickup and landing.
+        let landing = self.item_drag.as_ref().and_then(|d| d.commit.as_ref())
+            .map_or(0., |c| ease_out_cubic(c.progress));
+        let shelf_slot = |i: usize| {
+            if let Some(d) = &self.item_drag
+                && let Ok(k) = d.indices.binary_search(&i)
+            {
+                let target = (Self::block_start(d, visible.len()) + k) as f32;
+                return i as f32 + (target - i as f32) * landing;
+            }
+            self.disp_index(i)
+        };
         let mut order: Vec<usize> = (0..visible.len())
-            .filter(|&i| {
-                self.item_drag
-                    .as_ref()
-                    .map(|d| d.indices.binary_search(&i).is_err())
-                    .unwrap_or(true)
-                    && (self.disp_index(i) - self.current).abs() < VISIBLE_RANGE
-            })
+            .filter(|&i| (shelf_slot(i) - self.current).abs() < VISIBLE_RANGE)
             .collect();
         order.sort_by(|&a, &b| {
-            let da = (self.disp_index(a) - self.current).abs();
-            let db = (self.disp_index(b) - self.current).abs();
+            let da = (shelf_slot(a) - self.current).abs();
+            let db = (shelf_slot(b) - self.current).abs();
             db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
         });
 
@@ -3276,8 +3679,11 @@ impl Carousel {
             let marker = item.marker;
             let discs = self.collapsed_group(idx, &groups).map_or(0, |g| g.2.len());
             let tex = Self::item_tex(row, &ctx, item);
-            let ei = self.disp_index(vi);
+            let ei = shelf_slot(vi);
             let (tx, tz, rot, sc, w, h) = self.item_geo(ei, &tex, cfg, s);
+            let lifted = self.item_drag.as_ref().and_then(|d| {
+                d.indices.binary_search(&vi).ok().map(|k| (d, k))
+            });
             // Shift held / held press — the selection (or the
             // pressed item) floats slightly, signaling it can be
             // reordered.
@@ -3288,9 +3694,16 @@ impl Carousel {
             } else {
                 0.0
             };
-            let sc = sc * (1.0 + 0.08 * pe);
+            let sc = if let Some((d, k)) = lifted
+                && let Some(from) = d.covers.get(k)
+            {
+                from.scale + (sc - from.scale) * landing
+            } else {
+                sc * (1.0 + 0.08 * pe)
+            };
             let diff = (ei - self.current).abs();
-            let base_opacity = (1.0 - diff * 0.2) * alpha;
+            let glass = self.rom_mode || self.audio_view || self.decomp_menu;
+            let base_opacity = self.cover_opacity(diff) * alpha;
 
             // Reflection below the card — flipped mesh, tiny alpha.
             let falloff = if diff < 4.8 {
@@ -3298,7 +3711,20 @@ impl Carousel {
             } else {
                 0.0
             };
-            let refl_alpha = (base_opacity * 0.45 + 0.55) * 0.072 * falloff;
+            let refl_alpha = if glass {
+                base_opacity * 0.28
+            } else {
+                (base_opacity * 0.45 + 0.55) * 0.072 * falloff
+            };
+            let fade = if let Some((d, _)) = lifted {
+                let restore = d.commit.as_ref().map_or(0., |c| ease_in_out_cubic(c.progress));
+                ease_in_out_cubic(d.lift) * (1. - restore)
+            } else if let Some((indices, progress)) = &self.returning_reflection
+                && indices.binary_search(&vi).is_ok()
+            {
+                ease_in_out_cubic(*progress)
+            } else { 0. };
+            let refl_alpha = refl_alpha * (1. - fade);
             if refl_alpha > 0.0015 {
                 let rm = self.item_mesh(
                     tx,
@@ -3315,24 +3741,12 @@ impl Carousel {
                 );
                 painter.add(Shape::mesh(rm));
             }
-            let m = self.item_mesh(
-                tx,
-                tz,
-                rot,
-                sc,
-                center,
-                w,
-                h,
-                tex.size(),
-                tex.id(),
-                base_opacity,
-                false,
+            if lifted.is_some() { continue; }
+            self.paint_cover_face(
+                &painter, tx, tz, rot, sc, center, w, h, &tex, base_opacity,
+                (1. - diff).max(0.), Some(vi) == playing_vidx, Some(vi) == loading_vidx, s,
             );
-            painter.add(Shape::mesh(m));
 
-            // Catalog status dot (Re/Decomp) — projected onto the
-            // card's top-right corner so it rides the perspective
-            // transform and fades with the card.
             if let Some(mc) = marker {
                 let tr = self.item_corners(tx, tz, rot, sc, center, w, h)[1];
                 let inward = 8.0 * s * sc;
@@ -3360,119 +3774,41 @@ impl Carousel {
                     base_opacity,
                 );
             }
-
-            // Playing item: pulsing white glow border on the projected
-            // quad (DrawProjectedSelectionBorder) — a faint outer halo
-            // plus a crisp hairline, not a thick frame.
-            if Some(vi) == playing_vidx {
-                let corners = self.item_corners(tx, tz, rot, sc, center, w, h);
-                let pulse = 0.5 + 0.5 * self.pulse.sin();
-                let glow = 0.55 + 0.45 * pulse;
-                let outline = |width: f32, c: Color32| {
-                    painter.add(Shape::closed_line(
-                        corners.to_vec(),
-                        Stroke::new(width * s.max(1.0), c),
-                    ));
-                };
-                // Fade WITH the card — base_opacity drops as it slides
-                // off the focal slot, so border and card vanish together.
-                outline(
-                    4.2 + 1.4 * pulse,
-                    Color32::WHITE.gamma_multiply(0.22 * glow * base_opacity),
-                );
-                outline(
-                    1.2 + 0.3 * pulse,
-                    Color32::WHITE
-                        .gamma_multiply(((225.0 + 30.0 * pulse) / 255.0).min(1.0) * base_opacity),
-                );
-                // Stream still resolving/buffering — spin over the
-                // quad's center (Lacrima's busy overlay on the item).
-                if Some(vi) == loading_vidx {
-                    let cc = Pos2::new(
-                        corners.iter().map(|p| p.x).sum::<f32>() / 4.0,
-                        corners.iter().map(|p| p.y).sum::<f32>() / 4.0,
-                    );
-                    let rr = corners.iter().map(|p| p.distance(cc)).sum::<f32>() / 4.0 * 0.22;
-                    let phase = ctx.input(|i| i.time) as f32 * 7.5;
-                    spinner(&painter, cc, rr, phase, base_opacity, s);
-                }
-            }
         }
 
-        // The held card floats on top — unrotated, glued to the
-        // pointer, scaled/shadowed by its lift. During the drop glide
-        // it eases from the release point into the slot. A dragged
-        // selection paints as a glued pile (non-primary members
-        // underneath, the grabbed card last/on top).
+        // Keep the original projection while held. Only the drop glide
+        // changes its perspective to match the destination slot.
         if let Some(d) = &self.item_drag {
             let pr = d.indices.iter().position(|&i| i == d.index).unwrap_or(0);
             let e = d
                 .commit
                 .as_ref()
                 .map(|c| ease_out_cubic(c.progress.min(1.0)));
-            let centers: Vec<Pos2> = (0..d.indices.len())
-                .map(|k| match (&d.commit, e) {
-                    (Some(c), Some(t)) => lerp_pos(c.starts[k], c.targets[k], t),
-                    _ => d.center + self.drag_member_offset(d, k, None, s),
-                })
-                .collect();
-            let lift = d.lift * (1.0 - e.unwrap_or(0.0));
-            let sc = 1.0 + (ITEM_DRAG_LIFT - 1.0) * lift;
-            // Unclipped: a lifted card reads as floating above the
-            // chrome — hard-clipping it at the cover edge would pop.
-            let float_paint = ui.painter();
+            let settle = e.unwrap_or(0.);
+            let lift = ease_out_cubic(d.lift);
             for k in (0..d.indices.len())
                 .filter(|&k| k != pr)
                 .chain(std::iter::once(pr))
             {
-                let item = &self.items[visible[d.indices[k]]];
+                let vi = d.indices[k];
+                let item = &self.items[visible[vi]];
                 let tex = Self::item_tex(row, &ctx, item);
-                let (w, h) = Self::item_size(&tex, cfg, s);
-                // Drop-glide morph: `center` glides from the float
-                // position toward the ARC center while the slot's
-                // tx/tz/rot scale in — at t=1 the mesh is the exact
-                // slot quad (a flat card at screen pos C is just
-                // tx=0 with center=C), so the permute lands
-                // seamlessly with no second slide.
-                let (c, mtx, mtz, mrot, msc) = match e {
-                    Some(t) => {
-                        let slot = Self::block_start(d, self.items.len()) + k;
-                        let (tx, tz, rot, ssc, _, _) = self.item_geo(slot as f32, &tex, cfg, s);
-                        (
-                            lerp_pos(centers[k], center, t),
-                            tx * t,
-                            tz * t,
-                            rot * t,
-                            sc + (ssc - sc) * t,
-                        )
-                    }
-                    None => (centers[k], 0.0, 0.0, 0.0, sc),
-                };
-                let card_c = Self::project(mtx, mtz, mrot, msc, c, 0.0, 0.0).0;
-                if lift > 0.01 {
-                    float_paint.rect_filled(
-                        Rect::from_center_size(
-                            card_c + Vec2::new(0.0, 14.0 * s),
-                            Vec2::new(w, h) * sc,
-                        ),
-                        16.0 * s,
-                        Color32::BLACK.gamma_multiply(0.38 * lift * alpha),
-                    );
-                }
-                let m = self.item_mesh(
-                    mtx,
-                    mtz,
-                    mrot,
-                    msc,
-                    c,
-                    w,
-                    h,
-                    tex.size(),
-                    tex.id(),
-                    alpha,
-                    false,
+                let slot = Self::block_start(d, visible.len()) + k;
+                let (tx, tz, rot, sc, w, h) = self.item_geo(slot as f32, &tex, cfg, s);
+                let from = d.covers.get(k).copied().unwrap_or(LiftedCover {
+                    tx, tz, rot, scale: sc, distance: 0.,
+                });
+                let start = d.center + self.drag_member_offset(d, k, None, s) - from.offset();
+                let mix = |a: f32, b: f32| a + (b - a) * settle;
+                let distance = (slot as f32 - self.current).abs();
+                let focus = mix(1. - from.distance.min(1.) * (1. - lift), (1. - distance).max(0.));
+                let held = 1. - (1. - self.cover_opacity(from.distance)) * (1. - lift);
+                self.paint_cover_face(
+                    ui.painter(), mix(from.tx, tx), mix(from.tz, tz), mix(from.rot, rot),
+                    mix(from.scale, sc), lerp_pos(start, center, settle), w, h, &tex,
+                    alpha * mix(held, self.cover_opacity(distance)), focus,
+                    Some(vi) == playing_vidx, Some(vi) == loading_vidx, s,
                 );
-                float_paint.add(Shape::mesh(m));
             }
         }
     }
@@ -3657,6 +3993,45 @@ impl Carousel {
         s: f32,
     ) {
         // StackPanel: centered, Margin 0,380,0,0 => center +190.
+        if self.rom_mode || self.audio_view || self.decomp_menu {
+            if let Some(idx) = self.overlay_index(visible) {
+                let rect = if self.decomp_menu { view } else { rect };
+                let k = s.min(rect.height() / 670.);
+                let y = rect.bottom() - 180. * k;
+                let paint = ui.painter().with_clip_rect(rect);
+                let font = oxide::bold(&paint, 45. * k);
+                let item = &self.items[idx];
+                let title = self
+                    .collapsed_group(idx, &self.disc_groups())
+                    .map(|g| g.1)
+                    .unwrap_or_else(|| item.title.clone());
+                let width = if self.audio_view { rect.width() * 0.53 } else { rect.width() - 44. * k };
+                let text = crate::ellipsize(&paint, &title, &font, width.max(1.));
+                let at = Pos2::new(rect.center().x, y);
+                crate::emoji::rich_text_centered(
+                    &paint,
+                    at,
+                    &text,
+                    &font,
+                    Color32::WHITE.gamma_multiply(alpha),
+                );
+                let pos = (self.current.round().max(0.) as usize + 1).min(visible.len());
+                paint.text(
+                    at + Vec2::Y * 58. * k,
+                    Align2::CENTER_CENTER,
+                    if self.audio_view {
+                        let artist = if item.artist.is_empty() { &self.album_title } else { &item.artist };
+                        crate::ellipsize(&paint, &format!("{artist}   /   {pos:02} of {}", visible.len()),
+                            &FontId::proportional(29. * k), width)
+                    } else if self.decomp_menu || self.shelves.active.is_some() {
+                        format!("{}   /   {:02} of {}", item.album, pos, visible.len())
+                    } else { format!("{}   /   {:02} of {}", self.album_title, pos, visible.len()) },
+                    FontId::proportional(29. * k),
+                    Color32::from_rgb(192, 207, 222).gamma_multiply(alpha),
+                );
+            }
+            return;
+        }
         let cy = rect.center().y + 190.0 * s;
         let painter = ui.painter().with_clip_rect(rect);
         if let Some(idx) = self.overlay_index(visible) {
@@ -3829,6 +4204,7 @@ impl Carousel {
         playing_vidx: Option<usize>,
         loading_vidx: Option<usize>,
         geo: &GridGeo,
+        mode: Mode,
         scroll: f32,
         alpha: f32,
         s: f32,
@@ -3990,6 +4366,7 @@ impl Carousel {
             painted.insert(idx, card.translate(axis));
             if let Some((out, a_out)) = leaving_copy.filter(|(r, a)| *a > 0.01 && r.intersects(rect)) {
                 self.paint_grid_card(
+                    mode,
                     &painter, &ctx, row, &groups, out, vi, idx, playing_vidx, loading_vidx, pulse,
                     a_out, s,
                 );
@@ -4019,11 +4396,12 @@ impl Carousel {
                 );
             }
             self.paint_grid_card(
+                mode,
                 &painter, &ctx, row, &groups, card, vi, idx, playing_vidx, loading_vidx, pulse,
                 card_alpha, s,
             );
         }
-        self.last_rects = painted;
+        if self.mode == mode { self.last_rects = painted; }
 
         // The held card floats on top, glued to the pointer — a
         // dragged selection paints as its glued block, non-primary
@@ -4041,38 +4419,37 @@ impl Carousel {
                 })
                 .collect();
             let lift = d.lift * (1.0 - e.unwrap_or(0.0));
-            let sc = 1.0 + (ITEM_DRAG_LIFT - 1.0) * lift;
+            let sc = 1.0 + 0.06 * (1. - e.unwrap_or(0.));
             // Unclipped — the lifted cards float over the chrome too.
             let float_paint = ui.painter();
             for k in (0..d.indices.len())
                 .filter(|&k| k != pr)
                 .chain(std::iter::once(pr))
             {
-                let item = &self.items[visible[d.indices[k]]];
-                let tex = Self::item_tex(row, &ctx, item);
-                let card =
-                    Rect::from_center_size(centers[k], Vec2::new(geo.card_w, geo.card_h) * sc);
-                if lift > 0.01 {
+                let vi = d.indices[k];
+                let card = Rect::from_center_size(
+                    centers[k] - Vec2::Y * (4. * s * (1. - e.unwrap_or(0.))),
+                    Vec2::new(geo.card_w, geo.card_h) * sc,
+                );
+                let glass = self.rom_mode || self.audio_view || self.decomp_menu;
+                if glass {
+                    for (width, strength) in [(18., 0.07), (9., 0.16), (4., 0.34)] {
+                        float_paint.rect_stroke(
+                            card, CARD_RADIUS * s,
+                            Stroke::new(width * s, oxide::highlight(painter.ctx()).gamma_multiply(strength * lift * alpha)),
+                            egui::StrokeKind::Middle,
+                        );
+                    }
+                } else if lift > 0.01 {
                     float_paint.rect_filled(
                         card.translate(Vec2::new(0.0, 12.0 * s)),
                         (CARD_RADIUS + 4.0) * s,
                         Color32::BLACK.gamma_multiply(0.40 * lift * alpha),
                     );
                 }
-                Self::paint_card(
-                    &float_paint,
-                    &ctx,
-                    card,
-                    item,
-                    &item.title,
-                    0,
-                    &tex,
-                    false,
-                    false,
-                    pulse,
-                    false,
-                    alpha,
-                    s,
+                self.paint_grid_card(
+                    mode, float_paint, &ctx, row, &groups, card, vi, visible[vi],
+                    playing_vidx, loading_vidx, pulse, alpha, s,
                 );
             }
         }
@@ -4083,6 +4460,7 @@ impl Carousel {
     #[allow(clippy::too_many_arguments)]
     fn paint_grid_card(
         &self,
+        mode: Mode,
         painter: &egui::Painter,
         ctx: &egui::Context,
         row: &mut AlbumRow,
@@ -4098,6 +4476,101 @@ impl Carousel {
     ) {
         let item = &self.items[idx];
         let group = self.collapsed_group(idx, groups);
+        if mode == Mode::TextList {
+            let selected = self.sel_set.contains(&idx);
+            if selected {
+                painter.rect_filled(card, 9. * s, oxide::highlight(painter.ctx()).gamma_multiply(alpha * 0.21));
+                painter.rect_stroke(
+                    card,
+                    9. * s,
+                    Stroke::new(1.3 * s, oxide::highlight(painter.ctx()).gamma_multiply(alpha)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.rect_filled(
+                    Rect::from_center_size(card.left_center() + Vec2::X * 7. * s, Vec2::new(4., 38.) * s),
+                    2.,
+                    oxide::highlight(painter.ctx()).gamma_multiply(alpha),
+                );
+            } else {
+                painter.hline(
+                    card.x_range(),
+                    card.bottom(),
+                    Stroke::new(1., Color32::WHITE.gamma_multiply(0.13 * alpha)),
+                );
+            }
+            let font = FontId::proportional(23. * s);
+            let title = group
+                .as_ref()
+                .map(|(_, t, m)| format!("{t}  ({} discs)", m.len()))
+                .unwrap_or_else(|| item.title.clone());
+            if self.decomp_menu && card.width() > 400.*s {
+                let left = card.left_center();
+                let white = Color32::WHITE.gamma_multiply(alpha);
+                let tex = Self::item_tex(row, ctx, item);
+                let h = (card.height()-8.*s).max(1.);
+                let art = Rect::from_center_size(left+Vec2::X*(18.*s+h*0.68),Vec2::new(h*1.36,h));
+                painter.image(tex.id(),art,crate::tag_editor::cover_uv(tex.size_vec2(),art.size()),white);
+                let at = art.right_center()+Vec2::X*16.*s;
+                let w = (card.right()-at.x-20.*s).max(1.);
+                let size = (h/2.5).min(22.*s);
+                let title_font = oxide::bold(painter,size);
+                let sub = FontId::proportional(size*0.8);
+                painter.text(at-Vec2::Y*size*0.54,Align2::LEFT_CENTER,
+                    crate::ellipsize(painter,&title,&title_font,w),title_font,white);
+                let subtitle = format!("{}   /   {}",item.album,item.artist);
+                painter.text(at+Vec2::Y*size*0.6,Align2::LEFT_CENTER,
+                    crate::ellipsize(painter,&subtitle,&sub,w),sub,oxide::highlight(painter.ctx()).gamma_multiply(alpha*0.88));
+                return;
+            }
+            if self.audio_view && card.width() > 460. * s {
+                let left = card.left_center();
+                let white = Color32::WHITE.gamma_multiply(alpha);
+                let ice = oxide::highlight(painter.ctx()).gamma_multiply(alpha);
+                let now = playing_vidx == Some(vi);
+                painter.text(left + Vec2::X * 21. * s, Align2::LEFT_CENTER,
+                    format!("{:02}", vi + 1), FontId::proportional(18. * s), if now { ice } else { white });
+                let tex = Self::item_tex(row, ctx, item);
+                let size = (card.height() - 8. * s).max(1.);
+                let art = Rect::from_center_size(left + Vec2::X * 84. * s, Vec2::splat(size));
+                painter.image(tex.id(), art, crate::tag_editor::cover_uv(tex.size_vec2(), art.size()), white);
+                let split = card.width() * 0.61;
+                let x = 84. * s + size * 0.5 + 15. * s;
+                let title = crate::ellipsize(painter, &title, &font, split - x - 12. * s);
+                crate::emoji::rich_text(painter, left + Vec2::X * x, &title, &font, if now { ice } else { white });
+                let artist = crate::ellipsize(painter, &item.artist, &font, card.width() - split - 128. * s);
+                crate::emoji::rich_text(painter, left + Vec2::X * split, &artist, &font, white);
+                if let Some(duration) = item.duration {
+                    painter.text(card.right_center() - Vec2::X * 20. * s, Align2::RIGHT_CENTER,
+                        crate::fmt_time(duration), font, white);
+                }
+                return;
+            }
+            let text = crate::ellipsize(painter, &title, &font, (card.width() * 0.72 - 78. * s).max(1.));
+            painter.text(
+                card.left_center() + Vec2::X * 22. * s,
+                Align2::LEFT_CENTER,
+                format!("{:02}", vi + 1),
+                FontId::proportional(18. * s),
+                oxide::highlight(painter.ctx()).gamma_multiply(alpha),
+            );
+            crate::emoji::rich_text(
+                painter,
+                card.left_center() + Vec2::X * 74. * s,
+                &text,
+                &font,
+                Color32::WHITE.gamma_multiply(alpha),
+            );
+            let source = if self.shelves.active.is_some() { &item.album } else { &self.album_title };
+            let sub = crate::ellipsize(painter, source, &font, card.width() * 0.24);
+            painter.text(
+                card.right_center() - Vec2::X * 20. * s,
+                Align2::RIGHT_CENTER,
+                sub,
+                font,
+                oxide::highlight(painter.ctx()).gamma_multiply(alpha * 0.82),
+            );
+            return;
+        }
         if let Some((_, _, members)) = &group {
             let texs: Vec<egui::TextureHandle> = members
                 .iter()
@@ -4308,7 +4781,7 @@ impl Carousel {
                 (CARD_RADIUS + 1.0) * s,
                 Stroke::new(
                     (2.0 + 0.7 * pulse) * s.max(1.0),
-                    Color32::WHITE.gamma_multiply((0.55 + 0.35 * pulse) * alpha),
+                    crate::song_tint(ctx).unwrap_or(Color32::WHITE).gamma_multiply((0.55 + 0.35 * pulse) * alpha),
                 ),
                 egui::StrokeKind::Inside,
             );
@@ -4316,10 +4789,7 @@ impl Carousel {
             painter.rect_stroke(
                 card.expand(0.5),
                 (CARD_RADIUS + 0.5) * s,
-                Stroke::new(
-                    1.5 * s.max(1.0),
-                    Color32::WHITE.gamma_multiply(0.35 * alpha),
-                ),
+                Stroke::new(1.5 * s.max(1.0), oxide::highlight(painter.ctx()).gamma_multiply(0.95 * alpha)),
                 egui::StrokeKind::Inside,
             );
         }
@@ -4378,7 +4848,7 @@ impl Carousel {
             painter.rect_filled(
                 fill,
                 1.5 * s,
-                Color32::from_rgb(0x5A, 0x9F, 0xF0).gamma_multiply(0.95 * alpha),
+                crate::song_tint(ctx).unwrap_or(Color32::from_rgb(0x5A, 0x9F, 0xF0)).gamma_multiply(0.95 * alpha),
             );
         }
     }
@@ -4395,6 +4865,7 @@ struct GridGeo {
     pad_left: f32,
     pad_top: f32,
     columns: usize,
+    column_rows: Option<usize>,
     horizontal: bool,
     max_scroll: f32,
     /// Viewport top-left the card offsets are relative to.
@@ -4402,6 +4873,21 @@ struct GridGeo {
 }
 
 impl GridGeo {
+    fn list(rect: Rect, n: usize, s: f32) -> Self {
+        let pad = rect.width() * 0.035;
+        Self {
+            card_w: (rect.width() - pad * 2.).max(1.),
+            card_h: 57. * s,
+            spacing: 4. * s,
+            pad_left: pad,
+            pad_top: 44. * s,
+            columns: 1,
+            column_rows: None,
+            horizontal: false,
+            max_scroll: ((n as f32 * 61. + 60.) * s - rect.height()).max(0.),
+            origin: rect.min,
+        }
+    }
     /// Vertical card grid. Card Size is a fixed px base — the slider
     /// scales cards smoothly; columns only drop when a card no longer
     /// fits, so sizes never jump (the content block centers in the
@@ -4426,6 +4912,7 @@ impl GridGeo {
             pad_left,
             pad_top: GRID_TOP * s,
             columns,
+            column_rows: None,
             horizontal: false,
             max_scroll: (content_h - rect.height()).max(0.0),
             origin: rect.min,
@@ -4443,6 +4930,7 @@ impl GridGeo {
         cfg: &settings::Carousel,
         s: f32,
         min_rows: usize,
+        indexed: bool,
     ) -> Self {
         let spacing = cfg.card_spacing.max(4.0) * s;
         let avail_h = (rect.height() - GRID_TOP * s - GRID_BOTTOM * s - SB_ZONE * s).max(120.0);
@@ -4467,6 +4955,7 @@ impl GridGeo {
             pad_left: H_PAD_X * s,
             pad_top,
             columns,
+            column_rows: indexed.then_some(rows),
             horizontal: true,
             max_scroll: (content_w - rect.width()).max(0.0),
             origin: rect.min,
@@ -4543,7 +5032,12 @@ impl GridGeo {
         if self.columns == 0 {
             return None;
         }
-        let (col, row_) = (vi % self.columns, vi / self.columns);
+        // In the game browser, successive indices always move forward
+        // along the scroll axis, even across a row or column boundary.
+        let (col, row_) = match self.column_rows {
+            Some(rows) => (vi / rows, vi % rows),
+            None => (vi % self.columns, vi / self.columns),
+        };
         let (x, y) = if self.horizontal {
             (
                 self.pad_left + col as f32 * (self.card_w + self.spacing) - scroll,
@@ -4716,28 +5210,186 @@ fn capsule_mesh(rect: Rect, r: f32, top: Color32, bot: Color32) -> Mesh {
 mod tests {
     use super::*;
 
+    #[test]
+    fn playing_cover_keeps_rounded_rim_and_grab_point_during_lift() {
+        let ctx = egui::Context::default();
+        let mut row = AlbumRow::new();
+        let mut c = Carousel::new();
+        c.audio_view = true;
+        c.pop = 1.;
+        c.current = 0.35;
+        c.items.push(Carousel::rom_item("song.mp3".into(), &|_| None, &None, "Album"));
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 800.));
+        let cfg = settings::Carousel::default();
+        let grab = Pos2::new(455., 290.);
+        let now = Instant::now();
+        c.press = Some(Press {
+            start: grab, last: grab, last_move: now, at: now - std::time::Duration::from_secs(1),
+            anchor: 0., vel: 0., moved: false, item: Some(0),
+        });
+        let mut frame = |pointer, first| {
+            let mut events = vec![egui::Event::PointerMoved(pointer)];
+            if first {
+                events.push(egui::Event::PointerButton {
+                    pos: pointer, button: egui::PointerButton::Primary, pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(rect), events, ..Default::default()
+            }, |ui| {
+                if !first {
+                    c.update_item_drag(&ctx, rect, &mut row, None, Mode::Carousel, &cfg,
+                        0.016, true, true, 1.);
+                }
+                c.paint_carousel(ui, rect, rect, &[0], &mut row, Some(0), None, &cfg, 1., 1.);
+            });
+            let rings: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Path(p) if p.closed => Some(&p.points),
+                _ => None,
+            }).collect();
+            // The halo, rim and two playback strokes all trace the glass edge.
+            let edge = rings.last().unwrap();
+            assert!(edge.len() > 4);
+            assert!(rings.iter().filter(|p| *p == edge).count() >= 6);
+            let reflection = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Mesh(m) if m.vertices.len() == edge.len()
+                    && m.vertices[0].color.a() == 0 => Some(m.vertices[1].color.a()),
+                _ => None,
+            }).unwrap_or(0);
+            (edge.to_vec(), reflection)
+        };
+        let (original, initial) = frame(grab, true);
+        assert!(initial > 0);
+        let movement = Vec2::new(51., 29.);
+        for delta in [Vec2::ZERO, Vec2::ZERO, movement] {
+            let (lifted, reflection) = frame(grab + delta, false);
+            if delta != Vec2::ZERO {
+                assert!(reflection > 0 && reflection < initial);
+            }
+            for (a, b) in original.iter().zip(lifted) {
+                assert!((*a + delta).distance(b) < 0.01);
+            }
+        }
+        for _ in 0..10 { frame(grab + movement, false); }
+        assert_eq!(frame(grab + movement, false).1, 0);
+    }
+
+    #[test]
+    fn escape_cancels_lift_without_reordering_then_passes_to_navigation() {
+        let ctx = egui::Context::default();
+        let mut row = AlbumRow::new();
+        let mut c = Carousel::new();
+        c.rom_mode = true;
+        for path in ["one.zip", "two.zip"] {
+            c.items.push(Carousel::rom_item(path.into(), &|_| None, &None, "Arcade"));
+        }
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 700.));
+        let mut frame = |c: &mut Carousel, pressed| {
+            let mut back = false;
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape, physical_key: None, pressed,
+                    repeat: false, modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                c.ui(ui, area, area, &mut row, None, false, "", &settings::Carousel::default(),
+                    Mode::Carousel, 1., true, false, 1.);
+                back |= ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            });
+            back
+        };
+        frame(&mut c, false);
+        c.item_drag = Some(ItemDrag {
+            covers: Vec::new(), index: 0, indices: vec![0], grab: Vec2::ZERO, center: area.center(),
+            drop_target: 1, swap: HashMap::new(), glue: 1., lift: 1., commit: None,
+        });
+        assert!(!frame(&mut c, true));
+        assert!(c.item_drag.is_none() && c.cancel.suppress_click());
+        frame(&mut c, false);
+        assert!(frame(&mut c, true));
+        assert_eq!(c.first_path(), Some("one.zip".into()));
+        assert!(!c.take_reorder_dirty());
+    }
+
+    #[test]
+    fn layout_crossfade_keeps_each_view_and_retargets_continuously() {
+        let ctx = egui::Context::default();
+        let mut c = Carousel::new();
+        let mut row = AlbumRow::new();
+        let cfg = settings::Carousel::default();
+        c.rom_mode = true;
+        for i in 0..16 {
+            c.items.push(Carousel::rom_item(PathBuf::from(format!("Item{i}.zip")), &|_| None, &None, "Arcade"));
+        }
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 700.));
+        let mut frame = |c: &mut Carousel, mode| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                c.ui(ui, area, area, &mut row, None, false, "", &cfg, mode, 1., true, false, 1.);
+            });
+            out.textures_delta.clear();
+        };
+        let weights = |c: &Carousel| {
+            let mut w = [0.; 4];
+            for l in &c.layers { w[l.mode as usize] += l.weight(c.mode, c.mode_t); }
+            w
+        };
+        frame(&mut c, Mode::Carousel);
+        frame(&mut c, Mode::VerticalGrid);
+        for _ in 0..4 { frame(&mut c, Mode::VerticalGrid); }
+        let w = weights(&c);
+        assert!(w[0] > 0. && w[1] > 0.);
+        for mode in [Mode::TextList, Mode::HorizontalGrid, Mode::Carousel, Mode::TextList] {
+            let before = weights(&c);
+            frame(&mut c, mode);
+            assert_eq!(before, weights(&c));
+            frame(&mut c, mode);
+            assert!((weights(&c).iter().sum::<f32>() - 1.).abs() < 0.001);
+        }
+        for _ in 0..40 { frame(&mut c, Mode::TextList); }
+        assert!(c.layers.is_empty());
+        assert_eq!(layout_bounds(area, area, Mode::Carousel, true, 1.).0, area);
+        assert_eq!(layout_bounds(area, area, Mode::TextList, true, 1.).0.width(), 1024.);
+    }
+
     /// Compact transport floors the horizontal grid at 2 rows: when
     /// the configured card size only fits one, cards shrink until
     /// the required rows are actually visible (the compact bar
     /// shaved a card-height off the cover area).
+    #[test]
+    fn music_grid_uses_two_rows_at_both_heights() {
+        let mut c = Carousel::new();
+        c.audio_view = true;
+        for height in [470., 1400.] {
+            let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920., height));
+            let g = c.horizontal_grid(area, 25, &settings::Carousel::default(), 1., true);
+            assert_eq!(g.column_rows, Some(2));
+            assert_eq!(g.columns, 13);
+            assert!(g.pad_top + 2. * g.card_h + g.spacing <= height);
+        }
+    }
+
     #[test]
     fn horizontal_grid_min_rows_shrinks_cards() {
         let cfg = settings::Carousel::default();
         // avail_h = 700 - (20+28+14) = 638; full card_h = 376*1.36 =
         // 511.36 -> one row fits naturally.
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 700.0));
-        let one = GridGeo::horizontal(rect, 6, &cfg, 1.0, 1);
+        let one = GridGeo::horizontal(rect, 6, &cfg, 1.0, 1, false);
         assert_eq!(one.columns, 6);
-        let two = GridGeo::horizontal(rect, 6, &cfg, 1.0, 2);
+        let two = GridGeo::horizontal(rect, 6, &cfg, 1.0, 2, false);
         assert_eq!(two.columns, 3);
         assert!(two.card_h < one.card_h);
         assert!(two.card_h * 2.0 + two.spacing <= 638.0 + 1e-4);
         // Plenty of room: the floor changes nothing.
         let tall = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 1200.0));
-        let t = GridGeo::horizontal(tall, 6, &cfg, 1.0, 2);
+        let t = GridGeo::horizontal(tall, 6, &cfg, 1.0, 2, false);
         assert!((t.card_h - one.card_h).abs() < 1e-4);
         // A lone item never splits into phantom rows.
-        let single = GridGeo::horizontal(rect, 1, &cfg, 1.0, 2);
+        let single = GridGeo::horizontal(rect, 1, &cfg, 1.0, 2, false);
         assert_eq!(single.columns, 1);
     }
 
@@ -4787,6 +5439,33 @@ mod tests {
     /// the disc tag) until activated; then every disc lists in place,
     /// and moving the selection outside collapses the set again.
     /// Music lists never group.
+    #[test]
+    fn recent_playlist_keeps_next_order_after_playback() {
+        let mut c = Carousel::new();
+        for n in 1..=3 {
+            c.record_play(crate::shelves::Entry {
+                dir: format!("album{n}"), source: format!("Album {n}"),
+                path: format!("{n}.mp3").into(), title: n.to_string(),
+            });
+        }
+        c.open_playlist(crate::shelves::Playlist::Recent, |_| None);
+        assert!(c.album_key().is_none());
+        assert_eq!(c.first_path(), Some("3.mp3".into()));
+        let second = c.step_path(std::path::Path::new("3.mp3"), 1, false).unwrap();
+        let entry = c.shortcut(&second).unwrap();
+        assert_eq!(entry.dir, "album2");
+        c.record_play(entry);
+        assert_eq!(c.first_path(), Some(second.clone()));
+        assert_eq!(c.step_path(&second, 1, false), Some("1.mp3".into()));
+        c.toggle_favorite(&second);
+        c.open_playlist(crate::shelves::Playlist::Favorites, |_| None);
+        assert_eq!(c.first_path(), Some(second.clone()));
+        c.toggle_favorite(&second);
+        assert!(!c.has_items());
+        c.open_playlist(crate::shelves::Playlist::Recent, |_| None);
+        assert_eq!(c.items.len(), 3);
+    }
+
     #[test]
     fn multi_disc_games_group_expand_and_collapse() {
         let names = [

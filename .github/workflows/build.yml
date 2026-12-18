@@ -37,9 +37,16 @@ jobs:
           path: AruanPS2
           persist-credentials: false
 
-      - name: Prepare embedded PS2, PSP and arcade cores
+      - uses: actions/checkout@v6
+        with:
+          repository: aruantec/AES_DOS
+          path: AruanDOS
+          persist-credentials: false
+
+      - name: Prepare embedded PS2, PSP, DOS and arcade cores
         shell: bash
         run: |
+          mv AruanDOS ../AruanDOS
           mv AruanPS2 ../AruanPS2
           mv AruanPSP ../AruanPSP
           mv AruanArcade ../AruanArcade

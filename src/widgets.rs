@@ -25,29 +25,40 @@ const CLOCK_MIN: Vec2 = Vec2::new(90.0, 70.0);
 const PLAYER_MIN: Vec2 = Vec2::new(140.0, 140.0);
 
 fn clock_default(content: Rect, _frame: Rect, s: f32) -> Rect {
-    Rect::from_min_size(content.min, CLOCK_DEFAULT_SIZE * s)
+    let k = (content.height()/970.).min(content.width()/1180.).clamp(s*0.55,s*1.38);
+    Rect::from_min_size(content.min, CLOCK_DEFAULT_SIZE * k)
 }
 
-/// `MainContentWidgetLayout.Apply` for the turntable: proportional
-/// size, disc center on the ShaderToy render origin — the center of
-/// the whole window (`Atom` renders its rays at `0.5 * iResolution`,
-/// and `u_disc` occluders track the disc center).
-fn player_default(content: Rect, frame: Rect, s: f32) -> Rect {
-    let w_v = content.width() / s;
-    let h_v = content.height() / s;
-    let pw = (w_v * 354.51 / 1092.0).max(180.0);
-    let ph = (h_v * 372.04 / 769.0).max(200.0);
-    // Use disc_layout on the REAL rect — disc_metrics has .max()
-    // clamps so it isn't scale-linear; scaling virtual center_v by s
-    // drifts the disc off the frame center by a few px.
-    let size = Vec2::new(pw, ph) * s;
+// Leave room for the halo, metadata and dock. The shader occluder follows the disc.
+fn player_default(content: Rect, _frame: Rect, _s: f32) -> Rect {
+    let diameter = (content.height() * 0.506).min(content.width() * 0.60);
+    let size = Vec2::new(1.25, 1.15) * diameter;
     let d = disc_layout(Rect::from_min_size(Pos2::ZERO, size));
-    Rect::from_min_size(frame.center() - d.center.to_vec2(), size)
+    let center = content.center_top() + Vec2::Y * content.height() * 0.33;
+    Rect::from_min_size(center - d.center.to_vec2(), size)
 }
 
 fn widget_bounds(content: Rect) -> Rect {
     let margin = EDIT_MARGIN.min(content.size().min_elem() * 0.2);
     content.shrink(margin)
+}
+
+/// Only migrate the legacy centered disc and full-width caption at startup.
+/// Reset geometry, never visibility, and leave individually arranged pairs alone.
+pub fn upgrade_home_layout(clock: &mut WidgetFrame, disc: &mut WidgetFrame, info: &mut WidgetFrame, canvas: [f32; 2]) {
+    if canvas[0] > 0. && canvas[1] > 0.
+        && disc.anchor.is_some_and(|a| (a - Vec2::splat(0.5)).length() < 0.001)
+        && info.anchor.is_some_and(|a| (a.x - 0.5).abs() < 0.001
+            && ((1. - a.y)*canvas[1] - info.preferred.y*0.5 - 160.).abs() < 4.)
+        && info.preferred.x >= canvas[0] * 0.97
+    {
+        disc.anchor = None;
+        info.anchor = None;
+        if clock.anchor.is_some_and(|a| a.x < 0.15 && a.y < 0.21)
+            && (clock.preferred - CLOCK_DEFAULT_SIZE).length() < 0.1 {
+            clock.anchor = None;
+        }
+    }
 }
 
 /// Use one scale for the three widgets. The menu and title bar keep their own scale.
@@ -63,6 +74,9 @@ pub fn layout(
     let reserve = (dock * s).min(content.height() * 0.65);
     area.max.y -= reserve;
     let window = frame.size() / s;
+    if widgets.iter().all(|w| w.anchor.is_none()) {
+        *canvas = window.into();
+    }
     let mut design = Vec2::from(*canvas);
     if design.min_elem() <= 0.0 {
         // Older settings store sizes and focus fractions only. Infer the
@@ -87,8 +101,8 @@ pub fn layout(
         *canvas = design.into();
     }
     let bars = (frame.height() - area.height()) / s;
-    // The turntable stays on the shader origin. Reserve space below that
-    // point for the track information even as the fixed dock approaches it.
+    // Reserve room below the center of the canvas for the track information
+    // as the fixed dock approaches it.
     let bottom = (reserve + EDIT_MARGIN) / s;
     let below_center = (window.y * 0.5 - bottom).max((window.y - bars) * 0.25);
     let width = widget_bounds(area).width() / s;
@@ -416,14 +430,9 @@ impl ClockWidget {
 
 const PLAYER_INFO_MIN: Vec2 = Vec2::new(220.0, 60.0);
 
-/// `MainContentWidgetLayout.Apply` for the info strip: full container
-/// width, `PlayerInfoHeightRatio` (116.94/769, min 80) tall, bottom
-/// pinned `MainMenuHeight` (160) above the container bottom.
-fn player_info_default(content: Rect, _frame: Rect, s: f32) -> Rect {
-    let h_v = content.height() / s;
-    let ih = (h_v * 116.94 / 769.0).max(80.0);
-    let top = content.max.y - (160.0 + ih) * s;
-    Rect::from_min_size(Pos2::new(content.min.x, top), Vec2::new(content.width(), ih * s))
+fn player_info_default(content: Rect, _frame: Rect, _s: f32) -> Rect {
+    Rect::from_center_size(content.center_top() + Vec2::Y * content.height() * 0.728,
+        Vec2::new(content.width() * 0.88, content.height() * 0.232))
 }
 
 pub struct PlayerInfoWidget {
@@ -456,9 +465,6 @@ impl PlayerInfoWidget {
         }
     }
 
-    /// `track` is the active item's (title, artist, album); `position`/
-    /// `duration` are seconds — the time line hides when `duration`
-    /// is unknown (Lacrima: `IsVisible={Duration != null}`).
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
@@ -471,98 +477,65 @@ impl PlayerInfoWidget {
         track: Option<(&str, &str, &str)>,
         position: f64,
         duration: f64,
-    ) -> WidgetOut {
+        playing: bool,
+        waveform: &[f32],
+        accent: Option<Color32>,
+        interactive: bool,
+        bar: &mut crate::waveform_bar::WaveformBar,
+    ) -> (WidgetOut, crate::transport::Step, Option<f64>, bool) {
+        use crate::transport::{self, Step};
+        let mut step = Step::None;
+        let mut toggle = false;
+        let mut seek = None;
         if !self.frame.visible {
-            return WidgetOut::default();
+            return (WidgetOut::default(), step, seek, toggle);
         }
+        let rect = self.frame.rect;
         if let Some((title, artist, album)) = track {
-            paint_player_info(
-                ui.painter(),
-                self.frame.rect,
-                (self.frame.rect.width() / self.frame.preferred.x).min(s),
-                title,
-                artist,
-                album,
-                position,
-                duration,
-            );
+            let k = (rect.height() / 220.).min(rect.width() / 600.);
+            let center = rect.center().x;
+            let at = |y: f32| Pos2::new(center, rect.center().y + (y - 110.) * k);
+            let p = ui.painter().with_clip_rect(rect);
+            let subtitle = if artist.is_empty() { album.to_owned() }
+                else if album.is_empty() || album.eq_ignore_ascii_case(artist) { artist.to_owned() }
+                else { format!("{artist}   ·   {album}") };
+            for (text, y, font, color) in [
+                (title, 25., crate::carousel::oxide::bold(&p, (37.*k).round().max(1.)), Color32::WHITE),
+                (subtitle.as_str(), 72., FontId::proportional((21.*k).round().max(1.)), Color32::from_gray(200)),
+            ] {
+                let short = crate::ellipsize(&p, text, &font, rect.width() - 10.*k);
+                crate::emoji::rich_text_centered(&p, at(y), &short, &font, color);
+                if short != text && !edit_mode && interactive {
+                    ui.interact(Rect::from_center_size(at(y), Vec2::new(rect.width(), font.size)),
+                        ui.scope_id().with(("home-title", y as i32)), Sense::hover()).on_hover_text(text);
+                }
+            }
+            let active = interactive && !edit_mode;
+            let wave = Rect::from_center_size(at(119.), Vec2::new(rect.width().min(880.*k), 46.*k));
+            seek = bar.ui(ui, wave, waveform, accent, position, duration, false, 1., active, k * 0.74);
+            for i in -1..=1 {
+                let c = at(181.) + Vec2::X * (i as f32 * 94.*k);
+                let mut size = if i == 0 { 52. } else { 22. };
+                if active {
+                    let response = ui.interact(Rect::from_center_size(c, Vec2::splat(62.*k)),
+                        ui.scope_id().with(("home-controls", i)), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if response.hovered() { size *= 1.08; }
+                    if response.clicked() {
+                        match i { -1 => step = Step::Prev, 1 => step = Step::Next, _ => toggle = true }
+                    }
+                }
+                let button = Rect::from_center_size(c, Vec2::splat(size*k));
+                match i {
+                    -1 => transport::icon_prev(&p, button, 1.),
+                    1 => transport::icon_next(&p, button, 1.),
+                    _ => transport::icon_play(&p, button, playing, 1.),
+                }
+            }
         }
-        if !edit_mode {
-            self.frame.dragging = false;
-            return WidgetOut::default();
-        }
-        self.frame.chrome(ui, content, frame, elapsed, s)
-    }
-}
-
-/// The PlayerInfo StackPanel: `Margin=22,0,20,0`, centered both axes;
-/// title 32 bold white, artist 24 white, album 24 DarkGray, then
-/// "position / duration" 40 white with a 10px top margin.
-fn paint_player_info(
-    painter: &egui::Painter,
-    rect: Rect,
-    s: f32,
-    title: &str,
-    artist: &str,
-    album: &str,
-    position: f64,
-    duration: f64,
-) {
-    let painter = &painter.with_clip_rect(painter.clip_rect().intersect(rect));
-    let mut rows: f32 = if duration > 0.0 { 50.0 } else { 0.0 };
-    for (text, height) in [(title, 32.0), (artist, 24.0), (album, 24.0)] {
-        if !text.is_empty() {
-            rows += height;
-        }
-    }
-    let s = s.min(rect.height() / (rows * 1.25).max(1.0));
-    let spare = (rect.height() / s - rows * 1.25).max(0.0);
-    let wrap = (rect.width() - 42.0 * s).max(1.0);
-    // Emoji chars ride along as TRANSPARENT sections (same wrap) —
-    // `galley_overlay` draws their color strikes after the text.
-    let lay = |text: &str, size: f32, color: Color32| {
-        let mut job = crate::emoji::rich_job(
-            text,
-            egui::TextFormat::simple(FontId::proportional(size.round().max(1.0)), color),
-        );
-        job.wrap.max_width = wrap;
-        job.wrap.max_rows = if text == title { 1 + (spare / 40.0) as usize } else { 1 };
-        painter.layout_job(job)
-    };
-    let mut lines: Vec<(std::sync::Arc<egui::Galley>, f32, f32)> = Vec::with_capacity(4);
-    if !title.is_empty() {
-        lines.push((lay(title, 32.0 * s, Color32::WHITE), 0.0, 32.0 * s));
-    }
-    if !artist.is_empty() {
-        lines.push((lay(artist, 24.0 * s, Color32::WHITE), 0.0, 24.0 * s));
-    }
-    if !album.is_empty() {
-        lines.push((
-            lay(album, 24.0 * s, Color32::from_rgb(0xA9, 0xA9, 0xA9)),
-            0.0,
-            24.0 * s,
-        ));
-    }
-    if duration > 0.0 {
-        lines.push((
-            lay(
-                &format!("{} / {}", crate::fmt_time(position), crate::fmt_time(duration)),
-                40.0 * s,
-                Color32::WHITE,
-            ),
-            10.0 * s,
-            40.0 * s,
-        ));
-    }
-    let total_h: f32 = lines.iter().map(|(g, gap, _)| g.size().y + gap).sum();
-    let mut y = rect.center().y - total_h * 0.5;
-    for (g, gap, fs) in &lines {
-        y += gap;
-        let h = g.size().y;
-        let gp = Pos2::new(rect.center().x - g.size().x * 0.5, y);
-        painter.galley(gp, g.clone(), Color32::WHITE);
-        crate::emoji::galley_overlay(painter, gp, g, *fs, Color32::WHITE);
-        y += h;
+        let out = if edit_mode { self.frame.chrome(ui, content, frame, elapsed, s) }
+            else { self.frame.dragging = false; WidgetOut::default() };
+        (out, step, seek, toggle)
     }
 }
 
@@ -570,10 +543,24 @@ fn paint_player_info(
 // Turntable — `PlayerCompositionArmMetrics` + `PlayerCompositionVisualHandler`.
 // ---------------------------------------------------------------------------
 
-/// Tonearm angles (`PlayerCompositionArmMetrics`): parked off the disc /
-/// lowered onto the disc while playing.
-pub const ARM_REST_DEG: f32 = -64.0;
-pub const ARM_PLAY_DEG: f32 = -108.0;
+// These pivot angles place the needle at 94% and 52% of the disc
+// radius, leaving a gap before the center label (46.5%).
+const ARM_REST_DEG: f32 = 79.;
+const ARM_OUTER_DEG: f32 = 95.5;
+const ARM_INNER_DEG: f32 = 114.5;
+
+fn groove_angle(state: crate::audio::PlayerState, position: f64, duration: f64) -> f32 {
+    if state != crate::audio::PlayerState::Playing {
+        return ARM_REST_DEG;
+    }
+    let progress = if duration.is_finite() && duration > 0. && position.is_finite() {
+        (position / duration).clamp(0., 1.) as f32
+    } else {
+        0.
+    };
+    egui::lerp(ARM_OUTER_DEG..=ARM_INNER_DEG, progress)
+}
+
 /// Disc spin rate while playing (deg/sec).
 const DISC_RPM_SPEED: f32 = 30.0;
 
@@ -628,7 +615,6 @@ struct ArmLayout {
     headshell_t: f32,
     pivot_r: f32,
     counterweight_w: f32,
-    counterweight_len: f32,
 }
 
 /// `PlayerCompositionArmMetrics.GetLayout` for a widget rect + angle.
@@ -638,22 +624,20 @@ fn arm_layout(rect: Rect, angle_deg: f32) -> ArmLayout {
     let r = d.ring_radius;
     let c = d.center;
 
-    let pivot = Pos2::new(c.x + r * 0.82, c.y + r * 0.82);
-    let play_elbow = Pos2::new(c.x + r * 0.7, c.y + r * 0.46);
-    let elbow_len = (size * 0.26).max(pivot.distance(play_elbow));
-    let headshell_len = size * 0.085;
-    let counterweight_len = size * 0.075;
-    let small = (size / 120.0).min(1.0);
-    let tube = (size * 0.018).max(5.0 * small);
-    let headshell_t = (size * 0.022).max(6.5 * small);
-    let pivot_r = (size * 0.05).max(13.0 * small);
-    let counterweight_w = (size * 0.022).max(6.0 * small);
+    let pivot = c + Vec2::new(1.05, -0.75) * r;
+    let elbow_len = r * 1.03;
+    let headshell_len = r * 0.26;
+    let counterweight_len = r * 0.14;
+    let tube = (size * 0.021).max(1.5);
+    let headshell_t = size * 0.03;
+    let pivot_r = size * 0.053;
+    let counterweight_w = size * 0.041;
 
     let rad = angle_deg.to_radians();
     let (sn, cs) = rad.sin_cos();
     let elbow = Pos2::new(pivot.x + cs * elbow_len, pivot.y + sn * elbow_len);
 
-    let hrad = (angle_deg + 10.0).to_radians();
+    let hrad = (angle_deg + 32.0).to_radians();
     let (hsn, hcs) = hrad.sin_cos();
     let head_center = Pos2::new(
         elbow.x + hcs * (headshell_len * 1.45),
@@ -682,7 +666,6 @@ fn arm_layout(rect: Rect, angle_deg: f32) -> ArmLayout {
         headshell_t,
         pivot_r,
         counterweight_w,
-        counterweight_len,
     }
 }
 
@@ -696,12 +679,10 @@ fn dist_seg(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     p.distance(a + d * t)
 }
 
-/// `IsPointOnArm` — evaluated at the rest/play extremes like Lacrima,
-/// not the animated in-between angle.
-fn point_on_arm(rect: Rect, p: Pos2, is_playing: bool) -> bool {
-    let l = arm_layout(rect, if is_playing { ARM_PLAY_DEG } else { ARM_REST_DEG });
+fn point_on_arm(l: &ArmLayout, p: Pos2) -> bool {
     p.distance(l.pivot) <= l.pivot_r * 1.2
         || dist_seg(p, l.pivot, l.elbow) <= l.tube
+        || dist_seg(p, l.elbow, l.headshell_start) <= l.tube
         || dist_seg(p, l.headshell_start, l.headshell_end) <= l.headshell_t
         || dist_seg(p, l.counterweight_end, l.pivot) <= l.counterweight_w.max(l.tube * 0.95)
 }
@@ -711,6 +692,7 @@ fn point_on_arm(rect: Rect, p: Pos2, is_playing: bool) -> bool {
 /// tonearm that toggles play/pause on click.
 pub struct PlayerWidget {
     pub frame: WidgetFrame,
+    vinyl: Option<egui::TextureHandle>,
     rotation_deg: f32,
     arm_deg: f32,
     last_anim: Option<Instant>,
@@ -752,6 +734,7 @@ impl PlayerWidget {
             frame: WidgetFrame::new(saved, player_default, PLAYER_MIN, "player", |r| {
                 disc_layout(r).center
             }),
+            vinyl: None,
             rotation_deg: 0.0,
             arm_deg: ARM_REST_DEG,
             last_anim: None,
@@ -774,7 +757,7 @@ impl PlayerWidget {
         cover: Option<&egui::TextureHandle>,
         position: f64,
         duration: f64,
-        is_playing: bool,
+        state: crate::audio::PlayerState,
     ) -> PlayerOut {
         let mut out = PlayerOut::default();
         if !self.frame.visible {
@@ -783,8 +766,7 @@ impl PlayerWidget {
         let ctx = ui.ctx().clone();
         let rect = self.frame.rect;
 
-        // Animation: disc spins at 30 deg/s while playing; the tonearm
-        // eases between rest and play with Lacrima's exp(-dt*9) curve.
+        let is_playing = state == crate::audio::PlayerState::Playing;
         let now = Instant::now();
         let dt = self
             .last_anim
@@ -797,9 +779,10 @@ impl PlayerWidget {
             self.rotation_deg = (self.rotation_deg + dt * DISC_RPM_SPEED).rem_euclid(360.0);
             animating = true;
         }
-        let target_arm = if is_playing { ARM_PLAY_DEG } else { ARM_REST_DEG };
+        // Ease into the groove on start and follow seeks, including ring previews.
+        let target_arm = groove_angle(state, self.preview_pos.unwrap_or(position), duration);
         let d_arm = target_arm - self.arm_deg;
-        if d_arm.abs() > 0.15 {
+        if d_arm.abs() > 0.001 {
             self.arm_deg += d_arm * (1.0 - (-dt * 9.0).exp());
             animating = true;
         } else {
@@ -812,6 +795,7 @@ impl PlayerWidget {
         // Input (raw pointer like the carousel — the disc hit areas are
         // geometric, not widget-rect based).
         let d = disc_layout(rect);
+        let arm = arm_layout(rect, self.arm_deg);
         if interactive && !edit_mode {
             let pressed = ctx.input(|i| i.pointer.primary_pressed());
             let down = ctx.input(|i| i.pointer.primary_down());
@@ -822,7 +806,7 @@ impl PlayerWidget {
             if pressed {
                 if let Some(p) = ctx.input(|i| i.pointer.press_origin()) {
                     if rect.contains(p) {
-                        if point_on_arm(rect, p, is_playing) {
+                        if point_on_arm(&arm, p) {
                             // Lacrima toggles on press.
                             out.toggle_play = true;
                         } else if on_ring(&d, p) && duration > 0.0 {
@@ -858,7 +842,7 @@ impl PlayerWidget {
                 }
             }
             if let Some(p) = pos {
-                if rect.contains(p) && (on_ring(&d, p) || point_on_arm(rect, p, is_playing)) {
+                if rect.contains(p) && (on_ring(&d, p) || point_on_arm(&arm, p)) {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                 }
             }
@@ -868,11 +852,12 @@ impl PlayerWidget {
         }
 
         let pos = self.preview_pos.unwrap_or(position);
+        let vinyl = self.vinyl.get_or_insert_with(|| vinyl_texture(&ctx));
         paint_player(
             ui.painter(),
-            rect,
+            vinyl.id(),
             &d,
-            arm_layout(rect, self.arm_deg),
+            arm,
             cover,
             self.rotation_deg,
             pos,
@@ -968,20 +953,30 @@ fn arc_points(center: Pos2, r: f32, start_deg: f32, sweep_deg: f32) -> Vec<Pos2>
         .collect()
 }
 
-fn midpoint(a: Pos2, b: Pos2) -> Pos2 {
-    Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+// Bake the anisotropic highlights and fine concentric cuts once. The
+// lighting stays fixed in room space while the printed label turns.
+fn vinyl_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    const N: usize = 768;
+    let mut image = egui::ColorImage::filled([N,N], Color32::BLACK);
+    for (i, pixel) in image.pixels.iter_mut().enumerate() {
+        let v = Vec2::new((i%N) as f32 - 383.5, (i/N) as f32 - 383.5);
+        let r = v.length().max(1.);
+        if r < 160. || r > 385. { continue; }
+        let d = v/r;
+        let cos = d.dot(Vec2::new(0.52, -0.854)).abs();
+        let shine = cos.powi(48)*87. + cos.powi(9)*24. + (1.-cos).powi(5)*21.;
+        let groove = (r*2.52 + (r*0.39).sin()).sin() * 0.19
+            + (r*0.71).sin()*0.06 + (r*0.083).sin()*0.09;
+        let level = (14.+shine)*(1.+groove);
+        let c = level as u8;
+        *pixel = Color32::from_rgb(c,c,c+4);
+    }
+    crate::shared_tex::load_tex(ctx, "vinyl-grooves", image, egui::TextureOptions::LINEAR)
 }
 
-fn norm(v: Vec2) -> Vec2 {
-    let len = (v.x * v.x + v.y * v.y).sqrt().max(1.0);
-    v / len
-}
-
-/// `PlayerCompositionVisualHandler` draw order: disc (cover), hub,
-/// progress ring + thumb, tonearm.
 fn paint_player(
     painter: &egui::Painter,
-    rect: Rect,
+    vinyl: egui::TextureId,
     d: &DiscLayout,
     arm: ArmLayout,
     cover: Option<&egui::TextureHandle>,
@@ -989,50 +984,20 @@ fn paint_player(
     position: f64,
     duration: f64,
 ) {
-    let _ = rect;
-    let r = d.ring_radius;
-    // Ring widths scale with the disc so the ring reads as the thin
-    // edge cap from Lacrima at any widget size.
-    let bg_w = (r * 0.022).clamp(2.0, 6.0);
-    let arc_w = (r * 0.028).clamp(2.5, 7.0);
-    let thumb_r = (r * 0.055).clamp(4.0, 8.0);
-    // Disc center (ShowDiscCenter): translucent hub annulus + rims; the
-    // center hole stays transparent, showing the background through.
-    let hub_r = r * 0.35;
-    let hole_r = r * 0.12;
-    // Spinning cover disc (CircleBackgroundOpacity=0.9) as an annulus —
-    // Lacrima clips the hub out of the bitmap; the disc border sits on
-    // the progress ring's centerline so the ring straddles the edge.
+    let r = d.ring_radius.max(1.);
+    let bg_w = (r * 0.005).clamp(0.7, 2.);
+    let arc_w = bg_w * 1.6;
+    let thumb_r = (r * 0.014).clamp(2., 6.);
+    let c = d.center;
+    let label = r*0.465;
+    painter.circle_filled(c, r, Color32::from_gray(13));
+    painter.add(egui::Shape::mesh(cover_mesh(vinyl, Vec2::splat(768.), c, label, r, 0., 1.)));
     if let Some(tex) = cover {
-        let mesh = cover_mesh(
-            tex.id(),
-            tex.size_vec2(),
-            d.center,
-            hub_r,
-            r,
-            rotation,
-            0.9,
-        );
-        painter.add(egui::Shape::mesh(mesh));
+        painter.add(egui::Shape::mesh(cover_mesh(tex.id(), tex.size_vec2(), c,
+            r*0.065, label, rotation, 1.)));
     }
-    painter.circle_stroke(
-        d.center,
-        hole_r,
-        Stroke::new(hub_r - hole_r, Color32::from_white_alpha(30)),
-    );
-    painter.circle_stroke(d.center, hub_r, Stroke::new(0.5, Color32::from_black_alpha(40)));
-    painter.circle_stroke(d.center, hole_r, Stroke::new(0.5, Color32::from_black_alpha(40)));
-    painter.circle_stroke(
-        d.center,
-        hub_r - 2.0,
-        Stroke::new(1.0, Color32::from_white_alpha(80)),
-    );
-    painter.circle_stroke(
-        d.center,
-        hole_r + 2.0,
-        Stroke::new(1.0, Color32::from_white_alpha(80)),
-    );
-
+    painter.circle_stroke(c, label, Stroke::new(bg_w, Color32::from_white_alpha(90)));
+    metal(painter, c, r*0.083);
     // Progress ring: translucent full circle + white arc from 12
     // o'clock with the thumb dot at the sweep end. `circle_stroke`
     // paints outside the given radius — offset by bg_w/2 so the track
@@ -1060,54 +1025,59 @@ fn paint_player(
     paint_arm(painter, &arm);
 }
 
-/// `DrawArm`: white tube + headshell + counterweight + pivot.
-fn paint_arm(painter: &egui::Painter, l: &ArmLayout) {
-    let white = Color32::WHITE;
-    let tube = Stroke::new(l.tube, white);
+fn metal(p: &egui::Painter, center: Pos2, r: f32) {
+    p.circle_filled(center, r*1.12, Color32::from_gray(12));
+    let mut m = epaint::Mesh::default();
+    m.colored_vertex(center, Color32::from_gray(160));
+    for i in 0..=64 {
+        let a = i as f32 * std::f32::consts::TAU/64.;
+        let shade = (127. + 95.*(a*3.).cos() + 22.*(a*7.).sin()) as u8;
+        m.colored_vertex(center + Vec2::angled(a)*r, Color32::from_gray(shade));
+        if i > 0 { m.add_triangle(0, i, i+1); }
+    }
+    p.add(egui::Shape::mesh(m));
+    p.circle_stroke(center, r, Stroke::new(1., Color32::from_gray(180)));
+}
 
-    painter.line_segment([l.pivot, l.elbow], tube);
-    // Round the exposed tube ends like Skia's StrokeCap.Round.
-    painter.circle_filled(l.pivot, l.tube * 0.5, white);
-    let hs_mid = midpoint(l.headshell_start, l.headshell_end);
-    painter.line_segment([l.elbow, hs_mid], tube);
-    painter.circle_filled(hs_mid, l.tube * 0.5, white);
-    painter.circle_filled(l.elbow, (l.tube * 0.42).max(1.6), white);
-
-    // Headshell quad aligned with its axis.
-    let hd = norm(l.headshell_end - l.headshell_start);
-    let hp = Vec2::new(-hd.y, hd.x);
-    let hl = (l.headshell_t * 2.2).max(10.0);
-    let hw = (l.headshell_t * 1.4).max(5.8);
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            hs_mid - hd * hl - hp * hw,
-            hs_mid + hd * hl - hp * hw,
-            hs_mid + hd * hl + hp * hw,
-            hs_mid - hd * hl + hp * hw,
-        ],
-        white,
-        Stroke::NONE,
-    ));
-
-    // Counterweight quad behind the pivot.
-    let cm = midpoint(l.pivot, l.counterweight_end);
-    let cd = norm(l.counterweight_end - l.pivot);
-    let cp = Vec2::new(-cd.y, cd.x);
-    let cl = (l.counterweight_len * 0.45).max(3.0);
-    let cw = l.counterweight_w * 0.5;
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            cm - cd * cl - cp * cw,
-            cm + cd * cl - cp * cw,
-            cm + cd * cl + cp * cw,
-            cm - cd * cl + cp * cw,
-        ],
-        white,
-        Stroke::NONE,
-    ));
-
-    painter.circle_stroke(l.pivot, l.pivot_r, Stroke::new((l.pivot_r * 0.16).max(3.0), white));
-    painter.circle_filled(l.pivot, l.pivot_r * 0.48, white);
+fn paint_arm(p: &egui::Painter, l: &ArmLayout) {
+    let dir = (l.headshell_end-l.headshell_start).normalized();
+    let side = Vec2::new(-dir.y,dir.x);
+    let bar = |a: Pos2,b: Pos2,w: f32,shade| {
+        p.line_segment([a,b],Stroke::new(w,Color32::from_gray(shade)));
+    };
+    let shadow = Vec2::splat(l.tube*0.65);
+    // A single curved path per highlight keeps the chrome continuous at the elbow.
+    let incoming = (l.elbow - l.pivot).normalized();
+    let bend = (l.tube * 2.4).min(l.headshell_start.distance(l.elbow) * 0.6);
+    let start = l.elbow - incoming * bend;
+    let end = l.elbow + dir * bend;
+    let mut path = Vec::with_capacity(11);
+    path.push((l.pivot, incoming.rot90()));
+    for i in 0..=8 {
+        let t = i as f32 / 8.;
+        let a = start.lerp(l.elbow, t);
+        let b = l.elbow.lerp(end, t);
+        path.push((a.lerp(b, t), (b-a).normalized().rot90()));
+    }
+    path.push((l.headshell_start, dir.rot90()));
+    p.add(egui::Shape::line(path.iter().map(|(pt,_)| *pt + shadow).collect(),
+        Stroke::new(l.tube*1.7, Color32::from_black_alpha(125))));
+    for (f,w,c) in [(0.,1.22,8),(0.,1.,88),(0.12,0.5,175),(0.22,0.18,249),(-0.3,0.1,170)] {
+        let points = path.iter().map(|(pt,n)| *pt + *n * (f*l.tube)).collect();
+        p.add(egui::Shape::line(points, Stroke::new(l.tube*w, Color32::from_gray(c))));
+    }
+    bar(l.pivot,l.counterweight_end,l.counterweight_w,45);
+    metal(p,l.pivot,l.pivot_r*1.1);
+    p.circle_filled(l.pivot,l.pivot_r*0.8,Color32::from_gray(28));
+    metal(p,l.pivot,l.pivot_r*0.64);
+    let a = l.headshell_start;
+    let b = l.headshell_end;
+    let w = side*l.headshell_t;
+    p.add(egui::Shape::convex_polygon(vec![a-w,a+w,b+w*0.86,b-w*0.86],
+        Color32::from_gray(27), Stroke::new(1., Color32::from_gray(138))));
+    for f in [-0.56,0.56] { metal(p,a.lerp(b,0.72)+w*f,l.headshell_t*0.16); }
+    bar(b,b+dir*l.tube,l.tube*0.75,195);
+    p.circle_filled(b+dir*l.tube,l.tube*0.32,Color32::from_rgb(255,84,66));
 }
 
 fn push_arc(pts: &mut Vec<Pos2>, center: Pos2, r: f32, from_deg: f32, to_deg: f32, steps: usize) {
@@ -1180,57 +1150,15 @@ fn dashed_rect_stroke(
 
 fn paint_clock(painter: &egui::Painter, rect: Rect, have_font: bool) {
     let now = chrono::Local::now();
-    let time_str = now.format("%H : %M").to_string();
-    let date_str = now.format("%d %b | %a").to_string().to_uppercase();
-
-    let family = if have_font {
-        FontFamily::Name(SEGOE_LIGHT_FAMILY.into())
-    } else {
-        FontFamily::Proportional
-    };
-    let size = rect.width().min(rect.height());
-    // Round to whole pixels: every fractional font size is a separate
-    // glyph rasterization in egui's font atlas, and continuous resizing
-    // would thrash it.
-    let time_size = (size / 3.6).clamp(1.0, 64.0).round();
-    let date_size = (time_size * 0.36).clamp(1.0, 22.0).round();
-
-    let text_color = Color32::WHITE;
-    let date_color = Color32::from_rgb(200, 200, 200);
-
-    let time_font = FontId::new(time_size, family.clone());
-    let date_font = FontId::new(date_size, family);
-    let time_galley = painter.layout_no_wrap(time_str, time_font, text_color);
-    let date_galley = painter.layout_no_wrap(date_str, date_font, date_color);
-
-    let gap = (4.0 + size * 0.03).min(size * 0.08);
-    let block_h = time_galley.rect.height() + gap + 1.5 + gap + date_galley.rect.height();
-    let cx = rect.center().x;
-    let mut y = rect.center().y - block_h / 2.0;
-
-    painter.galley(
-        Pos2::new(cx - time_galley.rect.width() / 2.0, y),
-        time_galley.clone(),
-        text_color,
-    );
-    y += time_galley.rect.height() + gap + 0.75;
-
-    // Separator: slightly wider than the date text (x1.1), like the original.
-    let sep_w = date_galley.rect.width() * 1.1;
-    painter.line_segment(
-        [
-            Pos2::new(cx - sep_w / 2.0, y),
-            Pos2::new(cx + sep_w / 2.0, y),
-        ],
-        Stroke::new(1.5, text_color),
-    );
-    y += 0.75 + gap;
-
-    painter.galley(
-        Pos2::new(cx - date_galley.rect.width() / 2.0, y),
-        date_galley,
-        date_color,
-    );
+    let family = if have_font { FontFamily::Name(SEGOE_LIGHT_FAMILY.into()) }
+        else { FontFamily::Proportional };
+    let k = (rect.width()/250.).min(rect.height()/145.);
+    let start = rect.min + Vec2::new(22., 14.) * k;
+    for (fmt, size, offset, color) in [("%H:%M", 62., 0., 255), ("%A, %-d %B", 18., 80., 201)] {
+        let text = now.format(fmt).to_string();
+        let font = FontId::new((size*k).round().max(1.), family.clone());
+        painter.text(start + Vec2::Y*offset*k, egui::Align2::LEFT_TOP, text, font, Color32::from_gray(color));
+    }
 }
 
 #[cfg(test)]
@@ -1370,24 +1298,150 @@ mod tests {
         assert_eq!(off, Vec2::ZERO);
     }
 
-    /// `MainContentWidgetLayout.Apply` for the info strip: full
-    /// container width, 116.94/769 of the container height (min 80),
-    /// bottom edge pinned MainMenuHeight (160) above the container
-    /// bottom.
+    #[test]
+    fn home_dock_upgrades_old_centered_layout_once() {
+        let mut clock = ClockWidget::new(false, Some((Vec2::new(0.06,0.134), CLOCK_DEFAULT_SIZE, true)));
+        let mut disc = PlayerWidget::new(Some((Vec2::new(0.49974,0.49992),Vec2::new(904.,890.),true)));
+        let mut info = PlayerInfoWidget::new(Some((Vec2::new(0.5,0.81761),Vec2::new(2099.,210.52),false)));
+        let mut canvas = [2135.91,1454.39];
+        upgrade_home_layout(&mut clock, &mut disc, &mut info, canvas);
+        assert!(disc.anchor.is_none() && info.anchor.is_none() && !info.visible);
+        let frame = Rect::from_min_size(Pos2::ZERO,Vec2::new(1536.,1024.));
+        let content = frame.with_min_y(52.);
+        layout([&mut clock, &mut disc, &mut info], &mut canvas, frame, content, crate::DOCK_RESERVE, 1.);
+        let d = disc_layout(disc.rect);
+        assert!(d.center.y+d.ring_radius < info.rect.top());
+        assert!(info.rect.bottom() < frame.bottom()-crate::DOCK_RESERVE);
+        assert!((d.center.x-frame.center().x).abs() < 0.01);
+    }
+
+    #[test]
+    fn tonearm_tracks_grooves_and_parks_when_finished() {
+        use crate::audio::PlayerState::*;
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(900.));
+        let disc = disc_layout(rect);
+        let mut previous = 1.;
+        for second in 0..=180 {
+            let at = second as f64;
+            let angle = groove_angle(Playing, at, 180.);
+            assert_eq!(groove_angle(Paused, at, 180.), ARM_REST_DEG);
+            let arm = arm_layout(rect, angle);
+            let dir = (arm.headshell_end - arm.headshell_start).normalized();
+            let tip = arm.headshell_end + dir * arm.tube;
+            let radius = tip.distance(disc.center) / disc.ring_radius;
+            assert!(radius < previous && radius > 0.49);
+            assert!(point_on_arm(&arm, tip));
+            previous = radius;
+        }
+        assert!(previous < 0.54);
+        assert_eq!(groove_angle(Playing, 10., 0.), ARM_OUTER_DEG);
+        assert_eq!(groove_angle(Playing, 999., 180.), ARM_INNER_DEG);
+        assert_eq!(groove_angle(Finished, 180., 180.), ARM_REST_DEG);
+        assert_eq!(groove_angle(Stopped, 40., 180.), ARM_REST_DEG);
+    }
+
+    #[test]
+    fn tonearm_parks_on_pause_and_returns_to_the_playback_position() {
+        use crate::audio::PlayerState::{Paused, Playing};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(912., 596.));
+        let mut player = PlayerWidget::new(None);
+        player.reset(screen, screen, 1. / 2.3);
+        let mut settle = |state, position| {
+            for _ in 0..16 {
+                player.last_anim = Some(Instant::now() - Duration::from_millis(100));
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    player.ui(ui, screen, screen, false, true, 0., 1. / 2.3, None, position, 180., state);
+                });
+                out.textures_delta.clear();
+            }
+            player.arm_deg
+        };
+        let groove = settle(Playing, 90.);
+        assert!(groove > ARM_OUTER_DEG && groove < ARM_INNER_DEG);
+        assert_eq!(settle(Paused, 90.), ARM_REST_DEG);
+        assert_eq!(settle(Playing, 90.), groove);
+        assert_eq!(settle(Paused, 135.), ARM_REST_DEG);
+        assert_eq!(settle(Playing, 135.), groove_angle(Playing, 135., 180.));
+    }
+
+    #[test]
+    fn home_dock_turntable_paints_and_tonearm_tracks_the_hit_target() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(912.,596.));
+        let mut player = PlayerWidget::new(None);
+        player.reset(screen, screen, 1./2.3);
+        let mut out = ctx.run_ui(egui::RawInput {screen_rect: Some(screen), ..Default::default()}, |ui| {
+            player.ui(ui, screen, screen, false, true, 0., 1./2.3, None, 1., 30., crate::audio::PlayerState::Stopped);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m)
+            if m.texture_id == player.vinyl.as_ref().unwrap().id() && m.is_valid())));
+        let parked = arm_layout(player.rect, ARM_REST_DEG);
+        let continuous = out.shapes.iter().filter(|s| matches!(&s.shape,
+            egui::Shape::Path(path) if !path.closed && path.points.len() > 3
+                && path.points.first().unwrap().distance(parked.pivot) < parked.tube
+                && path.points.last().unwrap().distance(parked.headshell_start) < parked.tube
+        )).count();
+        assert!(continuous >= 5, "arm and highlights must span the elbow");
+        let d = disc_layout(player.rect);
+        for playing in [true, false] {
+            let arm = arm_layout(player.rect, if playing { ARM_OUTER_DEG } else { ARM_REST_DEG });
+            assert!(point_on_arm(&arm, arm.headshell_end));
+            assert_eq!(arm.headshell_end.distance(d.center) < d.ring_radius, playing);
+        }
+    }
+
+    #[test]
+    fn home_dock_info_controls_and_edit_mode() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1536., 972.));
+        let mut info = PlayerInfoWidget::new(None);
+        info.frame.reset(screen, screen, 1.);
+        let rect = info.rect;
+        let k = rect.height()/220.;
+        let mut bar = crate::waveform_bar::WaveformBar::new();
+        // The home waveform should use the gap above the control hit boxes.
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let _ = info.ui(ui, screen, screen, false, 0., 1.,
+                Some(("Track", "Artist", "Album")), 5., 60., true, &[0.5;64], None, true, &mut bar);
+        });
+        output.textures_delta.clear();
+        assert!(output.shapes.iter().any(|shape| {
+            let clip = shape.clip_rect;
+            clip.width() > 300.*k && clip.height() >= 44.*k
+                && clip.top() > rect.top() + 85.*k && clip.bottom() < rect.top() + 150.*k
+        }));
+        for edit in [false, true] {
+            for i in -1..=1 {
+                let pos = rect.center()+Vec2::new(i as f32 * 94.,71.)*k;
+                let mut hit = false;
+                for press in [None, Some(true), Some(false)] {
+                    let mut events = vec![egui::Event::PointerMoved(pos)];
+                    if let Some(pressed) = press {
+                        events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+                    }
+                    let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                        let (_, step, _, toggle) = info.ui(ui, screen, screen, edit, 0., 1.,
+                            Some(("Track", "Artist", "Album")), 5., 60., true, &[0.5;64], None, true, &mut bar);
+                        hit |= match i { -1 => step == crate::transport::Step::Prev,
+                            1 => step == crate::transport::Step::Next, _ => toggle };
+                    });
+                    frame.textures_delta.clear();
+                }
+                assert_eq!(hit, !edit);
+            }
+        }
+    }
+
     #[test]
     fn player_info_default_docks_above_menu() {
         let content = Rect::from_min_max(Pos2::new(0.0, 70.0), Pos2::new(1092.0, 769.0));
         let frame = Rect::from_min_size(Pos2::ZERO, Vec2::new(1092.0, 769.0));
         let r = player_info_default(content, frame, 1.0);
-        let ih = 699.0 * 116.94 / 769.0;
-        assert!((r.min.x - content.min.x).abs() < 0.01);
-        assert!((r.width() - 1092.0).abs() < 0.01);
-        assert!((r.max.y - (769.0 - 160.0)).abs() < 0.01);
-        assert!((r.height() - ih).abs() < 0.01);
-
-        // The 80px height floor kicks in on a tiny container.
-        let tiny = Rect::from_min_max(Pos2::ZERO, Pos2::new(300.0, 200.0));
-        let rt = player_info_default(tiny, tiny, 1.0);
-        assert!((rt.height() - 80.0).abs() < 0.01);
+        let disc = disc_layout(player_default(content, frame, 1.));
+        assert!(disc.center.y + disc.ring_radius < r.top());
+        assert!(r.bottom() < content.bottom() - content.height() * 0.13);
+        assert_eq!(r.center().x, disc.center.x);
     }
 }

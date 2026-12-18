@@ -34,6 +34,8 @@ const PRIMARY: [f32; 3] = [0.118, 0.812, 1.000];
 const SECONDARY: [f32; 3] = [0.431, 0.243, 1.000];
 const TERTIARY: [f32; 3] = [0.060, 0.090, 0.220];
 
+const DEFAULT_PALETTE: [[f32; 3]; 8] = [PRIMARY, SECONDARY, TERTIARY, PRIMARY, SECONDARY, SECONDARY, TERTIARY, TERTIARY];
+
 /// The shipped collection — `(name, source)`; the name is the .frag's
 /// file stem, matching `ShaderItem.Name` in the settings ComboBox.
 pub(crate) const EMBEDDED: &[(&str, &str)] = &[
@@ -571,7 +573,7 @@ impl Shadertoy {
             order,
             current: String::new(),
             smoothed: vec![0.0; SPEC_BINS],
-            palette: [PRIMARY, SECONDARY, TERTIARY, PRIMARY, SECONDARY, SECONDARY, TERTIARY, TERTIARY],
+            palette: DEFAULT_PALETTE,
             mouse: [0.0; 4],
             disc: [0.0; 4],
             blit_pipe,
@@ -769,7 +771,8 @@ impl Shadertoy {
     }
 
     /// A paint callback that draws the selected shader for this frame.
-    pub fn callback(&mut self, corner_radius: f32, fade: f32) -> ShadertoyCallback {
+    pub fn callback(&mut self, corner_radius: f32, fade: f32, song_tint: bool) -> ShadertoyCallback {
+        let palette = if song_tint { self.palette } else { DEFAULT_PALETTE };
         // The shader re-renders every frame — iFrame counts rendered
         // frames, iTime stays real elapsed.
         let render_now = true;
@@ -802,21 +805,21 @@ impl Shadertoy {
                 fade,
                 ch1_size: [self.cover_size[0] as f32, self.cover_size[1] as f32],
                 mouse: self.mouse,
-                primary: self.palette[0],
+                primary: palette[0],
                 corner: corner_radius,
-                secondary: self.palette[1],
+                secondary: palette[1],
                 _p1: 0.0,
-                tertiary: self.palette[2],
+                tertiary: palette[2],
                 _p2: 0.0,
-                grad0: self.palette[3],
+                grad0: palette[3],
                 _g0: 0.0,
-                grad1: self.palette[4],
+                grad1: palette[4],
                 _g1: 0.0,
-                grad2: self.palette[5],
+                grad2: palette[5],
                 _g2: 0.0,
-                grad3: self.palette[6],
+                grad3: palette[6],
                 _g3: 0.0,
-                grad4: self.palette[7],
+                grad4: palette[7],
                 _g4: 0.0,
                 disc: self.disc,
             },
@@ -1481,6 +1484,18 @@ mod tests {
     use super::*;
 
     const EMB: &str = "// shader v2\nfloat x = 1.0;\n";
+
+    #[test]
+    fn radial_spectrum_shader_compiles() {
+        let src = include_str!("../shaders/shadertoys/ElectricGalaxy.frag");
+        let body = process_shader(src.trim_start_matches('\u{feff}'));
+        let body = replace_ident(&body, "iChannel0", "sampler2D(_ch0_tex, _ch0_sam)");
+        let glsl = format!("{GLSL_PRELUDE}{body}\n{GLSL_MAIN}");
+        let module = naga::front::glsl::Frontend::default()
+            .parse(&naga::front::glsl::Options::from(naga::ShaderStage::Fragment), &glsl).unwrap();
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all()).validate(&module).unwrap();
+    }
 
     #[test]
     fn pristine_seed_tracks_embedded_updates() {

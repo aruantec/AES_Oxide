@@ -101,6 +101,10 @@ pub fn bios_choices() -> Vec<(String, String)> {
 }
 
 // Keep snapshots off read-only disc folders and distinguish duplicate filenames.
+pub(super) fn slot_path(game: &Path, n: u8) -> Option<PathBuf> {
+    Some(psx::state_path(&state_base(&root()?, game), n))
+}
+
 fn state_base(dir: &Path, game: &Path) -> PathBuf {
     let key = crc32fast::hash(game.as_os_str().as_encoded_bytes());
     dir.join("states").join(format!("{key:08x}"))
@@ -239,7 +243,7 @@ impl Session {
         self.shared.notice.lock().unwrap().take()
     }
     pub fn state_age(&self, n: u8) -> Option<Duration> {
-        std::fs::metadata(psx::state_path(&state_base(&root()?, &self.game), n))
+        std::fs::metadata(slot_path(&self.game, n)?)
             .and_then(|m| m.modified())
             .ok()
             .map(|t| t.elapsed().unwrap_or_default())

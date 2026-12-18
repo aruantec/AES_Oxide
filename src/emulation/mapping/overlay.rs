@@ -33,6 +33,103 @@ const PS_NAMES: [&str; 18] = [
     "Right Stick",
 ];
 
+pub(crate) fn ice_surface(p: &Painter, area: Rect, opacity: u8) {
+    // Limit even white gameplay to a faint silhouette. Broad washes
+    // soften the surface without sampling or copying the game texture.
+    p.rect_filled(area, 0., C::from_rgba_unmultiplied(11, 21, 33, opacity));
+    for (center, tint) in [
+        (area.left_top(), C::from_rgba_unmultiplied(152, 206, 236, 43)),
+        (area.right_bottom(), C::from_rgba_unmultiplied(113, 182, 232, 34)),
+    ] {
+        glow(p, center, area.size() * 0.86, tint);
+    }
+}
+
+pub(crate) fn ice_controls(ui: &mut Ui, radius: f32) {
+    let tint = crate::song_tint(ui.ctx());
+    let visuals = ui.visuals_mut();
+    visuals.override_text_color = Some(TXT);
+    visuals.widgets.inactive.weak_bg_fill = C::from_rgb(13, 19, 25);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1., BORDER);
+    visuals.widgets.inactive.corner_radius = radius.into();
+    visuals.widgets.hovered.weak_bg_fill = C::from_rgb(39, 59, 76);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1., tint.unwrap_or(ICE));
+    visuals.selection.bg_fill = tint.map_or(C::from_rgb(40, 84, 116), |c| C::from_gray(24).lerp_to_gamma(c, 0.35));
+}
+
+pub(crate) fn settings_controls(ui: &mut Ui, radius: f32) {
+    let accent = ui.visuals().selection.stroke.color;
+    let v = ui.visuals_mut();
+    v.widgets.inactive.weak_bg_fill = C::from_gray(21);
+    v.widgets.inactive.bg_stroke = Stroke::new(1., C::from_gray(76));
+    v.widgets.inactive.corner_radius = radius.into();
+    v.widgets.hovered.weak_bg_fill = C::from_gray(32).lerp_to_gamma(accent, 0.1);
+    v.widgets.hovered.bg_stroke = Stroke::new(1., accent);
+    v.selection.bg_fill = C::from_gray(30).lerp_to_gamma(accent, 0.25);
+    v.popup_shadow.color = C::from_black_alpha(115);
+    v.window_fill = C::from_gray(22);
+}
+
+/// Full-size field for controller mapping and metadata editing.
+pub(crate) fn ice_combo(ui: &mut Ui, r: Rect, k: f32, id: &str, current: &str,
+    items: impl FnOnce(&mut Ui)) -> egui::Response {
+    combo_field(ui, r, k, id, current, false, items)
+}
+
+/// Fit the same control to the smaller fixed rows in the global settings tabs.
+pub(crate) fn settings_combo(ui: &mut Ui, r: Rect, s: f32, id: &str, current: &str,
+    items: impl FnOnce(&mut Ui)) -> egui::Response {
+    combo_field(ui, r, s, id, current, true, items)
+}
+
+fn combo_field(ui: &mut Ui, r: Rect, k: f32, id: &str, current: &str, compact: bool,
+    items: impl FnOnce(&mut Ui)) -> egui::Response {
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id)
+            .max_rect(r)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    row.style_mut().override_font_id = Some(FontId::proportional((19. * k).max(10.)));
+    row.spacing_mut().interact_size.y = r.height();
+    row.spacing_mut().button_padding = vec2(13., 4.) * k;
+    row.spacing_mut().icon_width = 18. * k;
+    row.spacing_mut().combo_width = r.width();
+    let mut height = (340. * k).max(140.);
+    let compact_font = FontId::proportional((r.height() - 12. * k).min(18. * k));
+    if compact {
+        row.style_mut().override_font_id = Some(compact_font.clone());
+        row.spacing_mut().button_padding = vec2(8., 1.) * k;
+        row.spacing_mut().icon_width = 14. * k;
+        row.spacing_mut().icon_spacing = 4. * k;
+        let screen = ui.ctx().content_rect();
+        let room = (r.top() - screen.top()).max(screen.bottom() - r.bottom());
+        height = (6. * r.height()).min((room - 24.).max(r.height()));
+    }
+    if compact {
+        settings_controls(&mut row, 7. * k);
+    } else {
+        ice_controls(&mut row, 11. * k);
+    }
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(current)
+        .truncate()
+        .width(r.width())
+        .height(height)
+        .show_ui(&mut row, |ui| {
+            if compact {
+                ui.style_mut().override_font_id = Some(compact_font);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                ui.spacing_mut().button_padding = vec2(5., 1.) * k;
+                ui.spacing_mut().interact_size.y = r.height();
+                ui.spacing_mut().item_spacing.y = 0.;
+            } else {
+                ui.spacing_mut().interact_size.y = (34. * k).max(21.);
+            }
+            items(ui);
+        }).response
+}
+
 pub(crate) struct Editor {
     pub open: bool,
     pub resume: bool,
@@ -106,7 +203,7 @@ impl Canvas {
         );
         let hover = enabled && response.hovered();
         let fill = if primary && enabled {
-            if hover { TXT } else { ICE }
+            if hover { TXT } else { crate::song_tint(ui.ctx()).unwrap_or(ICE) }
         } else if hover {
             C::from_rgb(47, 65, 80)
         } else {
@@ -116,7 +213,7 @@ impl Canvas {
             r,
             12.,
             fill,
-            if hover || primary && enabled { ICE } else { BORDER },
+            if hover || primary && enabled { crate::song_tint(ui.ctx()).unwrap_or(ICE) } else { BORDER },
         );
         let ink = if !enabled {
             C::from_gray(115)
@@ -141,34 +238,7 @@ impl Canvas {
         }
     }
     fn combo(&self, ui: &mut Ui, r: Rect, id: &str, current: &str, items: impl FnOnce(&mut Ui)) {
-        let mut row = ui.new_child(
-            UiBuilder::new()
-                .id_salt(id)
-                .max_rect(r)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        row.style_mut().override_font_id = Some(FontId::proportional((19. * self.k).max(10.)));
-        row.spacing_mut().interact_size.y = r.height();
-        row.spacing_mut().button_padding = vec2(13., 4.) * self.k;
-        row.spacing_mut().icon_width = 18. * self.k;
-        row.spacing_mut().combo_width = r.width();
-        let visuals = row.visuals_mut();
-        visuals.override_text_color = Some(TXT);
-        visuals.widgets.inactive.weak_bg_fill = C::from_rgb(13, 19, 25);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1., BORDER);
-        visuals.widgets.inactive.corner_radius = (11. * self.k).into();
-        visuals.widgets.hovered.weak_bg_fill = C::from_rgb(39, 59, 76);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1., ICE);
-        visuals.selection.bg_fill = C::from_rgb(40, 84, 116);
-        egui::ComboBox::from_id_salt(id)
-            .selected_text(current)
-            .truncate()
-            .width(r.width())
-            .height((340. * self.k).max(140.))
-            .show_ui(&mut row, |ui| {
-                ui.spacing_mut().interact_size.y = (34. * self.k).max(21.);
-                items(ui);
-            });
+        ice_combo(ui, r, self.k, id, current, items);
     }
     fn platform_icon(&self, ui: &Ui, ps: bool, active: bool) -> bool {
         let r = self.rect(if ps { 451. } else { 375. }, 7., 66., 62.);
@@ -182,7 +252,7 @@ impl Canvas {
         let ink = if active {
             TXT
         } else if hit.hovered() || hit.has_focus() {
-            ICE
+            crate::song_tint(ui.ctx()).unwrap_or(ICE)
         } else {
             C::from_rgb(123, 143, 161)
         };
@@ -193,10 +263,10 @@ impl Canvas {
                 p,
                 r.center(),
                 vec2(36., 32.) * k,
-                C::from_rgba_unmultiplied(91, 177, 243, 92),
+                crate::song_tint(ui.ctx()).unwrap_or(C::from_rgb(91, 177, 243)).gamma_multiply(92. / 255.),
             );
-            p.line_segment([at(-14., 29.), at(14., 29.)], Stroke::new(2. * k, ICE));
-            glow(p, at(0., 29.), vec2(26., 5.) * k, ICE.gamma_multiply(0.58));
+            p.line_segment([at(-14., 29.), at(14., 29.)], Stroke::new(2. * k, crate::song_tint(ui.ctx()).unwrap_or(ICE)));
+            glow(p, at(0., 29.), vec2(26., 5.) * k, crate::song_tint(ui.ctx()).unwrap_or(ICE).gamma_multiply(0.58));
         }
         if ps {
             // Upright P and the split, foreshortened S underneath.
@@ -378,11 +448,11 @@ impl Editor {
                     r,
                     10.,
                     if active {
-                        C::from_rgb(47, 74, 96)
+                        crate::song_tint(ui.ctx()).map_or(C::from_rgb(47, 74, 96), |c| C::from_gray(24).lerp_to_gamma(c, 0.3))
                     } else {
                         C::from_rgb(27, 38, 49)
                     },
-                    if active { ICE } else { BORDER },
+                    if active { crate::song_tint(ui.ctx()).unwrap_or(ICE) } else { BORDER },
                 );
             }
             let pos = r.left_center();
@@ -737,7 +807,7 @@ impl Editor {
             ps: bank.playstation,
             k,
         };
-        c.p.rect_filled(area, 0., C::from_rgba_unmultiplied(7, 13, 20, 208));
+        ice_surface(&c.p, area, 244);
         let header = Rect::from_min_size(area.min, vec2(area.width(), 76. * k));
         c.p.rect_filled(header, 0., C::from_black_alpha(56));
         glow(
@@ -795,6 +865,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_combo_fits_row_and_bounds_long_lists() {
+        for (width, height, scale) in [(110., 30., 1.), (210., 26., 0.6), (250., 30., 1.5)] {
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(egui::pos2(32., 48.), vec2(width, height) * scale);
+            let pos = rect.center();
+            let label = "A very long shader or emulator name ".repeat(5);
+            let mut opened = false;
+            for press in [None, Some(true), Some(false), None, None] {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if let Some(pressed) = press {
+                    events.push(egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                    });
+                }
+                let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let response = settings_combo(ui, rect, scale, "size-test", &label, |ui| {
+                        opened = true;
+                        assert!(ui.clip_rect().height() <= rect.height() * 6. + 10.);
+                        for _ in 0..40 {
+                            let item = ui.selectable_label(false, &label);
+                            assert!(item.rect.width() <= rect.width() + 1.);
+                            assert!(item.rect.height() <= rect.height() + 1., "item {:?} field {:?}", item.rect, rect);
+                        }
+                    });
+                    assert!((response.rect.width() - rect.width()).abs() < 1.);
+                    assert!((response.rect.height() - rect.height()).abs() < 1.);
+                });
+                out.textures_delta.clear();
+            }
+            assert!(opened);
+        }
+    }
+
+    #[test]
     fn overlay_covers_offset_viewport_with_one_square_translucent_backdrop() {
         let ctx = egui::Context::default();
         for size in [vec2(1510., 832.), vec2(1100., 430.)] {
@@ -836,7 +940,9 @@ mod tests {
             let bg = panels[0];
             assert_eq!(bg.rect, area);
             assert_eq!(bg.corner_radius, egui::CornerRadius::ZERO);
-            assert!((180..=225).contains(&bg.fill.a()));
+            // Preserve a hint of gameplay while limiting bright backgrounds.
+            assert!((240..255).contains(&bg.fill.a()));
+            assert!(bg.fill.b() > bg.fill.g() && bg.fill.g() > bg.fill.r());
         }
     }
 

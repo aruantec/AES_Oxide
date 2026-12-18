@@ -91,17 +91,46 @@ pub enum Step {
 }
 
 #[derive(Default)]
+struct EqualizerMotion {
+    position: f32,
+    velocity: f32,
+    frame: Option<u64>,
+}
+
+impl EqualizerMotion {
+    fn advance(&mut self, frame: u64, dt: f32, target: f32) -> f32 {
+        // Layout can run multiple times before a single frame is presented.
+        if self.frame != Some(frame) {
+            self.frame = Some(frame);
+            // Exact critically damped spring. Keep velocity on reversal and
+            // let a stalled frame extend the reveal instead of skipping ahead.
+            let dt = dt.clamp(0., 0.025);
+            let rate = 22.;
+            let decay = (-rate * dt).exp();
+            let offset = self.position - target;
+            let step = (self.velocity + rate * offset) * dt;
+            self.position = target + (offset + step) * decay;
+            self.velocity = (self.velocity - rate * step) * decay;
+            if (self.position - target).abs() < 0.0005 && self.velocity.abs() < 0.01 {
+                self.position = target;
+                self.velocity = 0.;
+            }
+        }
+        self.position
+    }
+}
+
+#[derive(Default)]
 pub struct Transport {
     pub album_list_open: bool,
-    /// Where the band's search magnifier sits — the album-filter pill
-    /// (drawn by the caller) anchors its collapsed icon here. It's a
-    /// bigger expanding search box, not a button.
-    pub search_icon: Pos2,
+    /// Consumed by the music view after a tag click.
+    pub edit_track: bool,
     pub repeat: RepeatMode,
-    /// 0 carousel, 1 vertical grid, 2 horizontal grid — Lacrima's
+    /// 0 carousel, 1 vertical grid, 2 horizontal grid, 3 list — Lacrima's
     /// CoverLayoutMode toggle.
     pub cover_layout: u8,
     pub equalizer_open: bool,
+    eq_motion: EqualizerMotion,
     /// Press-down instants driving the deflate/inflate bounce, per id.
     bounce: HashMap<egui::Id, Instant>,
     /// Whether each button was down last frame (press-edge detect).
@@ -159,6 +188,15 @@ pub struct Transport {
 }
 
 impl Transport {
+    pub fn equalizer_reveal(&mut self, ctx: &egui::Context) -> f32 {
+        let target = if self.equalizer_open { 1. } else { 0. };
+        let t = self.eq_motion.advance(ctx.cumulative_frame_nr(), ctx.input(|i| i.stable_dt), target);
+        if t != target || self.eq_motion.velocity != 0. {
+            ctx.request_repaint();
+        }
+        t
+    }
+
     pub fn new() -> Self {
         Self {
             album_list_open: true,
@@ -277,31 +315,6 @@ impl Transport {
         };
 
         // --- Left: album-list toggle (Margin 50,0,0,0) ----------------
-        let left = Rect::from_center_size(
-            Pos2::new(rect.min.x + SIDE_MARGIN * s + BTN * 0.5 * s, cy),
-            Vec2::splat(BTN * s),
-        );
-        let r = hit(left, "t-list", "Album List");
-        if r.clicked() {
-            self.album_list_open = !self.album_list_open;
-        }
-        hover_cursor(ui, &r);
-        let ic = scaled(left, self.press_scale(ui, &r));
-        icon_album_list(ui.painter(), ic, self.album_list_open, alpha);
-
-        // Search slot to its right (same left StackPanel, Spacing=50) —
-        // not a button: the album-filter pill lives here, expanding
-        // rightward on hover. The caller draws it at `search_icon`.
-        let search = Rect::from_center_size(
-            Pos2::new(left.max.x + RIGHT_SPACING * s + BTN * 0.5 * s, cy),
-            Vec2::splat(BTN * s),
-        );
-        // Nudge down a couple px: the toggle's glyph mass (top bar +
-        // square) centers slightly below the slot center, and the
-        // magnifier reads high beside it otherwise.
-        self.search_icon = Pos2::new(search.center().x, cy + 1.5 * s);
-
-        // --- Center: stop / prev / play / next / repeat ---------------
         let widths = [BTN, BTN, PLAY_BTN, BTN, BTN];
         let total = widths.iter().sum::<f32>() * s + CENTER_SPACING * s * 4.0;
         let mut x = rect.center().x - total * 0.5;
@@ -398,21 +411,20 @@ impl Transport {
             Vec2::splat(BTN * s),
         );
 
-        let r = hit(layout, "t-layout", "Cover Layout");
-        if r.clicked() {
-            self.cover_layout = (self.cover_layout + 1) % 3;
-        }
+        let r = hit(layout, "t-tag", "Edit track metadata");
+        self.edit_track = r.clicked();
         hover_cursor(ui, &r);
-        let ic = scaled(layout, self.press_scale(ui, &r));
-        icon_layout(ui.painter(), ic, self.cover_layout, alpha);
+        let icon = toolbar_glyph(scaled(layout, self.press_scale(ui, &r)), s);
+        icon_tag(ui.painter(), icon, alpha);
 
         let r = hit(eq, "t-eq", "Equalizer");
         if r.clicked() {
             self.equalizer_open = !self.equalizer_open;
+            ui.ctx().request_repaint();
         }
         hover_cursor(ui, &r);
         let ic = scaled(eq, self.press_scale(ui, &r));
-        icon_eq(ui.painter(), ic, self.equalizer_open, alpha);
+        icon_eq(ui.painter(), toolbar_glyph(ic, s), self.equalizer_open, alpha);
 
         self.volume(ui, vol_rect, player, alpha, interactive, accent, s, "t-vol");
         step
@@ -696,6 +708,7 @@ impl Transport {
         interactive: bool,
         s: f32,
         search_text: &mut String,
+        shelves: &mut crate::shelves::Shelves,
     ) {
         let cy = rect.center().y;
         // `ui` is passed per-call — capturing it here would hold the
@@ -718,7 +731,8 @@ impl Transport {
         // the kebab (same C_PAD inset); the filter field right-aligns
         // at the same margin — the album-list toggle lives on the
         // compact strip itself.
-        let sp = RIGHT_SPACING * s;
+        let s = s.min(rect.width() / (2. * C_PAD + 6. * (BTN + 10.) + 50.));
+        let sp = (RIGHT_SPACING * s).min((rect.width() - (2. * C_PAD + 6. * BTN + 50.) * s) / 6.);
         let mut x = rect.min.x + C_PAD * s;
         let btn_at = |x: &mut f32| {
             let r = Rect::from_center_size(
@@ -730,6 +744,10 @@ impl Transport {
         };
         let stop = btn_at(&mut x);
         let repeat = btn_at(&mut x);
+        let centers = [btn_at(&mut x).center(), btn_at(&mut x).center()];
+        if interactive {
+            shelves.buttons(ui, centers, alpha, true, s);
+        }
         let layout = btn_at(&mut x);
         let eq = btn_at(&mut x);
         // Album filter pill — a right-docked magnifier circle that
@@ -880,7 +898,7 @@ impl Transport {
 
         let r = hit(ui, layout, "t-olayout", "Cover Layout");
         if r.clicked() {
-            self.cover_layout = (self.cover_layout + 1) % 3;
+            self.cover_layout = (self.cover_layout + 1) % 4;
         }
         hover_cursor(ui, &r);
         let ic = scaled(layout, self.press_scale(ui, &r));
@@ -889,6 +907,7 @@ impl Transport {
         let r = hit(ui, eq, "t-oeq", "Equalizer");
         if r.clicked() {
             self.equalizer_open = !self.equalizer_open;
+            ui.ctx().request_repaint();
         }
         hover_cursor(ui, &r);
         let ic = scaled(eq, self.press_scale(ui, &r));
@@ -1245,7 +1264,7 @@ fn cubic(rect: Rect, canvas: f32, p0: (f32, f32), c1: (f32, f32), c2: (f32, f32)
 /// Rounded top bar + outlined rounded square; lit when the list is open.
 /// Shared with the Emulation view's section-list toggle.
 pub(crate) fn icon_album_list(painter: &egui::Painter, rect: Rect, open: bool, alpha: f32) {
-    let c = (if open { LIT } else { DIM }).gamma_multiply(alpha);
+    let c = (if open { crate::song_tint(painter.ctx()).unwrap_or(LIT) } else { DIM }).gamma_multiply(alpha);
     let k = rect.height() / 100.0;
     painter.rect_filled(
         cv_rect(rect, 100.0, 18.0, 15.0, 64.0, 8.0),
@@ -1379,7 +1398,7 @@ pub(crate) fn icon_repeat(
     mode: RepeatMode,
     alpha: f32,
 ) {
-    let c = (if mode == RepeatMode::Off { DIM } else { LIT }).gamma_multiply(alpha);
+    let c = (if mode == RepeatMode::Off { DIM } else { crate::song_tint(painter.ctx()).unwrap_or(LIT) }).gamma_multiply(alpha);
     let canvas = 120.0;
     let stroke = Stroke::new(11.0 * rect.height() / canvas, c);
     // Top arrow: (15,65)->(15,45) elbow->(105,30), head at (105,30).
@@ -1422,10 +1441,25 @@ pub(crate) fn icon_repeat(
 
 /// Cover-layout toggle: carousel / vertical grid / horizontal grid.
 /// Shared with the Emulation view's band (same global CoverLayoutMode).
+pub(crate) fn icon_tag(p: &egui::Painter, rect: Rect, alpha: f32) {
+    let c = WHITE.gamma_multiply(alpha);
+    let line = Stroke::new(rect.width() * 0.065, c);
+    let at = |x, y| cv(rect, 100., x, y);
+    p.add(Shape::closed_line(vec![at(6., 53.), at(51., 8.), at(92., 8.),
+        at(92., 49.), at(47., 94.)], line));
+    p.circle_stroke(at(71., 29.), rect.width() * 0.075, line);
+}
+
 pub(crate) fn icon_layout(painter: &egui::Painter, rect: Rect, mode: u8, alpha: f32) {
     let k = rect.height() / 100.0;
     let c = WHITE.gamma_multiply(alpha);
     match mode {
+        3 => {
+            for y in [22., 50., 78.] {
+                painter.circle_filled(cv(rect, 100., 12., y), 4. * k, c);
+                painter.line_segment([cv(rect, 100., 26., y), cv(rect, 100., 92., y)], Stroke::new(5. * k, c));
+            }
+        }
         0 => {
             for x in [1.0, 6.0, 90.0, 95.0] {
                 painter.rect_filled(
@@ -1468,7 +1502,7 @@ pub(crate) fn icon_layout(painter: &egui::Painter, rect: Rect, mode: u8, alpha: 
 /// a trapezoid mouth narrowing into a short stem. Lit while the
 /// drawer is open or a filter is active.
 pub(crate) fn icon_filter(painter: &egui::Painter, rect: Rect, lit: bool, alpha: f32) {
-    let c = (if lit { LIT } else { DIM }).gamma_multiply(alpha);
+    let c = (if lit { crate::song_tint(painter.ctx()).unwrap_or(LIT) } else { DIM }).gamma_multiply(alpha);
     painter.add(Shape::convex_polygon(
         vec![
             cv(rect, 100.0, 14.0, 14.0),
@@ -1486,31 +1520,64 @@ pub(crate) fn icon_filter(painter: &egui::Painter, rect: Rect, lit: bool, alpha:
     );
 }
 
-/// Emulator-viewport toggle (Lacrima's ToggleEmulatorViewport):
-/// a swap glyph — two counter-pointing horizontal arrows (game ⇄
-/// list). Lit while the emulator presentation covers the item list,
-/// dim when the user switched back.
+/// Shared icon hit area and label position for Albums, Systems and Platforms.
+pub(crate) fn shelf_heading(left: f32, cy: f32, scale: f32) -> (Rect, Pos2) {
+    let button = Rect::from_center_size(Pos2::new(left + 54. * scale, cy), Vec2::splat(60. * scale));
+    (button, Pos2::new(button.right() + 10. * scale, cy))
+}
+
+pub(crate) fn toolbar_glyph(button: Rect, scale: f32) -> Rect {
+    Rect::from_center_size(button.center(), Vec2::splat(38.0 * scale))
+}
+
+/// Keep the original swap arrows for the Mini Player.
 pub(crate) fn icon_viewport(painter: &egui::Painter, rect: Rect, shown: bool, alpha: f32) {
-    let c = (if shown { LIT } else { DIM }).gamma_multiply(alpha);
-    let stroke = Stroke::new(7.5 * rect.height() / 100.0, c);
+    let c = (if shown { crate::song_tint(painter.ctx()).unwrap_or(LIT) } else { DIM }).gamma_multiply(alpha);
+    let stroke = Stroke::new(6.0 * rect.height() / 100.0, c);
     let cpt = |x: f32, y: f32| cv(rect, 100.0, x, y);
     // Top arrow pointing right.
-    painter.add(Shape::line(vec![cpt(20.0, 34.0), cpt(74.0, 34.0)], stroke));
+    painter.add(Shape::line(vec![cpt(13.0, 34.0), cpt(84.0, 34.0)], stroke));
     painter.add(Shape::line(
-        vec![cpt(60.0, 20.0), cpt(74.0, 34.0), cpt(60.0, 48.0)],
+        vec![cpt(68.0, 18.0), cpt(84.0, 34.0), cpt(68.0, 50.0)],
         stroke,
     ));
     // Bottom arrow pointing left.
-    painter.add(Shape::line(vec![cpt(80.0, 66.0), cpt(26.0, 66.0)], stroke));
+    painter.add(Shape::line(vec![cpt(87.0, 66.0), cpt(16.0, 66.0)], stroke));
     painter.add(Shape::line(
-        vec![cpt(40.0, 80.0), cpt(26.0, 66.0), cpt(40.0, 52.0)],
+        vec![cpt(32.0, 82.0), cpt(16.0, 66.0), cpt(32.0, 50.0)],
         stroke,
     ));
 }
 
+fn game_toolbar_stroke(painter: &egui::Painter, rect: Rect, active: bool, alpha: f32) -> Stroke {
+    let color = if active { crate::carousel::oxide::highlight(painter.ctx()) } else { Color32::from_rgb(192, 204, 216) };
+    Stroke::new(1.65 * rect.height() / 24., color.gamma_multiply(alpha))
+}
+
+/// Overlapping windows for switching between the game and its library.
+pub(crate) fn icon_game_view(painter: &egui::Painter, rect: Rect, shown: bool, alpha: f32) {
+    let stroke = game_toolbar_stroke(painter, rect, shown, alpha);
+    let at = |x, y| cv(rect, 24., x, y);
+    let radius = rect.height() * 3. / 24.;
+    // Trace only the exposed back edges so both windows stay transparent.
+    let mut back = vec![at(7., 16.)];
+    for (corner, start) in [(at(5., 13.), 1.), (at(5., 6.), 2.), (at(14., 6.), 3.)] {
+        for step in 0..=6 {
+            let angle = (start + step as f32 / 6.) * std::f32::consts::FRAC_PI_2;
+            back.push(corner + Vec2::angled(angle) * radius);
+        }
+    }
+    back.push(at(17., 8.));
+    painter.add(Shape::line(back, stroke));
+    painter.rect_stroke(
+        Rect::from_min_max(at(7., 8.), at(22., 21.)),
+        radius, stroke, egui::StrokeKind::Middle,
+    );
+}
+
 /// Face buttons for the controller mapping overlay.
 pub(crate) fn icon_mapping(painter: &egui::Painter, rect: Rect, open: bool, alpha: f32) {
-    let c = (if open { LIT } else { DIM }).gamma_multiply(alpha);
+    let c = (if open { crate::song_tint(painter.ctx()).unwrap_or(LIT) } else { DIM }).gamma_multiply(alpha);
     let k = rect.height() / 100.0;
     for (x, y) in [(50., 23.), (23., 50.), (50., 77.)] {
         painter.circle_stroke(cv(rect, 100., x, y), 11. * k, Stroke::new(6. * k, c));
@@ -1518,19 +1585,17 @@ pub(crate) fn icon_mapping(painter: &egui::Painter, rect: Rect, open: bool, alph
     painter.circle_filled(cv(rect, 100., 77., 50.), 14. * k, c);
 }
 
-/// Capture-settings glyph (Lacrima's ToggleRenderOptions button):
-/// two horizontal slider tracks with filled knob dots at different
-/// positions. Lit while the render-options panel is open.
+/// Three horizontal tracks with hollow adjustment rings.
 pub(crate) fn icon_sliders(painter: &egui::Painter, rect: Rect, open: bool, alpha: f32) {
-    let c = (if open { LIT } else { DIM }).gamma_multiply(alpha);
-    let k = rect.height() / 100.0;
-    let stroke = Stroke::new(6.0 * k, c);
-    for (y, kx) in [(33.0, 34.0), (67.0, 66.0)] {
-        painter.add(Shape::line(
-            vec![cv(rect, 100.0, 14.0, y), cv(rect, 100.0, 86.0, y)],
-            stroke,
-        ));
-        painter.circle_filled(cv(rect, 100.0, kx, y), 11.0 * k, c);
+    sliders_with_stroke(painter, rect, game_toolbar_stroke(painter, rect, open, alpha));
+}
+
+pub(crate) fn sliders_with_stroke(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
+    let at = |x, y| cv(rect, 24., x, y);
+    for (y, x) in [(5., 8.5), (12., 15.5), (19., 10.5)] {
+        painter.line_segment([at(2., y), at(x - 2.35, y)], stroke);
+        painter.line_segment([at(x + 2.35, y), at(22., y)], stroke);
+        painter.circle_stroke(at(x, y), rect.height() * 2.35 / 24., stroke);
     }
 }
 
@@ -1539,7 +1604,7 @@ pub(crate) fn icon_sliders(painter: &egui::Painter, rect: Rect, open: bool, alph
 pub(crate) fn icon_power(painter: &egui::Painter, rect: Rect, alpha: f32) {
     let c = WHITE.gamma_multiply(alpha);
     let k = rect.height() / 100.0;
-    let stroke = Stroke::new(9.0 * k, c);
+    let stroke = Stroke::new(6.0 * k, c);
     painter.line_segment(
         [cv(rect, 100.0, 50.0, 12.0), cv(rect, 100.0, 50.0, 45.0)],
         stroke,
@@ -1637,7 +1702,7 @@ pub(crate) fn icon_update(painter: &egui::Painter, rect: Rect, alpha: f32) {
 /// pointer-cursor arrow, lit while clicks/keys forward into the
 /// captured emulator window.
 pub(crate) fn icon_pointer(painter: &egui::Painter, rect: Rect, on: bool, alpha: f32) {
-    let c = (if on { LIT } else { DIM }).gamma_multiply(alpha);
+    let c = (if on { crate::song_tint(painter.ctx()).unwrap_or(LIT) } else { DIM }).gamma_multiply(alpha);
     let k = rect.height() / 100.0;
     // Cursor silhouette: tip at top-left, notched tail — the Win32
     // arrow shape scaled to the 100px box.
@@ -1657,37 +1722,13 @@ pub(crate) fn icon_pointer(painter: &egui::Painter, rect: Rect, on: bool, alpha:
     ));
 }
 
-/// Equalizer: rounded frame with a divider, 4 vertical slider slots
-/// with chunky knobs. Lit while the EQ drawer is open.
+/// Three staggered faders, highlighted while the drawer is open.
 fn icon_eq(painter: &egui::Painter, rect: Rect, open: bool, alpha: f32) {
-    let k = rect.height() / 100.0;
-    let c = (if open { LIT } else { WHITE }).gamma_multiply(alpha);
-    painter.rect_stroke(
-        cv_rect(rect, 100.0, 6.0, 12.0, 88.0, 76.0),
-        CornerRadius::same((9.0 * k) as u8),
-        Stroke::new(7.5 * k, c),
-        StrokeKind::Inside,
-    );
-    painter.line_segment(
-        [cv(rect, 100.0, 6.0, 71.0), cv(rect, 100.0, 94.0, 71.0)],
-        Stroke::new(7.5 * k, c),
-    );
-    let slots = [
-        (24.0, 38.0, 14.0),
-        (41.0, 22.0, 18.0),
-        (58.0, 42.0, 12.0),
-        (75.0, 18.0, 24.0),
-    ];
-    for (x, ky, kh) in slots {
-        painter.line_segment(
-            [cv(rect, 100.0, x, 25.0), cv(rect, 100.0, x, 58.0)],
-            Stroke::new(4.5 * k, c),
-        );
-        painter.rect_filled(
-            cv_rect(rect, 100.0, x - 5.0, ky, 10.0, kh),
-            CornerRadius::same((2.0 * k) as u8),
-            c,
-        );
+    let c = (if open { crate::carousel::oxide::highlight(painter.ctx()) } else { WHITE }).gamma_multiply(alpha);
+    let k = rect.width() / 100.;
+    for (x, y) in [(16., 34.), (50., 70.), (84., 46.)] {
+        painter.line_segment([cv(rect, 100., x, 4.), cv(rect, 100., x, 96.)], Stroke::new(5. * k, c));
+        painter.circle_filled(cv(rect, 100., x, y), 10. * k, c);
     }
 }
 
@@ -1700,6 +1741,39 @@ fn compact_needed(width: f32, s: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equalizer_motion_is_smooth_across_stalls_and_extra_layout_passes() {
+        let mut motion = EqualizerMotion::default();
+        for (start, target) in [(0, 1.), (40, 0.)] {
+            for frame in start..start + 40 {
+                let before = motion.position;
+                let dt = if frame == start + 2 { 0.15 } else { 1. / 60. };
+                let t = motion.advance(frame, dt, target);
+                assert_eq!(motion.advance(frame, dt, target), t);
+                assert!((target - t).abs() <= (target - before).abs());
+                assert!((t - before).abs() < 0.21);
+            }
+            assert_eq!(motion.position, target);
+            assert_eq!(motion.velocity, 0.);
+        }
+    }
+
+    #[test]
+    fn equalizer_motion_can_reverse_mid_reveal() {
+        let mut motion = EqualizerMotion::default();
+        for frame in 0..6 {
+            motion.advance(frame, 1. / 60., 1.);
+        }
+        let before = motion.position;
+        assert!(before > 0. && before < 1.);
+        let next = motion.advance(6, 1. / 60., 0.);
+        assert!((next - before).abs() < 0.1);
+        for frame in 7..90 {
+            assert!((0.0..=1.0).contains(&motion.advance(frame, 1. / 120., 0.)));
+        }
+        assert_eq!(motion.position, 0.);
+    }
 
     #[test]
     fn compact_only_below_cluster_span() {

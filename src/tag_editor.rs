@@ -1,8 +1,6 @@
-//! Tag editor overlay — a port of AES_Lacrima's `MetadataOverlay.axaml`.
-//!
-//! Full-content overlay: 90% black scrim, "Metadata Editor" header, a
-//! two-column panel (Details fields on the left, embedded-image cards on
-//! the right) and a footer with a status line + Save/Close buttons.
+//! Music metadata and artwork editor with a compact single-column fallback.
+
+mod desktop;
 
 use eframe::egui::{self, CornerRadius, Margin, Rect, Stroke, UiBuilder};
 use lofty::config::WriteOptions;
@@ -13,6 +11,8 @@ use lofty::probe::Probe;
 use std::path::{Path, PathBuf};
 
 // Palette lifted from MetadataOverlay.axaml.
+const EDITOR_ACCENT: egui::Color32 = egui::Color32::from_rgb(125, 172, 201);
+const SAVE_FILL: egui::Color32 = egui::Color32::from_rgb(42, 77, 102);
 const SUBTEXT: egui::Color32 = egui::Color32::from_rgb(0xD8, 0xD8, 0xD8);
 const FAINT: egui::Color32 = egui::Color32::from_rgb(0xB0, 0xB0, 0xB0);
 const PANEL_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(0x1A, 0x1A, 0x1A, 0x1A); // #1AFFFFFF
@@ -21,12 +21,12 @@ const BOX_BG: egui::Color32 = egui::Color32::from_black_alpha(0x14); // #1400000
 const BOX_LINE: egui::Color32 = egui::Color32::from_rgba_premultiplied(0x33, 0x33, 0x33, 0x33); // #33FFFFFF
 const GREEN: egui::Color32 = egui::Color32::from_rgb(0x8F, 0xE3, 0xA1); // "Active cover"
 const TEXT: egui::Color32 = egui::Color32::from_gray(0xF0);
-const TEXTBOX_BG: egui::Color32 = egui::Color32::from_gray(0x10);
-const TEXTBOX_LINE: egui::Color32 = egui::Color32::from_gray(0x6A);
-const TEXTBOX_FOCUS: egui::Color32 = egui::Color32::from_gray(0xC8);
-const BUTTON_BG: egui::Color32 = egui::Color32::from_gray(0x3C);
-const BUTTON_HOVER: egui::Color32 = egui::Color32::from_gray(0x4A);
-const BUTTON_PRESS: egui::Color32 = egui::Color32::from_gray(0x30);
+const TEXTBOX_BG: egui::Color32 = egui::Color32::from_rgb(10, 21, 33);
+const TEXTBOX_LINE: egui::Color32 = egui::Color32::from_rgb(78, 105, 127);
+const TEXTBOX_FOCUS: egui::Color32 = egui::Color32::from_rgb(137, 222, 255);
+const BUTTON_BG: egui::Color32 = egui::Color32::from_rgb(19, 34, 48);
+const BUTTON_HOVER: egui::Color32 = egui::Color32::from_rgb(42, 74, 99);
+const BUTTON_PRESS: egui::Color32 = egui::Color32::from_rgb(25, 50, 70);
 
 const KINDS: &[(PictureType, &str)] = &[
     (PictureType::CoverFront, "Cover"),
@@ -99,6 +99,7 @@ pub struct TagEditor {
     comment: String,
     lyrics: String,
     images: Vec<ImageEntry>,
+    selected_image: Option<usize>,
     add_kind: PictureType,
     add_path: String,
     err: Option<String>,
@@ -131,6 +132,7 @@ impl TagEditor {
             comment: String::new(),
             lyrics: String::new(),
             images: Vec::new(),
+            selected_image: None,
             add_kind: PictureType::CoverFront,
             add_path: String::new(),
             err: None,
@@ -442,8 +444,11 @@ impl TagEditor {
         ui.painter().rect_filled(
             content,
             0.0,
-            egui::Color32::from_black_alpha((230.0 * fade) as u8),
+            egui::Color32::from_rgba_unmultiplied(6, 10, 15, (248.0 * fade) as u8),
         );
+        crate::carousel::oxide::sheen(ui.painter(), content, 0.,
+            egui::Color32::from_rgba_unmultiplied(88, 117, 139, (21. * fade) as u8),
+            egui::Color32::from_rgba_unmultiplied(8, 17, 26, (24. * fade) as u8));
         let _ = ui.interact(content, egui::Id::unique("meta_scrim"), egui::Sense::click());
 
         // Root grid: Margin 24,16,24,20 — rows Auto (header) / * (panel) /
@@ -459,7 +464,16 @@ impl TagEditor {
             |ui| {
                 ui.set_opacity(fade);
                 scale_style(ui.style_mut(), s);
+                let widgets = &mut ui.visuals_mut().widgets;
+                for v in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open] {
+                    v.bg_stroke = Stroke::new(1., TEXTBOX_LINE);
+                    v.corner_radius = CornerRadius::same((10. * s) as u8);
+                }
                 // Header StackPanel: Margin 6,0,0,12.
+                if !compact && content.width() >= 930. * s && content.height() >= 580. * s {
+                    self.desktop(ui, content, s);
+                    return;
+                }
                 let head = ui
                     .scope_builder(
                         UiBuilder::new()
@@ -484,11 +498,7 @@ impl TagEditor {
                     egui::pos2(area.min.x, head.max.y + 12.0 * s),
                     egui::pos2(area.max.x, footer.min.y - 12.0 * s),
                 );
-                if compact {
-                    self.panel_compact(ui, panel, s);
-                } else {
-                    self.panel(ui, panel, s);
-                }
+                self.panel_compact(ui, panel, s);
                 self.footer(ui, footer, s);
             },
         );
@@ -499,34 +509,14 @@ impl TagEditor {
     }
 
     fn header(&self, ui: &mut egui::Ui, s: f32) {
-        ui.spacing_mut().item_spacing.y = 4.0 * s;
-        ui.label(
-            egui::RichText::new("Metadata Editor")
-                .size(42.0 * s)
-                .strong()
-                .color(egui::Color32::WHITE),
-        );
-        let or_unknown = |v: &str| if v.trim().is_empty() { "Unknown".to_string() } else { v.to_string() };
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0 * s;
-            ui.label(egui::RichText::new("Title").size(20.0 * s).color(SUBTEXT));
-            ui.label(
-                egui::RichText::new(or_unknown(&self.title))
-                    .size(20.0 * s)
-                    .color(egui::Color32::WHITE),
-            );
-            ui.label(egui::RichText::new("Artist").size(20.0 * s).color(SUBTEXT));
-            ui.label(
-                egui::RichText::new(or_unknown(&self.artist))
-                    .size(20.0 * s)
-                    .color(egui::Color32::WHITE),
-            );
+            let (icon, _) = ui.allocate_exact_size(egui::Vec2::splat(35. * s), egui::Sense::hover());
+            crate::transport::icon_tag(ui.painter(), icon, 1.);
+            ui.add_space(12. * s);
+            ui.label(egui::RichText::new("Metadata Editor").size(34. * s).strong().color(TEXT));
         });
     }
 
-    /// Fluent-ish TextBox: dark fill, 1px gray border (light when focused).
-    /// Shared with `rom_editor` (the EmulationMetadataOverlay port).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn text_box(
         ui: &mut egui::Ui,
         s: f32,
@@ -542,7 +532,7 @@ impl TagEditor {
         let frame = egui::Frame::new()
             .fill(TEXTBOX_BG)
             .stroke(Stroke::new(1.0, if focused { TEXTBOX_FOCUS } else { TEXTBOX_LINE }))
-            .corner_radius(CornerRadius::same((4.0 * s).round() as u8))
+            .corner_radius(CornerRadius::same((9.0 * s).round() as u8))
             .inner_margin(margin);
         let multiline = min_h > 0.0;
         let edit = if multiline {
@@ -625,45 +615,19 @@ impl TagEditor {
         width: f32,
         min_h: f32,
     ) {
-        ui.label(egui::RichText::new(label).size(14.0 * s).color(SUBTEXT));
         let id = egui::Id::unique(("meta_field", label));
-        if Self::text_box(ui, s, id, value, width, min_h, 16.0, "").changed() {
-            *dirty = true;
+        let label_text = egui::RichText::new(label).size(19. * s).strong().color(SUBTEXT);
+        if ui.available_width() > 425. * s {
+            ui.horizontal_top(|ui| {
+                ui.add_sized(egui::vec2(125., 36.) * s, egui::Label::new(label_text));
+                let w = width.min(ui.available_width() - 24. * s);
+                *dirty |= Self::text_box(ui, s, id, value, w, min_h, 20., "").changed();
+            });
+        } else {
+            ui.label(label_text);
+            *dirty |= Self::text_box(ui, s, id, value, width, min_h, 16., "").changed();
         }
         ui.add_space(6.0 * s);
-    }
-
-    fn panel(&mut self, ui: &mut egui::Ui, rect: Rect, s: f32) {
-        // Border: #1AFFFFFF / #3FFFFFFF, CornerRadius 10, Padding 12.
-        ui.painter().rect(
-            rect,
-            CornerRadius::same((10.0 * s).round() as u8),
-            PANEL_BG,
-            Stroke::new(1.0, PANEL_LINE),
-            egui::StrokeKind::Inside,
-        );
-        let inner = rect.shrink(13.0 * s);
-        // ColumnDefinitions="340,*" ColumnSpacing="12".
-        let gap = 12.0 * s;
-        let left_w = (340.0 * s).min((inner.width() - gap) * 0.5);
-        let details = Rect::from_min_size(inner.min, egui::vec2(left_w, inner.height()));
-        let images = Rect::from_min_max(egui::pos2(details.max.x + gap, inner.min.y), inner.max);
-
-        for (r, is_details) in [(details, true), (images, false)] {
-            ui.scope_builder(
-                UiBuilder::new()
-                    .max_rect(r)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-                |ui| {
-                    ui.set_clip_rect(r.expand(2.0).intersect(ui.clip_rect()));
-                    if is_details {
-                        self.details(ui, s);
-                    } else {
-                        self.images_ui(ui, s);
-                    }
-                },
-            );
-        }
     }
 
     /// The compact header — the small window can't afford the full
@@ -737,21 +701,6 @@ impl TagEditor {
         );
     }
 
-    fn details(&mut self, ui: &mut egui::Ui, s: f32) {
-        // RowDefinitions="Auto,*" RowSpacing="8".
-        ui.spacing_mut().item_spacing.y = 8.0 * s;
-        ui.label(
-            egui::RichText::new("Details")
-                .size(22.0 * s)
-                .strong()
-                .color(egui::Color32::WHITE),
-        );
-        egui::ScrollArea::vertical()
-            .id_salt("meta_details_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.details_fields(ui, s));
-    }
-
     /// The fields column's body — no scroll of its own so it can also
     /// stack inside the compact panel's shared ScrollArea.
     fn details_fields(&mut self, ui: &mut egui::Ui, s: f32) {
@@ -766,7 +715,7 @@ impl TagEditor {
         Self::field(ui, s, "Year", &mut self.year, d, short, 0.0);
         Self::field(ui, s, "Genre", &mut self.genres, d, wide, 0.0);
         Self::field(ui, s, "Comments", &mut self.comment, d, wide, 0.0);
-        Self::field(ui, s, "Lyrics", &mut self.lyrics, d, wide, 90.0 * s);
+        Self::field(ui, s, "Lyrics", &mut self.lyrics, d, wide, 150.0 * s);
 
         // File Path (FontSize 14, wrapping) — read-only here.
         ui.label(egui::RichText::new("File Path").size(14.0 * s).color(SUBTEXT));
@@ -868,21 +817,6 @@ impl TagEditor {
                         self.pick_image();
                     }
                 });
-            });
-    }
-
-    fn images_ui(&mut self, ui: &mut egui::Ui, s: f32) {
-        // RowDefinitions="Auto,Auto,*" RowSpacing="8".
-        ui.spacing_mut().item_spacing.y = 8.0 * s;
-        self.images_head(ui, s);
-        self.cover_from_box(ui, s);
-
-        // Image cards: WrapPanel of 220px cards, Margin 0,0,8,8.
-        egui::ScrollArea::vertical()
-            .id_salt("meta_images_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.image_cards(ui, s);
             });
     }
 
@@ -1011,6 +945,22 @@ impl TagEditor {
         h: f32,
     ) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
+        Self::art_texture(ui,img,i);
+        if let Some(tex) = img.tex.as_ref().or(ph) {
+            ui.painter().image(
+                tex.id(),
+                rect,
+                cover_uv(tex.size_vec2(), rect.size()),
+                if img.tex.is_some() {
+                    egui::Color32::WHITE
+                } else {
+                    egui::Color32::from_white_alpha(110)
+                },
+            );
+        }
+    }
+
+    fn art_texture(ui: &egui::Ui, img: &mut ImageEntry, i: usize) {
         if img.tex.is_none() && !img.tex_failed {
             match image::load_from_memory(&img.data) {
                 Ok(c) => {
@@ -1026,18 +976,6 @@ impl TagEditor {
                 Err(_) => img.tex_failed = true,
             }
         }
-        if let Some(tex) = img.tex.as_ref().or(ph) {
-            ui.painter().image(
-                tex.id(),
-                rect,
-                cover_uv(tex.size_vec2(), rect.size()),
-                if img.tex.is_some() {
-                    egui::Color32::WHITE
-                } else {
-                    egui::Color32::from_white_alpha(110)
-                },
-            );
-        }
     }
 
     fn footer(&mut self, ui: &mut egui::Ui, rect: Rect, s: f32) {
@@ -1051,12 +989,11 @@ impl TagEditor {
             |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0 * s;
                 let pad = egui::vec2(14.0, 8.0) * s;
-                if Self::button(ui, "Close", egui::Vec2::ZERO, pad).clicked() {
-                    clicked = Some("close");
-                }
-                if Self::button(ui, "Save", egui::Vec2::ZERO, pad).clicked() {
-                    clicked = Some("save");
-                }
+                let size = egui::vec2(134., 38.) * s;
+                let save = egui::Button::new(egui::RichText::new("Save").strong().color(TEXT))
+                    .fill(SAVE_FILL).min_size(size);
+                if ui.add(save).clicked() { clicked = Some("save"); }
+                if Self::button(ui, "Close", size, pad).clicked() { clicked = Some("close"); }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(
                         egui::Label::new(
@@ -1079,9 +1016,13 @@ impl TagEditor {
                 });
             },
         );
-        match clicked {
-            Some("close") => self.shown = false,
-            Some("save") => match self.save() {
+        self.finish(clicked == Some("save"), clicked == Some("close"));
+    }
+
+    fn finish(&mut self, apply: bool, cancel: bool) {
+        if cancel { self.shown = false; }
+        if apply {
+            match self.save() {
                 Ok(()) => {
                     self.saved = Some(self.path.clone());
                     self.dirty = false;
@@ -1090,8 +1031,7 @@ impl TagEditor {
                     self.shown = false;
                 }
                 Err(e) => self.err = Some(e),
-            },
-            _ => {}
+            }
         }
     }
 }
@@ -1140,3 +1080,24 @@ pub(crate) fn scale_style(style: &mut egui::Style, s: f32) {
     }
 }
 
+
+#[test]
+fn editor_draws_single_and_multi_image_layouts() {
+    let ctx = egui::Context::default();
+    let mut editor = TagEditor::new();
+    editor.open = true;
+    editor.shown = true;
+    for width in [1400., 1400., 690.] {
+        editor.images.push(ImageEntry {
+            kind: if editor.images.is_empty() { PictureType::CoverFront } else { PictureType::Other },
+            data: Vec::new(), desc: String::new(), tex: None, tex_failed: true,
+        });
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.));
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            editor.ui(ui, screen, 1.);
+        });
+        frame.textures_delta.clear();
+        assert!(!frame.shapes.is_empty());
+        assert!(!editor.dirty);
+    }
+}

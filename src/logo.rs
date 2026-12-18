@@ -97,6 +97,11 @@ impl TitleLogo {
         self.glitch_frames > 0
     }
 
+    pub fn next_step(&self) -> std::time::Duration {
+        let delay = if self.glitching() { self.step_timer } else { self.next_burst_in };
+        std::time::Duration::from_secs_f32(delay.max(0.0))
+    }
+
     /// Advance animation state. Call once per frame; `dt` in seconds.
     /// A burst is 5–9 discrete steps of ~40–110ms each — the glitch
     /// holds frozen inside a step and snaps to a new state at each
@@ -390,6 +395,58 @@ fn corrupt(title: &str, count: u32, rng: &mut Rng) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn oxide_follows_track_color_and_resets_without_tinting_aes() {
+        let ctx = egui::Context::default();
+        let logo = TitleLogo::new(false);
+        for accent in [Some(Color32::GOLD), Some(Color32::LIGHT_GREEN), None] {
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                logo.oxide(ui.painter(), Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 80.)),
+                    1., 0., false, accent);
+            });
+            frame.textures_delta.clear();
+            let colors: Vec<_> = frame.shapes.into_iter().filter_map(|shape| match shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.sections[0].format.color),
+                _ => None,
+            }).collect();
+            assert_eq!(colors, [Color32::WHITE, accent.unwrap_or(Color32::from_rgb(71, 183, 246))]);
+        }
+    }
+
+    #[test]
+    fn oxide_toggle_covers_ribbon_and_words_during_a_burst() {
+        let ctx = egui::Context::default();
+        let mut logo = TitleLogo::new(false);
+        logo.advance(4., "AES Oxide");
+        // A flash replaces each gradient edge with a single solid stroke.
+        // Measure the extra RGB layers against the same gradient base.
+        logo.flash = false;
+        logo.display = "AES Oxide".into();
+        assert!(logo.glitching());
+        let frame = |animate| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                logo.oxide(ui.painter(), Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 80.)),
+                    1., 0., animate, None);
+            });
+            out.textures_delta.clear();
+            let mut lines = 0;
+            let mut words = Vec::new();
+            for shape in out.shapes {
+                match shape.shape {
+                    egui::Shape::LineSegment { .. } => lines += 1,
+                    egui::Shape::Text(t) => words.push(t.galley.text().to_owned()),
+                    _ => {}
+                }
+            }
+            (lines, words)
+        };
+        let (lines, words) = frame(false);
+        assert_eq!(words, ["AES", "Oxide"]);
+        let (animated_lines, animated_words) = frame(true);
+        assert!(animated_lines > lines && animated_words.len() > words.len());
+        assert_eq!(frame(false), (lines, words));
+    }
+
     /// A burst must always play out and restore the real title —
     /// if repaints stop mid-burst the scrambled frame would freeze
     /// on screen forever (the "garbled logo" report).
@@ -415,5 +472,74 @@ mod tests {
             assert_eq!(logo.display, title);
         }
         assert!(saw_burst, "no burst fired in 60s");
+    }
+}
+
+impl TitleLogo {
+    /// Share the compact title's burst clock with the full-size branding.
+    pub(crate) fn oxide(&self, p: &egui::Painter, rect: Rect, s: f32, back: f32, animate: bool, accent: Option<Color32>) {
+        let p = p.with_clip_rect(rect);
+        let burst = animate && self.glitching();
+        let base = if burst { rect.translate(self.offset * s) } else { rect };
+        let words = if burst { self.display.split_once(' ').unwrap_or(("AES", "Oxide")) }
+                    else { ("AES", "Oxide") };
+        let draw = |p: &egui::Painter, dx: f32, tint| {
+            brand(p, base.translate(Vec2::new(dx * s, 0.)), s, back, words, accent, tint);
+        };
+        let cyan = Color32::from_rgb(0, 245, 255);
+        let pink = Color32::from_rgb(255, 0, 180);
+        if animate {
+            let strength = if burst { 0.48 } else { 0.18 };
+            draw(&p, -self.rgb_split, Some(pink.gamma_multiply(strength)));
+            draw(&p, self.rgb_split, Some(cyan.gamma_multiply(strength)));
+        }
+        let flash = (burst && self.flash).then_some(if self.flash_cyan { cyan } else { Color32::WHITE });
+        draw(&p, 0., flash);
+        if burst {
+            for slice in &self.slices {
+                let top = base.center().y + (slice.y - 0.5) * 50. * s;
+                let clip = Rect::from_min_max(Pos2::new(rect.left(), top),
+                    Pos2::new(rect.right(), top + slice.h * 50. * s));
+                draw(&p.with_clip_rect(clip), slice.dx, Some(if slice.dx < 0. { pink } else { cyan }));
+            }
+        }
+    }
+}
+
+fn brand(p: &egui::Painter, rect: Rect, s: f32, back: f32, words: (&str, &str), accent: Option<Color32>, tint: Option<Color32>) {
+    use egui::Stroke;
+    let point = |x, y| Pos2::new(rect.left() + (x - 76.0 * (1.0 - back)) * s, rect.center().y + y * s);
+    // Scale all three ribbon edges around the same anchor, including
+    // the tinted passes, while keeping the wordmark at its original size.
+    let mark = 0.86;
+    let a = point(105.0, -21.0 * mark);
+    let b = point(105.0, 21.0 * mark);
+    let c = point(105.0 + 37.0 * mark, 0.0);
+    for (from, to, start, end) in [
+        (a, b, [25, 77, 156], [102, 144, 241]),
+        (b, c, [145, 130, 244], [87, 100, 207]),
+        (c, a, [90, 139, 235], [82, 200, 250]),
+    ] {
+        if let Some(color) = tint {
+            p.line_segment([from, to], Stroke::new(11.0 * mark * s, color));
+            continue;
+        }
+        for i in 0..24 {
+            let t = i as f32 / 24.0;
+            let col = |i: usize| egui::lerp(start[i] as f32..=end[i] as f32, t) as u8;
+            p.line_segment(
+                [from.lerp(to, t), from.lerp(to, t + 1.0 / 24.0)],
+                Stroke::new(11.0 * mark * s, Color32::from_rgb(col(0), col(1), col(2))),
+            );
+        }
+    }
+    let mut x = 170.0 - 42.5 * (1.0 - mark);
+    for (word, color) in [
+        (words.0, Color32::WHITE),
+        (words.1, accent.unwrap_or(Color32::from_rgb(71, 183, 246))),
+    ] {
+        let font = crate::carousel::oxide::bold(p, 38.0 * s);
+        let r = p.text(point(x, 0.0), Align2::LEFT_CENTER, word, font, tint.unwrap_or(color));
+        x += r.width() / s + 10.0;
     }
 }

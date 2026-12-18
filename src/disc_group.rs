@@ -31,14 +31,14 @@ pub fn group_key(base: &str) -> String {
 fn find_disc_token(name: &str) -> Option<(usize, usize, u32)> {
     let lower = name.to_ascii_lowercase();
     let b = lower.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
+    // ASCII folding preserves byte offsets. Only probe UTF-8 boundaries
+    // so the same offsets also slice the original filename safely.
+    for (i, _) in lower.char_indices() {
         let word = if lower[i..].starts_with("disc") || lower[i..].starts_with("disk") {
             4
         } else if lower[i..].starts_with("cd") {
             2
         } else {
-            i += 1;
             continue;
         };
         let open = i.checked_sub(1).map(|p| b[p]);
@@ -47,7 +47,6 @@ fn find_disc_token(name: &str) -> Option<(usize, usize, u32)> {
         // A bare "Disc" must start a word.
         let word_start = matches!(open, None | Some(b' ') | Some(b'-') | Some(b'_'));
         if !(bracketed || (word == 4 && word_start)) {
-            i += 1;
             continue;
         }
         let mut j = i + word;
@@ -59,7 +58,6 @@ fn find_disc_token(name: &str) -> Option<(usize, usize, u32)> {
             j += 1;
         }
         if j == digits {
-            i += 1;
             continue;
         }
         let disc: u32 = lower[digits..j].parse().ok()?;
@@ -86,7 +84,6 @@ fn find_disc_token(name: &str) -> Option<(usize, usize, u32)> {
             if j < b.len() && b[j] == close {
                 return Some((i - 1, j + 1, disc));
             }
-            i += 1;
             continue;
         }
         // Bare token: swallow a " - " separator in front of it.
@@ -177,6 +174,16 @@ mod tests {
             group_key(&parse("Parasite Eve [Disc1of2] [U] [SLUS-00662]").unwrap().0),
             group_key(&parse("Parasite Eve [Disc2of2] [U] [SLUS-00668]").unwrap().0)
         );
+    }
+
+    #[test]
+    fn unicode_titles_are_safe_before_and_after_disc_tokens() {
+        for title in ["Pok\u{c3}\u{a9}mon Legends Z-A", "Pok\u{e9}mon", "\u{661f}\u{306e}", "\u{1f3ae}"] {
+            assert_eq!(parse(title), None);
+            assert_eq!(parse(&format!("{title} (Disc 2 of 3)")), Some((title.into(), 2)));
+            assert_eq!(parse(&format!("(CD1) {title}")), Some((title.into(), 1)));
+            assert_eq!(parse(&format!("{title} - Disk 3")), Some((title.into(), 3)));
+        }
     }
 
     #[test]

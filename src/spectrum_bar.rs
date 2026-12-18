@@ -207,55 +207,48 @@ impl SpectrumBar {
             return;
         }
         let denom = self.global_max * 1.1 + 1e-9;
-        let sx = rect.width() / RENDER_W;
-        let sy = rect.height() / RENDER_H;
-        // Pixel-quantized grid: bar, gap, and slab heights are whole
-        // pixels — a fractional pitch lands every column on a
-        // different subpixel and the AA makes the gaps jitter.
-        let bar_w = (cfg.bar_width * BAR_W_SCALE * sx).round().max(1.0);
-        let spacing = (cfg.bar_spacing * sx).round().max(2.0);
-        let pitch = bar_w + spacing;
-        let total_w = count as f32 * bar_w + (count - 1) as f32 * spacing;
-        let mut x = rect.min.x + ((rect.width() - total_w).max(0.0) * 0.5).round();
-        let block_h = (BLOCK_H * sy).round().max(3.0);
-        let gap = (block_h * 0.35).round().max(1.0);
-        // Segment thickness is half the lit part of the cell — thin
-        // VFD slabs with the same row pitch and gap.
-        let slab_h = ((block_h - gap) * 0.5).round().max(1.0);
-        let bottom = rect.max.y.round();
-
-        for i in 0..count {
-            let x0 = x;
-            let x1 = (x0 + bar_w).min(rect.max.x);
-            if x1 <= x0 || x0 >= rect.max.x {
-                break;
+        // Duplicate the entire frequency range on each side so bass never
+        // disappears into the caption. Pool bins when pixel space is scarce.
+        let width = rect.width() * 0.225;
+        if width < 3. || rect.height() < 4. { return; }
+        let bars = count.min((width / 3.) as usize);
+        let pitch = width / bars as f32;
+        let fill = cfg.bar_width / (cfg.bar_width + cfg.bar_spacing).max(1.);
+        let w = (pitch * fill).clamp(1., pitch - 1.);
+        let step = (rect.height() / 23.).max(3.);
+        let baseline = rect.bottom() - rect.height() * 0.11;
+        for i in 0..bars {
+            let range = i * count / bars..(i + 1) * count / bars;
+            let sample = |bins: &[f32]| bins[range.clone()].iter().copied().fold(0., f32::max);
+            let u = i as f32 / bars as f32;
+            let envelope = (1. - u * u) * rect.height() * 0.89;
+            let level = (sample(&self.displayed) / denom).min(1.) * envelope;
+            let peak = (sample(&self.peaks) / denom).min(1.) * envelope;
+            let color = gradient_color(colors, range.start, count);
+            for x in [rect.left() + (i as f32 + 0.5) * pitch, rect.right() - (i as f32 + 0.5) * pitch] {
+                let glow = Rect::from_center_size(Pos2::new(x, baseline - level * 0.5),
+                    egui::vec2(pitch * 1.8, level + step));
+                painter.rect_filled(glow, w, color.gamma_multiply(0.055 * alpha));
+                for j in 0..(level / step).ceil().max(1.) as usize {
+                    let y = j as f32 * step;
+                    let a = if level < 1. { 0.17 } else { 0.69 + 0.31 * y / level };
+                    painter.rect_filled(Rect::from_center_size(Pos2::new(x, baseline - y),
+                        egui::vec2(w, step * 0.68)), 0.6, color.gamma_multiply(a * alpha));
+                }
+                if peak > step {
+                    painter.rect_filled(Rect::from_center_size(Pos2::new(x, baseline - (peak / step).floor() * step),
+                        egui::vec2(w, step * 0.64)), 0.6, color.gamma_multiply(alpha));
+                }
+                for j in 1..=3 {
+                    if level > step * j as f32 {
+                        painter.rect_filled(Rect::from_center_size(Pos2::new(x, baseline + step * j as f32 * 0.65),
+                            egui::vec2(w, step * 0.53)), 0., color.gamma_multiply(alpha * 0.16 / j as f32));
+                    }
+                }
             }
-            let level = (self.displayed[i] / denom).clamp(0.0, 1.0);
-            let peak = (self.peaks[i] / denom).clamp(0.0, 1.0);
-            let color = gradient_color(colors, i, count);
-            self.paint_column(
-                painter,
-                x0,
-                x1,
-                rect.min.y,
-                bottom,
-                rect.height(),
-                level,
-                peak,
-                color,
-                alpha,
-                block_h,
-                gap,
-                slab_h,
-            );
-            x += pitch;
         }
     }
 
-    /// One VFD column: faint unlit-segment grid, the lit stack rising
-    /// from `bottom` over `area_h`, and the peak marker snapped to a
-    /// cell. Shared by `paint` and `paint_mini` so the two strips look
-    /// identical at equal virtual size.
     #[allow(clippy::too_many_arguments)]
     fn paint_column(
         &self,

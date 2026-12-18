@@ -1,18 +1,6 @@
-//! The re/decomp catalog — fetched primarily from decomps.net's
-//! project listing (server-rendered cards carrying console, type,
-//! repo, stars, activity and box-art thumbs) and rebuilt into a
-//! normalized `catalog.json` under `<data>/Decomps/`.
-//!
-//! The fallback source is the Recompendium data repo
-//! (`Nio03/unricopie`, the dataset behind recompendium.com, CC BY-SA
-//! 4.0): one zipball carrying per-project YAML files under
-//! `src/data/{recomps,ports,decomps,mods,tools}/` plus `stats.json`
-//! with fresh GitHub stats (`pushedAt`, latest release `version`,
-//! stars, license, language) for every repo — so the per-repo
-//! `pushed_at` update check costs zero extra API calls.
-//!
-//! The cached JSON keeps the app functional offline; the built-in
-//! `decomp::PROJECTS` manifest is the last-resort fallback.
+//! Discovery metadata from decomps.net and Recompendium. Only release-checked
+//! entries are saved by the project browser; repository activity alone never
+//! qualifies an entry for installation.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,7 +12,7 @@ const UPSTREAM_REPO: &str = "Nio03/unricopie";
 /// Normalized cache file inside `decomps_root()`.
 const CATALOG_FILE: &str = "catalog.json";
 /// The cache is refreshed on view-open when older than this.
-pub const STALE_AFTER_SECS: i64 = 24 * 3600;
+pub const STALE_AFTER_SECS: i64 = 6 * 3600;
 
 /// Catalog category — the upstream data folder the entry came from.
 /// `Disasm` exists only for the built-in fallback manifest (pret
@@ -78,10 +66,24 @@ pub fn status_label(status: &str) -> Option<(&'static str, eframe::egui::Color32
     })
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetupProfile {
+    pub title: String,
+    pub hashes: Vec<String>,
+    pub executable: String,
+    pub target: Option<String>,
+}
+
 /// A normalized catalog entry — one YAML file plus its `stats.json`
 /// facts merged by `repo`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
+    #[serde(default)]
+    pub builds: Vec<String>,
+    #[serde(default)]
+    pub added_at: String,
+    #[serde(default)]
+    pub profile: Option<SetupProfile>,
     pub slug: String,
     pub name: String,
     pub kind: Kind,
@@ -225,7 +227,7 @@ pub fn is_stale(c: &Catalog) -> bool {
     now_secs() - c.fetched_at > STALE_AFTER_SECS
 }
 
-fn now_secs() -> i64 {
+pub(super) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -339,23 +341,15 @@ const CATEGORIES: &[(&str, Kind)] = &[
 
 /// Fetch + rebuild the catalog: decomps.net first, the Recompendium
 /// zipball when the site can't be reached or no longer parses.
-/// The winning catalog is persisted to `catalog.json` — the disk
-/// cache keeps the app functional offline either way.
-/// Runs on a worker.
+/// Runs on the catalog worker.
 pub fn fetch() -> Result<Catalog, String> {
-    match fetch_decomps().or_else(|de| {
+    fetch_decomps().or_else(|de| {
         fetch_unricopie().map_err(|ue| format!("decomps.net: {de}; recompendium: {ue}"))
-    }) {
-        Ok(c) => {
-            persist(&c);
-            Ok(c)
-        }
-        Err(e) => Err(e),
-    }
+    })
 }
 
 /// Write `catalog.json` next to the Decomps installs.
-fn persist(c: &Catalog) {
+pub(super) fn persist(c: &Catalog) {
     if let Some(path) = catalog_path() {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -369,7 +363,7 @@ fn persist(c: &Catalog) {
 
 /// Slug uniqueness + legacy remap + `cover_q` + sort — the
 /// normalization both sources share once their raw entries exist.
-fn finalize(entries: &mut Vec<Entry>) {
+pub(super) fn finalize(entries: &mut Vec<Entry>) {
     // Legacy slug remap — only when the repo maps to exactly one
     // upstream entry.
     let mut repo_count: HashMap<String, usize> = HashMap::new();
@@ -466,6 +460,7 @@ fn fetch_unricopie() -> Result<Catalog, String> {
                 .map(|f| (f.label.unwrap_or_default(), f.url.unwrap_or_default()))
                 .unwrap_or_default();
             entries.push(Entry {
+                builds: vec![], added_at: String::new(), profile: None,
                 slug,
                 name: name.trim().to_string(),
                 kind: *kind,
@@ -590,6 +585,7 @@ fn fetch_decomps() -> Result<Catalog, String> {
                 links.push(("decomps.net".to_string(), format!("{DECOMPS}{c_p}", c_p = c.page)));
             }
             Entry {
+                builds: vec![], added_at: String::new(), profile: None,
                 slug,
                 name: c.name,
                 kind: c.kind,

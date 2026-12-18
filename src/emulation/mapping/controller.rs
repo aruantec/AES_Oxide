@@ -157,6 +157,7 @@ impl Pose {
     }
 
     pub fn draw(&self, p: &Painter, center: Pos2, k: f32, selected: usize) -> [Pos2; 18] {
+        let ice = crate::song_tint(p.ctx()).unwrap_or(ICE);
         let (sy, cy) = self.turn.x.sin_cos();
         let (sx, cx) = self.turn.y.sin_cos();
         let layout = self.layout;
@@ -219,7 +220,7 @@ impl Pose {
                     (0.6, 0., 49),
                     (0., 0., 16),
                 ],
-                ring.then_some(ICE),
+                ring.then_some(ice),
             );
             let (x, y) = (x + self.travel[j].x, y + self.travel[j].y);
             let h = 74. - 7. * self.push[i];
@@ -247,7 +248,7 @@ impl Pose {
                     (0.64, -2., -27),
                     (0., -4., 29),
                 ],
-                ring.then_some(ICE),
+                ring.then_some(ice),
             );
             anchors[i] = model.at(x, y, h);
             anchors[16 + j] = anchors[i];
@@ -290,7 +291,7 @@ impl Pose {
             anchors[i] = at;
             let r = Rect::from_center_size(at, egui::lerp(vec2(46., 26.)..=vec2(13., 29.), layout.0) * k);
             p.rect_filled(r.expand(3. * k), 18. * k, C::BLACK);
-            p.rect_filled(r, 13. * k, if active(i) { ICE } else { C::from_rgb(24, 28, 33) });
+            p.rect_filled(r, 13. * k, if active(i) { ice } else { C::from_rgb(24, 28, 33) });
             glow(
                 p,
                 r.center_top() + vec2(0., 6.) * k,
@@ -336,14 +337,14 @@ impl Pose {
             Vec2::splat(39. * k),
             C::from_rgba_unmultiplied(53, 161, 255, 117),
         );
-        p.circle_stroke(home, 16. * k, Stroke::new(1.7 * k, ICE));
+        p.circle_stroke(home, 16. * k, Stroke::new(1.7 * k, ice));
         p.add(egui::Shape::closed_line(
             vec![
                 home + vec2(-5., -8.) * k,
                 home + vec2(8., 0.) * k,
                 home + vec2(-5., 8.) * k,
             ],
-            Stroke::new(2.5 * k, ICE),
+            Stroke::new(2.5 * k, ice),
         ));
         if layout.0 > 0. {
             let mute = model.at(0., home_y + 33., 48.);
@@ -354,7 +355,7 @@ impl Pose {
             );
             p.line_segment(
                 [mute - vec2(9., 0.) * k, mute + vec2(9., 0.) * k],
-                Stroke::new(k, ICE.gamma_multiply(layout.0 * 0.6)),
+                Stroke::new(k, ice.gamma_multiply(layout.0 * 0.6)),
             );
         }
         anchors
@@ -427,6 +428,7 @@ impl Model<'_> {
     }
 
     fn shoulder(&self, sign: f32, trigger: bool, travel: f32, lit: bool) -> Pos2 {
+        let ice = crate::song_tint(self.p.ctx()).unwrap_or(ICE);
         let (x, y, w, z) = if trigger {
             (155., -181., 41., -23.)
         } else {
@@ -450,7 +452,7 @@ impl Model<'_> {
                 m.colored_vertex(
                     pos(u, v),
                     if lit {
-                        ICE.gamma_multiply(1. - 0.65 * v)
+                        ice.gamma_multiply(1. - 0.65 * v)
                     } else {
                         steel(t)
                     },
@@ -464,7 +466,7 @@ impl Model<'_> {
         let lip: Vec<_> = (0..=96)
             .map(|i| {
                 let u = i as f32 / 48. - 1.;
-                (pos(u, 0.), if lit { ICE } else { C::from_rgb(146, 174, 202) })
+                (pos(u, 0.), if lit { ice } else { C::from_rgb(146, 174, 202) })
             })
             .collect();
         self.rim(&lip, sign);
@@ -794,7 +796,7 @@ impl Model<'_> {
             for (width, color) in [
                 (10., C::from_rgb(27, 124, 201).gamma_multiply(0.27)),
                 (4.8, C::from_rgb(48, 154, 229).gamma_multiply(0.68)),
-                (2., ICE),
+                (2., crate::song_tint(self.p.ctx()).unwrap_or(ICE)),
             ] {
                 self.p.add(egui::Shape::line(
                     strip.clone(),
@@ -834,6 +836,7 @@ impl Model<'_> {
     }
 
     fn dpad(&self, push: &[f32; 16], selected: usize, anchors: &mut [Pos2; 18]) {
+        let ice = crate::song_tint(self.p.ctx()).unwrap_or(ICE);
         let center = self.layout.sockets().1;
         let split = self.layout.0;
         self.disc(
@@ -891,7 +894,7 @@ impl Model<'_> {
                         b * (1. - 0.47 * r * (d.y * u + d.rot90().y * v) / 49.)
                     };
                     let color = if active && j > 0 && j < 5 {
-                        ICE
+                        ice
                     } else {
                         steel(value)
                     };

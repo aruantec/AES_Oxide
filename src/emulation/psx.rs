@@ -1200,13 +1200,32 @@ pub(crate) fn unpack_state(bytes: &[u8]) -> (Option<&[u8]>, &[u8]) {
 
 /// The screenshot embedded in a slot's state — for the state manager.
 /// `None` for an empty slot or a state saved before screenshots.
-#[allow(dead_code)] // consumer (state manager UI) not built yet
+#[cfg(test)]
 pub fn state_screenshot(game: &Path, slot: u8) -> Option<image::RgbaImage> {
-    let bytes = std::fs::read(state_path(game, slot)).ok()?;
-    let png = unpack_state(&bytes).0?;
-    image::load_from_memory_with_format(png, image::ImageFormat::Png)
-        .ok()
-        .map(|i| i.to_rgba8())
+    read_preview(&state_path(game, slot)).map(|i| i.to_rgba8())
+}
+
+/// Limit the decoder to the PNG prefix. Never read or deserialize the core blob.
+pub(super) fn read_preview(path: &Path) -> Option<image::DynamicImage> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0; 16];
+    file.read_exact(&mut header).ok()?;
+    let len = u32::from_le_bytes(header[12..].try_into().ok()?) as u64;
+    if &header[..8] != STATE_MAGIC || !(1..=16_777_216).contains(&len) {
+        return None;
+    }
+    let mut png = Vec::new();
+    if file.take(len).read_to_end(&mut png).ok()? != len as usize {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(96 << 20);
+    reader.limits(limits);
+    reader.decode().ok()
 }
 
 /// The core's 0x00RRGGBB frame as an RGB PNG.
@@ -1860,6 +1879,12 @@ mod tests {
         write_atomic(&state_path(&game, 2), &core).unwrap();
         assert!(state_screenshot(&game, 2).is_none());
         assert!(state_screenshot(&game, 3).is_none());
+        let mut bad = packed[..16].to_vec();
+        bad[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        write_atomic(&state_path(&game, 4), &bad).unwrap();
+        assert!(state_screenshot(&game, 4).is_none());
+        write_atomic(&state_path(&game, 5), &packed[..17]).unwrap();
+        assert!(state_screenshot(&game, 5).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

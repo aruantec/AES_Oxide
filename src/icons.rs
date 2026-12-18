@@ -1,8 +1,6 @@
 use eframe::egui::{self, SizeHint, TextureHandle};
 
-/// Menu icons: gamepad/music-note/gear from the same path data used by
-/// AES_Lacrima's `MainMenuView.axaml`; the Re/Decompilation chip is an
-/// original glyph drawn for this port.
+/// Outline dock icons and window controls.
 pub struct MenuIcons {
     pub emulation: TextureHandle,
     pub music: TextureHandle,
@@ -37,18 +35,125 @@ pub fn load(ctx: &egui::Context) -> MenuIcons {
     }
 }
 
-// EvenOdd like Avalonia's Path default: the d-pad cross, buttons and head
-// inset are subpaths that must punch holes through the body.
-const EMULATION_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 28"><path fill="white" fill-rule="evenodd" d="M7.5,10 M8,1 L24,1 C25.7,1 27,2.3 27,4 L27,12 L25,12 L25,4 C25,3.4 24.6,3 24,3 L8,3 C7.4,3 7,3.4 7,4 L7,12 L5,12 L5,4 C5,2.3 6.3,1 8,1 Z M9,4.7 L23,4.7 C23.7,4.7 24.3,5.3 24.3,6 L24.3,10.3 C24.3,11 23.7,11.6 23,11.6 L9,11.6 C8.3,11.6 7.7,11 7.7,10.3 L7.7,6 C7.7,5.3 8.3,4.7 9,4.7 Z C5.0,10 2.7,12.3 2.3,14.9 L1.2,21.7 C0.8,24.1 2.6,26.3 5.0,26.3 L8.7,26.3 C10.0,26.3 11.2,25.6 11.9,24.4 L13.0,22.6 C13.5,21.9 14.2,21.5 15.0,21.5 L17.0,21.5 C17.8,21.5 18.5,21.9 19.0,22.6 L20.1,24.4 C20.8,25.6 22.0,26.3 23.3,26.3 L27.0,26.3 C29.4,26.3 31.2,24.1 30.8,21.7 L29.7,14.9 C29.3,12.3 27.0,10 24.5,10 L7.5,10 Z M10.2,14.8 L8.7,14.8 L8.7,16.6 L6.9,16.6 L6.9,18.1 L8.7,18.1 L8.7,19.9 L10.2,19.9 L10.2,18.1 L12.0,18.1 L12.0,16.6 L10.2,16.6 L10.2,14.8 Z M22.5,15.3 A1.6,1.6 0 1 1 19.3,15.3 A1.6,1.6 0 1 1 22.5,15.3 Z M25.3,18.1 A1.6,1.6 0 1 1 22.1,18.1 A1.6,1.6 0 1 1 25.3,18.1 Z"/></svg>"##;
+const EMULATION_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M13 10 H35 Q41 10 43 20 L46 33 Q46 42 39 38 L32 31 H16 L9 38 Q2 42 2 33 L5 20 Q7 10 13 10Z M10 21 H18 M14 17 V25"/><g fill="white" stroke="none"><circle cx="34" cy="17" r="1.8"/><circle cx="34" cy="25" r="1.8"/><circle cx="30" cy="21" r="1.8"/><circle cx="38" cy="21" r="1.8"/></g></svg>"##;
 
-const MUSIC_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="15" y="6" width="70" height="8" rx="4" fill="white"/><rect x="15" y="18" width="70" height="8" rx="4" fill="white"/><rect x="6" y="30" width="88" height="64" rx="12" fill="white"/><path fill="black" d="M62,76 C62,84 56,90 48,90 C40,90 34,84 34,76 C34,68 40,62 48,62 C50,62 54,63 58,66 L58,34 L74,32 L74,40 L62,44 L62,76 Z"/></svg>"##;
+const MUSIC_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="white"><path fill="none" stroke="white" stroke-width="2.5" stroke-linejoin="round" d="M16 35 V12 L38 6 V30 M16 18 L38 12"/><ellipse cx="11" cy="36" rx="6.3" ry="5"/><ellipse cx="33" cy="31" rx="6.3" ry="5"/></svg>"##;
 
-/// Re/Decompilation: a pinned chip with a two-arrow cycle punched
-/// through it — the forward and reverse arrows read as re-compile and
-/// de-compile (binary -> native -> back).
-const RECOMP_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.9 2.9 26.2 26.2"><rect x="6.5" y="6.5" width="19" height="19" rx="3.5" fill="white"/><g fill="white"><rect x="4.2" y="10.2" width="3.0" height="1.6" rx="0.8"/><rect x="4.2" y="15.2" width="3.0" height="1.6" rx="0.8"/><rect x="4.2" y="20.2" width="3.0" height="1.6" rx="0.8"/><rect x="24.8" y="10.2" width="3.0" height="1.6" rx="0.8"/><rect x="24.8" y="15.2" width="3.0" height="1.6" rx="0.8"/><rect x="24.8" y="20.2" width="3.0" height="1.6" rx="0.8"/><rect x="10.2" y="4.2" width="1.6" height="3.0" rx="0.8"/><rect x="15.2" y="4.2" width="1.6" height="3.0" rx="0.8"/><rect x="20.2" y="4.2" width="1.6" height="3.0" rx="0.8"/><rect x="10.2" y="24.8" width="1.6" height="3.0" rx="0.8"/><rect x="15.2" y="24.8" width="1.6" height="3.0" rx="0.8"/><rect x="20.2" y="24.8" width="1.6" height="3.0" rx="0.8"/></g><path fill="none" stroke="black" stroke-width="2.0" stroke-linecap="round" d="M19.64,13.9 A4.2,4.2 0 0 0 12.36,13.9 M12.36,18.1 A4.2,4.2 0 0 0 19.64,18.1"/><path fill="black" d="M11.16,15.99 L13.67,14.65 L11.05,13.15 Z M20.84,16.01 L18.33,17.35 L20.95,18.85 Z"/></svg>"##;
+const RECOMP_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none" stroke="white" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="32" height="32" rx="6"/><path d="M18 20 L13 24 L18 28 M30 20 L35 24 L30 28 M26 17 L22 31 M15 3 V8 M21 3 V8 M27 3 V8 M33 3 V8 M15 40 V45 M21 40 V45 M27 40 V45 M33 40 V45 M3 15 H8 M3 21 H8 M3 27 H8 M3 33 H8 M40 15 H45 M40 21 H45 M40 27 H45 M40 33 H45"/></svg>"##;
 
 const SETTINGS_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="1.5 1.5 21 21"><path fill="white" d="M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.91,7.62,6.29L5.23,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.72,8.87 c-0.11,0.21-0.06,0.47,0.12,0.61l2.03,1.58C4.82,11.36,4.8,11.69,4.8,12c0,0.32,0.02,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"/></svg>"##;
 
 // Material arrow-left, same path as MainTopBar's back button.
 const BACK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="white" d="M20,11V13H8L13.5,18.5L12.08,19.92L4.16,12L12.08,4.08L13.5,5.5L8,11H20Z"/></svg>"##;
+
+// Paint one stationary-angle pointer into the same frame as the UI. The
+// texture is oversampled for HiDPI, but the displayed size is in points.
+const POINTER_SIZE: f32 = 38.0;
+
+// The halo and arrow share the same canvas and hotspot. Only the halo is tinted.
+const HALO: &str = r##"<defs><radialGradient id="halo">
+            <stop stop-color="#65bfff" stop-opacity=".47"/>
+            <stop offset=".48" stop-color="#389fff" stop-opacity=".22"/>
+            <stop offset="1" stop-color="#429df5" stop-opacity="0"/>
+        </radialGradient></defs>
+        <circle cx="30" cy="33" r="32" fill="url(#halo)"/>"##;
+const ARROW: &str = r##"<path transform="rotate(12 22 19)" d="M22 22 Q20 17 26 19 L44 25 Q49 27 44 29 L36 32 Q35 32.5 34 35 L31 43 Q29 48 27 43 Z"
+          stroke="#eff6ff" stroke-width="2.6" stroke-linejoin="round" fill="#080b10"/>"##;
+
+fn pointer_image(layer: &str) -> egui::ColorImage {
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">{layer}</svg>"#);
+    let hint = SizeHint::Size {
+        width: 128, height: 128, maintain_aspect_ratio: true,
+    };
+    egui_extras::image::load_svg_bytes_with_size(svg.as_bytes(), hint, &Default::default())
+        .expect("valid AES arrow")
+}
+
+pub fn install_pointer(ctx: &egui::Context) {
+    let texture = ctx.load_texture("AES pointer", pointer_image(&format!("{HALO}{ARROW}")), egui::TextureOptions::LINEAR);
+    let mask = HALO.replace("#65bfff", "#ffffff").replace("#389fff", "#ffffff").replace("#429df5", "#ffffff");
+    let halo = ctx.load_texture("Pointer halo", pointer_image(&mask), egui::TextureOptions::LINEAR);
+    let outline = ctx.load_texture("Pointer outline", pointer_image(ARROW), egui::TextureOptions::LINEAR);
+    ctx.on_end_pass("AES pointer", std::sync::Arc::new(move |ctx| {
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+        if !ctx.content_rect().contains(pos) {
+            return;
+        }
+        let draw = ctx.output_mut(|out| {
+            if !matches!(out.cursor_icon, egui::CursorIcon::Default | egui::CursorIcon::PointingHand) {
+                return false;
+            }
+            out.cursor_image = None;
+            out.cursor_icon = egui::CursorIcon::None;
+            true
+        });
+        if draw {
+            let hotspot = egui::vec2(22.0, 19.0) * (POINTER_SIZE / 64.0);
+            let rect = egui::Rect::from_min_size(pos - hotspot, egui::Vec2::splat(POINTER_SIZE));
+            let painter = ctx.debug_painter();
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+            if let Some(tint) = crate::song_tint(ctx) {
+                painter.image(halo.id(), rect, uv, tint);
+                painter.image(outline.id(), rect, uv, egui::Color32::WHITE);
+            } else {
+                painter.image(texture.id(), rect, uv, egui::Color32::WHITE);
+            }
+        }
+    }));
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+    use egui::{CursorIcon, Event, Shape, pos2};
+
+    #[test]
+    fn cursor_tints_only_the_halo_and_resets() {
+        let ctx = egui::Context::default();
+        install_pointer(&ctx);
+        for tint in [None, Some(egui::Color32::GOLD), None] {
+            crate::set_song_tint(&ctx, tint);
+            let mut out = ctx.run_ui(egui::RawInput {
+                events: vec![Event::PointerMoved(pos2(80., 80.))],
+                ..Default::default()
+            }, |_| {});
+            out.textures_delta.clear();
+            let colors: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => Some(m.vertices[0].color),
+                _ => None,
+            }).collect();
+            assert_eq!(colors, tint.into_iter().chain([egui::Color32::WHITE]).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn only_one_small_arrow_at_the_latest_position() {
+        let ctx = egui::Context::default();
+        install_pointer(&ctx);
+        let frame = |icon, events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| ui.ctx().set_cursor_icon(icon));
+            out.textures_delta.clear();
+            assert!(out.platform_output.cursor_image.is_none());
+            let images = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => Some(m.calc_bounds()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            (out.platform_output.cursor_icon, images)
+        };
+        for (x,icon) in [(100.0, CursorIcon::Default), (250.0, CursorIcon::PointingHand)] {
+            let (os, images) = frame(icon, vec![Event::PointerMoved(pos2(x, 100.0))]);
+            assert_eq!(os, CursorIcon::None);
+            assert_eq!(images.len(), 1);
+            assert!(images[0].width() <= 40.0);
+            assert!((images[0].left() + 13.0 - x).abs() < 1.0);
+        }
+        for icon in [CursorIcon::Text, CursorIcon::ResizeHorizontal, CursorIcon::None] {
+            assert_eq!(frame(icon, vec![Event::PointerMoved(pos2(30., 80.))]), (icon, vec![]));
+        }
+        assert!(frame(CursorIcon::Default, vec![Event::PointerGone]).1.is_empty());
+        let img = pointer_image(HALO);
+        let halo = img[(24, 64)];
+        assert!(halo.b() > halo.r() && halo.a() > 10 && halo.a() < 128);
+    }
+}

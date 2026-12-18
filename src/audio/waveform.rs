@@ -1,9 +1,5 @@
-//! Waveform overview generation (Lacrima's
-//! AudioPlayer.GenerateWaveformAsync): decode the track on a worker
-//! thread and fold the PCM into `BUCKETS` peak amplitudes, normalized
-//! by the global max with a ×1.1 gain and a 0.01 floor
-//! (NormalizeWaveform). The result arrives on the receiver; `cancel`
-//! aborts early when the track changes underneath us.
+//! Decode PCM on a worker. The waveform shows mean stereo energy while
+//! automatic track advance still measures the original mono peaks.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -24,9 +20,9 @@ use symphonia::default::{get_codecs, get_probe};
 use super::player::patch_media;
 use super::stream_cache::StreamCache;
 
-/// Peaks across the whole track (Lacrima's WaveformResolution 4000).
+/// Time buckets across the whole track.
 pub const BUCKETS: usize = 4000;
-/// Peak slots per second before bucketing (20ms granularity).
+/// Analysis slots per second before bucketing (20ms granularity).
 const SLOTS_PER_SEC: u32 = 50;
 /// Regeneration attempts when a decode stops short of the declared
 /// length — a stream that's still downloading or a file mid-write
@@ -40,7 +36,13 @@ const MAX_ATTEMPTS: usize = 4;
 // matches the stored one invalidates the entry.
 // ---------------------------------------------------------------------------
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Overview {
+    pub levels: Vec<f32>,
+    pub silent_tail: f64,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -54,7 +56,7 @@ struct CacheEntry {
     /// waveform is regenerated for the actual audio.
     #[serde(default)]
     dur_secs: f64,
-    waveform: Vec<f32>,
+    waveform: Overview,
 }
 
 /// Lacrima hashes the path with SHA1 (`BinaryMetadataHelper.GetCacheId`);
@@ -121,14 +123,14 @@ fn probe_duration(media: Box<dyn MediaSource>) -> Option<f64> {
         .filter(|d| *d > 0.1)
 }
 
-fn load_cache(path: &Path) -> Option<Vec<f32>> {
+fn load_cache(path: &Path) -> Option<Overview> {
     let p = cache_path(path)?;
     let text = std::fs::read_to_string(&p).ok()?;
     let entry = serde_json::from_str::<CacheEntry>(&text).ok()?;
     let (size, modified) = file_stamp(path);
     if entry.version == CACHE_VERSION
         && entry.buckets == BUCKETS
-        && entry.waveform.len() == BUCKETS
+        && entry.waveform.levels.len() == BUCKETS
         && entry.size == size
         && entry.modified == modified
     {
@@ -153,7 +155,7 @@ fn load_cache(path: &Path) -> Option<Vec<f32>> {
     None
 }
 
-fn save_cache(path: &Path, g: &Gen, waveform: &[f32]) {
+fn save_cache(path: &Path, g: &Gen, waveform: &Overview) {
     let Some(p) = cache_path(path) else { return };
     let (size, modified) = file_stamp(path);
     let entry = CacheEntry {
@@ -162,7 +164,7 @@ fn save_cache(path: &Path, g: &Gen, waveform: &[f32]) {
         size,
         modified,
         dur_secs: g.dur_secs.unwrap_or(0.0),
-        waveform: waveform.to_vec(),
+        waveform: Overview { levels: waveform.levels.clone(), silent_tail: waveform.silent_tail },
     };
     let Ok(json) = serde_json::to_string(&entry) else {
         return;
@@ -177,12 +179,12 @@ fn save_cache(path: &Path, g: &Gen, waveform: &[f32]) {
     }
 }
 
-/// Decode `path` into peak buckets on a worker thread. The finished
+/// Decode `path` into waveform buckets on a worker thread. The finished
 /// `BUCKETS`-long vector arrives on the receiver — served straight from
 /// the disk cache when available; nothing arrives if decoding fails or
 /// `cancel` flips. A decode that ends short of the song's declared
 /// length is retried so a file that was still being written fills in.
-pub fn spawn(path: PathBuf, cancel: Arc<AtomicBool>) -> mpsc::Receiver<Vec<f32>> {
+pub fn spawn(path: PathBuf, cancel: Arc<AtomicBool>) -> mpsc::Receiver<Overview> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("aes-waveform".into())
@@ -230,14 +232,14 @@ pub fn spawn(path: PathBuf, cancel: Arc<AtomicBool>) -> mpsc::Receiver<Vec<f32>>
 ///
 /// When a pass ends before the song's declared length — the download
 /// stalled or the demuxer hit a gap — the worker waits for the shared
-/// cache to gain coverage and regenerates, merging peaks by absolute
+/// cache to gain coverage and regenerates, merging slots by absolute
 /// time so earlier passes' data is never lost (the waveform resumes
 /// where it left off rather than restarting visually).
 pub fn spawn_stream(
     url: String,
     key: String,
     cancel: Arc<AtomicBool>,
-) -> mpsc::Receiver<Vec<f32>> {
+) -> mpsc::Receiver<Overview> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("aes-waveform".into())
@@ -314,35 +316,21 @@ fn wait_for_more(cache: &Arc<StreamCache>, cancel: &AtomicBool) -> bool {
     }
 }
 
-/// Accumulated peaks across generation attempts. `slots` indexes
-/// absolute 20ms positions, so a restarted decode only adds the
-/// positions the earlier pass never reached — re-decoded audio lands
-/// on the same indices and merges by max.
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    peak: f32,
+    power: f32,
+}
+
+/// Keep absolute positions so retries never double-count a cached stream prefix.
+#[derive(Default)]
 struct Gen {
-    /// Per-20ms mono peaks by absolute time index — kept in both
-    /// mapping modes so a short result can be re-scaled over its real
-    /// span at the end.
-    slots: Vec<f32>,
-    /// Buckets mapped by the declared duration (live-fill path).
-    buckets: Vec<f32>,
-    global_max: f32,
+    slots: Vec<Slot>,
     /// Header-declared song length — the reference a generated
     /// waveform is checked against.
     dur_secs: Option<f64>,
     /// Longest decoded span across attempts, in seconds.
     decoded_secs: f64,
-}
-
-impl Default for Gen {
-    fn default() -> Self {
-        Self {
-            slots: Vec::new(),
-            buckets: vec![0.0; BUCKETS],
-            global_max: 0.0,
-            dur_secs: None,
-            decoded_secs: 0.0,
-        }
-    }
 }
 
 impl Gen {
@@ -355,47 +343,59 @@ impl Gen {
         }
     }
 
-    /// Fold the accumulated peaks into the final normalized buckets —
-    /// `buckets` when the declared-length mapping completed, else the
-    /// slots spread over their real decoded span so the waveform still
-    /// covers the bar end-to-end (a lying header or a permanently
-    /// short stream still gets a proper shape).
-    fn finish(&self) -> Option<Vec<f32>> {
-        if self.slots.is_empty() {
-            return None;
-        }
-        let mut buckets = if self.dur_secs.is_some() && self.complete() {
-            self.buckets.clone()
-        } else {
-            let n = self.slots.len();
-            let mut b = vec![0f32; BUCKETS];
-            for (i, &v) in self.slots.iter().enumerate() {
-                let k = (i * BUCKETS / n).min(BUCKETS - 1);
-                if v > b[k] {
-                    b[k] = v;
-                }
+    fn snapshot(&self, span: f64) -> Overview {
+        let mut power = vec![0.0f32; BUCKETS];
+        let mut counts = vec![0usize; BUCKETS];
+        let mut peaks = vec![0.0f32; BUCKETS];
+        let mut max_peak = 0.0f32;
+        // For short clips a single slot can cover several display buckets.
+        let scale = BUCKETS as f64 / span.max(1.);
+        for (i, slot) in self.slots.iter().enumerate() {
+            let start = ((i as f64 * scale) as usize).min(BUCKETS - 1);
+            let end = (((i + 1) as f64 * scale) as usize).clamp(start + 1, BUCKETS);
+            for b in start..end {
+                power[b] += slot.power;
+                counts[b] += 1;
+                peaks[b] = peaks[b].max(slot.peak);
             }
-            b
-        };
-        let g = if self.global_max > 0.0 {
-            self.global_max
-        } else {
-            1.0
-        };
-        for v in &mut buckets {
-            *v = ((*v / g) * 1.1).clamp(0.01, 1.0);
+            max_peak = max_peak.max(slot.peak);
         }
-        Some(buckets)
+        for (v, n) in power.iter_mut().zip(counts) {
+            *v /= n.max(1) as f32;
+        }
+        // Reserve headroom above the 98th percentile. A single loud transient
+        // shouldn't shrink the rest of the track. Ignore unloaded intervals.
+        let mut audible: Vec<_> = power.iter().copied().filter(|v| *v > 0.).collect();
+        if !audible.is_empty() {
+            let rank = (audible.len() - 1) * 98 / 100;
+            let high = *audible.select_nth_unstable_by(rank, f32::total_cmp).1;
+            let mid = audible.len() / 2;
+            let median = *audible.select_nth_unstable_by(mid, f32::total_cmp).1;
+            // Keep a steady, heavily limited mix around half height.
+            let reference = high.max(median * 1.8);
+            for v in &mut power {
+                *v = (*v / (reference * 1.15).max(1e-12)).min(1.);
+            }
+        }
+        let tail = peaks.iter().rev().take_while(|&&v| v < max_peak * 0.05).count();
+        Overview { levels: power, silent_tail: tail as f64 / BUCKETS as f64 }
+    }
+
+    fn finish(&self) -> Option<Overview> {
+        if self.slots.is_empty() { return None; }
+        let span = self.dur_secs.filter(|_| self.complete())
+            .map_or(self.slots.len() as f64, |d| d * SLOTS_PER_SEC as f64);
+        Some(self.snapshot(span))
     }
 }
 
-/// One decode pass over `media`, folding peaks into `g`. Returns false
+/// One decode pass over `media`, folding audio into `g`. Returns false
 /// when probing/setup fails (a retry won't fix it); a pass that ran
 /// but ended short of the declared length leaves `g.complete()` false.
 fn generate(
     media: Box<dyn MediaSource>,
     cancel: &AtomicBool,
-    progress: &mpsc::Sender<Vec<f32>>,
+    progress: &mpsc::Sender<Overview>,
     g: &mut Gen,
 ) -> bool {
     let mss = MediaSourceStream::new(media, Default::default());
@@ -451,37 +451,22 @@ fn generate(
         return false;
     };
 
-    // Peak |mono| per fixed time slot; slots index absolute 20ms
-    // positions so re-runs merge rather than duplicate.
     let slot_frames = (src_rate / SLOTS_PER_SEC).max(1) as usize;
     let mut slot_fill = 0usize;
-    let mut slot_peak = 0f32;
+    let mut slot = Slot::default();
     let mut slot_idx = 0usize;
     let mut last_send = Instant::now();
 
-    let mut close_slot = |g: &mut Gen, slot_peak: f32, slot_idx: usize| {
-        g.global_max = g.global_max.max(slot_peak);
-        if g.slots.len() <= slot_idx {
-            g.slots.resize(slot_idx + 1, 0.0);
-        }
-        if slot_peak > g.slots[slot_idx] {
-            g.slots[slot_idx] = slot_peak;
+    let mut close_slot = |g: &mut Gen, mut slot: Slot, frames: usize, idx: usize| {
+        slot.power /= frames as f32;
+        if idx == g.slots.len() {
+            g.slots.push(slot);
+        } else {
+            g.slots[idx] = slot;
         }
         if let Some(dur) = g.dur_secs {
-            // Streaming mode: the bucket's position is final,
-            // so push throttled snapshots as peaks land.
-            let t = slot_idx as f64 / SLOTS_PER_SEC as f64;
-            let b = ((t / dur * BUCKETS as f64) as usize).min(BUCKETS - 1);
-            if slot_peak > g.buckets[b] {
-                g.buckets[b] = slot_peak;
-            }
-            if last_send.elapsed().as_millis() > 120 && g.global_max > 0.0 {
-                let snap: Vec<f32> = g
-                    .buckets
-                    .iter()
-                    .map(|&v| ((v / g.global_max) * 1.1).clamp(0.0, 1.0))
-                    .collect();
-                let _ = progress.send(snap);
+            if last_send.elapsed().as_millis() > 120 {
+                let _ = progress.send(g.snapshot(dur * SLOTS_PER_SEC as f64));
                 last_send = Instant::now();
             }
         }
@@ -514,20 +499,21 @@ fn generate(
         let mut samples = Vec::with_capacity(decoded.frames() * nch);
         decoded.copy_to_vec_interleaved(&mut samples);
         for frame in samples.chunks(nch) {
-            // Lacrima mixes down to mono (-ac 1) before peaking.
+            // Square before averaging channels so opposite phases stay audible.
             let mono: f32 = frame.iter().sum::<f32>() / frame.len() as f32;
-            slot_peak = slot_peak.max(mono.abs());
+            slot.peak = slot.peak.max(mono.abs());
+            slot.power += frame.iter().map(|x| x * x).sum::<f32>() / frame.len() as f32;
             slot_fill += 1;
             if slot_fill >= slot_frames {
-                close_slot(g, slot_peak, slot_idx);
-                slot_peak = 0.0;
+                close_slot(g, slot, slot_fill, slot_idx);
+                slot = Slot::default();
                 slot_fill = 0;
                 slot_idx += 1;
             }
         }
     }
     if slot_fill > 0 {
-        close_slot(g, slot_peak, slot_idx);
+        close_slot(g, slot, slot_fill, slot_idx);
         slot_idx += 1;
     }
     g.decoded_secs = g
@@ -539,6 +525,51 @@ fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_peaks_do_not_hide_quiet_audio_or_change_silence_detection() {
+        let mut g = Gen::default();
+        for power in [0.01, 0.16, 0.04] {
+            g.slots.extend([Slot { power, peak: 1. }; 100]);
+        }
+        g.slots.extend([Slot::default(); 100]);
+        let overview = g.finish().unwrap();
+        assert_eq!(overview.silent_tail, 0.25);
+        let v = overview.levels;
+        assert!(v[200] < 0.1 && v[1500] > 0.8 && v[2500] < 0.3);
+        assert!(v[3000..].iter().all(|&x| x == 0.));
+    }
+
+    #[test]
+    fn stream_and_final_levels_agree_for_a_long_track() {
+        let mut g = Gen { dur_secs: Some(2000.), decoded_secs: 2000., ..Gen::default() };
+        g.slots = vec![Slot { power: 0.01, peak: 0.5 }; 100000];
+        g.slots[0].power = 0.2;
+        g.slots[25..50].fill(Slot { power: 0.2, peak: 0.5 });
+        let live = g.snapshot(100000.);
+        assert_eq!(live.levels, g.finish().unwrap().levels);
+        assert!(live.levels.iter().all(|v| v.is_finite()));
+        assert!(live.levels[1] > live.levels[0] && live.levels[0] > live.levels[2]);
+    }
+
+    #[test]
+    #[ignore = "AES_WAVE_TEST points to a local audio file"]
+    fn inspect_decoded_waveform() {
+        let f = std::fs::File::open(std::env::var_os("AES_WAVE_TEST").unwrap()).unwrap();
+        let mut g = Gen::default();
+        let (tx, _rx) = mpsc::channel();
+        generate(patch_media(Box::new(f)), &AtomicBool::new(false), &tx, &mut g);
+        let levels = g.finish().unwrap().levels;
+        for n in [140, 275] {
+            let mut bars: Vec<_> = (0..n).map(|i| {
+                let slice = &levels[i * BUCKETS / n..(i + 1) * BUCKETS / n];
+                slice.iter().sum::<f32>() / slice.len() as f32
+            }).collect();
+            bars.sort_by(f32::total_cmp);
+            println!("{n} bars, 10th/50th/90th percentile heights {:.3}/{:.3}/{:.3}", bars[n/10], bars[n/2], bars[n*9/10]);
+            assert!(bars.iter().all(|v| (0.0..=1.0).contains(v)));
+        }
+    }
 
     /// Regression: `wait_for_more`'s no-live arm used to call
     /// `cache.len()` while still holding `cache.inner()` — locking a
