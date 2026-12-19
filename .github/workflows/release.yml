@@ -52,37 +52,6 @@ jobs:
         with:
           ref: ${{ steps.resolve.outputs.sha }}
 
-      - uses: actions/checkout@v6
-        with:
-          repository: aruantec/AruanPSP
-          path: AruanPSP
-          persist-credentials: false
-      - uses: actions/checkout@v6
-        with:
-          repository: aruantec/AES_Arcade
-          path: AruanArcade
-          persist-credentials: false
-
-      - uses: actions/checkout@v6
-        with:
-          repository: aruantec/AES_PS2
-          path: AruanPS2
-          persist-credentials: false
-
-      - uses: actions/checkout@v6
-        with:
-          repository: aruantec/AES_DOS
-          path: AruanDOS
-          persist-credentials: false
-
-      - name: Prepare embedded PS2, PSP, DOS and arcade cores
-        shell: bash
-        run: |
-          mv AruanDOS ../AruanDOS
-          mv AruanPS2 ../AruanPS2
-          mv AruanPSP ../AruanPSP
-          mv AruanArcade ../AruanArcade
-
       # The tag is the single version input. The app reports it through
       # AES_VERSION (updater::current_version: footer + updater). Cargo
       # only accepts MAJOR.MINOR.PATCH[-pre] package versions, so only a
@@ -134,6 +103,13 @@ jobs:
             sleep 10
           done
           exit 1
+
+      - name: Verify embedded core sources
+        shell: bash
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
+          cargo metadata --format-version 1 --locked --filter-platform "$host" |
+            python .github/check-core-sources.py
 
       - name: Test
         run: cargo test --release --locked

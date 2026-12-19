@@ -11,6 +11,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Stroke, Vec2}
 pub enum Kind {
     Url,
     Playlist,
+    Channel,
 }
 
 pub struct UrlPrompt {
@@ -25,6 +26,7 @@ pub struct UrlPrompt {
     /// Set while a playlist expansion is in flight (Lacrima's
     /// IsAddingPlaylist) — blocks re-entry.
     pub playlist_busy: bool,
+    pub after: Option<String>,
     /// Pass the prompt last drew in. A second `ui` call in the same
     /// pass is ignored: two copies of the textbox each re-take focus
     /// from the other every frame, so typed text reached neither.
@@ -40,14 +42,16 @@ impl UrlPrompt {
             shown: false,
             want_focus: false,
             playlist_busy: false,
+            after: None,
             drawn_pass: None,
         }
     }
 
     pub fn open(&mut self, kind: Kind, ctx: &egui::Context) {
-        if self.playlist_busy && kind == Kind::Playlist {
+        if self.playlist_busy {
             return;
         }
+        self.after = None;
         self.kind = kind;
         self.text.clear();
         self.open = true;
@@ -117,7 +121,8 @@ impl UrlPrompt {
         // Centered column: "Enter Url" + the rounded textbox.
         let (title, hint, icon_list) = match self.kind {
             Kind::Url => ("Enter Url", "Enter Url here", false),
-            Kind::Playlist => ("Enter Url", "Enter Playlist Url here", true),
+            Kind::Playlist => ("Enter Url", "Playlist or YouTube channel URL", true),
+            Kind::Channel => ("Add YouTube Channel", "Channel URL or @handle", true),
         };
         // Capped to the content width — the mini shell is narrower
         // than the 450px pill and clipped both ends of it.
@@ -256,6 +261,9 @@ impl UrlPrompt {
         }
         // Only Enter (submit) and Esc (dismiss) close it — Lacrima's
         // popup processes the text on close either way.
+        if self.kind == Kind::Channel && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.text.clear();
+        }
         if ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
             self.shown = false;
         }

@@ -484,6 +484,7 @@ pub struct Emulation {
     pub emulators: std::collections::BTreeMap<String, String>,
     /// Game file paths keyed by section key (e.g. "X360" → roms).
     pub games: std::collections::BTreeMap<String, Vec<String>>,
+    pub arcade_system: String,
     /// Console-section keys in the user's drag order (Lacrima's
     /// EmulationViewModel "AlbumOrder") — applied over the catalog
     /// order, unknown sections appended.
@@ -525,6 +526,8 @@ pub struct Emulation {
     /// `Emulators/SATURN/AruanGEN/bios`) instead of its built-in start-up.
     /// Off by default; a missing file falls back at launch.
     pub saturn_real_bios: bool,
+    /// Attempt the disc region's optional GameCube startup ROM.
+    pub gcn_real_bios: bool,
     /// The Dreamcast's system language (what games read from the
     /// console's settings): 0 = Default (English with the built-in
     /// start-up, the BIOS's own setting with the real BIOS), 1-6 =
@@ -582,9 +585,19 @@ impl Default for PadMap {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PadSource {
+    #[default]
+    Auto,
+    XInput,
+    DirectInput,
+    WindowsGamingInput,
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct PadProfile {
+    pub source: PadSource,
     pub name: String,
     pub pads: [PadMap; 4],
 }
@@ -754,6 +767,8 @@ pub struct RenderOpts {
     pub dc_smooth: bool,
     /// Edge-aware presentation filter in the Arcade section.
     pub arcade_smooth: bool,
+    /// Model 2 polygon sampling. 0 nearest, 1 bilinear, 2 bilinear with four samples.
+    pub model2_filter: u8,
     /// Saturn internal resolution (embedded AruanGEN, GPU renderer): 0 =
     /// Auto (the default), 1..=4 fixed (the Rendering panel and the Saturn
     /// "Internal Resolution" context menu).
@@ -764,6 +779,13 @@ pub struct RenderOpts {
     pub psp_upscale: u8,
     /// Bilinear filtering for PSP sprites and pretransformed 2D textures.
     pub psp_smooth_2d: bool,
+    /// GameCube GPU resolution (0 = automatic) and scanout filters.
+    pub gcn_upscale: u8,
+    pub gcn_smooth: bool,
+    pub gcn_aa: bool,
+    pub gcn_sharpness: u8,
+    pub gcn_deblur: bool,
+    pub gcn_deinterlace: u8,
     /// Reconstruct low-resolution Saturn edges at presentation time.
     pub saturn_smooth: bool,
     /// N64 port 1 accessory, the section default (`n64::ACC_*`: 0 Auto
@@ -805,10 +827,17 @@ impl Default for RenderOpts {
             dc_upscale: 0,
             dc_smooth: false,
             arcade_smooth: false,
+            model2_filter: 2,
             saturn_upscale: 0,
             ps2_upscale: 0,
             psp_upscale: 0,
             psp_smooth_2d: false,
+            gcn_upscale: 0,
+            gcn_smooth: true,
+            gcn_aa: false,
+            gcn_sharpness: 0,
+            gcn_deblur: false,
+            gcn_deinterlace: 0,
             saturn_smooth: false,
             n64_accessory: 0,
             n64_rumble: true,
@@ -834,6 +863,7 @@ impl Default for Emulation {
                 .unwrap_or_default(),
             emulators: Default::default(),
             games: Default::default(),
+            arcade_system: String::new(),
             section_order: Default::default(),
             default_handlers: Default::default(),
             three_ds_layout: 0,
@@ -846,6 +876,7 @@ impl Default for Emulation {
             sega32x_real_bios: false,
             dc_real_bios: false,
             saturn_real_bios: false,
+            gcn_real_bios: true,
             dc_language: 0,
             ps2_language: 0,
             selected_snes_core: String::new(),
@@ -916,6 +947,8 @@ pub struct Ui {
     /// progress bars (carousel + mini seek/volume). Off keeps the
     /// plain fill look.
     pub progress_knob: bool,
+    /// Draw the AES arrow and halo in place of the system pointer.
+    pub custom_cursor: bool,
     /// "Mini buttons" (UI tab) — the mini shell's media-controls
     /// scale on top of its bar-height sizing: 1.0 is the tuned look,
     /// ~0.7 is the minimum, ~1.5 fills the bar without the play
@@ -929,6 +962,7 @@ impl Default for Ui {
             scale_factor: 1.0,
             scale_manual: None,
             progress_knob: false,
+            custom_cursor: true,
             mini_btn_scale: 1.0,
         }
     }
@@ -1142,6 +1176,21 @@ mod tests {
     /// before the option existed; persisted on its own key. The real-BIOS
     /// choice defaults to off, also for older files.
     #[test]
+    fn gamecube_render_defaults_and_round_trip() {
+        let mut opts: RenderOpts = serde_json::from_str("{}").unwrap();
+        assert_eq!(opts.gcn_upscale, 0);
+        assert!(opts.gcn_smooth);
+        opts.gcn_upscale = 4;
+        opts.gcn_smooth = false;
+        opts.gcn_aa = true;
+        opts.gcn_deblur = true;
+        opts.gcn_sharpness = 3;
+        opts.gcn_deinterlace = 4;
+        let stored = serde_json::to_string(&opts).unwrap();
+        assert!(serde_json::from_str::<RenderOpts>(&stored).unwrap() == opts);
+    }
+
+    #[test]
     fn psp_scale_round_trip() {
         let mut opts: RenderOpts = serde_json::from_str("{}").unwrap();
         assert_eq!(opts.psp_upscale, 0);
@@ -1161,6 +1210,7 @@ mod tests {
         assert_eq!(back.saturn_upscale, 4);
         let e: Emulation = serde_json::from_str("{}").unwrap();
         assert!(!e.saturn_real_bios);
+        assert!(e.gcn_real_bios);
     }
 
     /// Dreamcast internal resolution: Auto by default and for files
@@ -1215,6 +1265,15 @@ mod tests {
     /// Volume persists: it round-trips through Settings.json and a
     /// pre-Volume settings file defaults to the knob's 0.8 instead
     /// of deserializing to 0 (silence on upgrade).
+    #[test]
+    fn custom_cursor_defaults_on_and_persists_when_disabled() {
+        let mut ui: Ui = serde_json::from_str(r#"{"ProgressKnob":true}"#).unwrap();
+        assert!(ui.custom_cursor && ui.progress_knob);
+        ui.custom_cursor = false;
+        let saved = serde_json::to_string(&ui).unwrap();
+        assert!(!serde_json::from_str::<Ui>(&saved).unwrap().custom_cursor);
+    }
+
     #[test]
     fn song_tint_defaults_on_and_persists_when_disabled() {
         let mut effects: Effects = serde_json::from_str("{}").unwrap();

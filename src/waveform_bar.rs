@@ -4,31 +4,42 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2,
 };
 
-// Layout constants are the MusicView.axaml bindings / control
-// defaults, in base units scaled by `s` at draw time.
-const V_OFFSET: f32 = 5.0; // WaveformVerticalOffset
-const INDICATOR_W: f32 = 2.0;
-const MIN_BAR_H: f32 = 1.5;
-const SPINNER_R: f32 = 15.0; // LoadingIndicatorSize 30 / 2
+const SPINNER_R: f32 = 15.0;
 const SPINNER_SPOKES: usize = 12;
 
-const PLAYED: Color32 = Color32::from_rgb(77, 227, 255);
-const UNPLAYED: Color32 = Color32::from_rgb(84, 84, 84);
-const INDICATOR: Color32 = Color32::from_rgb(212, 250, 255);
+const UNPLAYED: Color32 = Color32::from_gray(84);
+const INDICATOR: Color32 = Color32::WHITE;
 
-// Grey artwork can disappear against the unplayed bars. Compare
-// before brightening so a near match gets the familiar cyan instead.
-fn progress_color(accent: Option<Color32>) -> Color32 {
-    let Some(c) = accent else { return PLAYED };
-    let rgb = [c.r(), c.g(), c.b()].map(f32::from);
-    let [r, g, b] = rgb;
-    let dr = r - f32::from(UNPLAYED.r());
-    let dg = g - f32::from(UNPLAYED.g());
-    let db = b - f32::from(UNPLAYED.b());
-    if dr * dr + dg * dg + db * db < 85. * 85. {
-        return PLAYED;
+struct WaveColors {
+    start: Color32,
+    tint: Color32,
+    fade: Color32,
+}
+
+impl WaveColors {
+    fn new(accent: Option<Color32>) -> Self {
+        let Some(tint) = accent.map(readable_accent) else {
+            return Self { start: Color32::from_gray(215), tint: Color32::from_gray(215), fade: UNPLAYED };
+        };
+        // Rotate the cover hue once per frame. Green leads in from lime
+        // and trails through cyan. Other artwork shifts the whole ramp.
+        let hsv = egui::ecolor::Hsva::from(tint);
+        let shifted = |turns: f32| Color32::from(egui::ecolor::Hsva {
+            h: (hsv.h + turns).rem_euclid(1.), ..hsv
+        });
+        Self { start: shifted(-1. / 8.), tint, fade: shifted(1. / 6.) }
     }
-    readable_accent(c)
+
+    fn at(&self, t: f32, progress: f32) -> Color32 {
+        let ahead = t - progress;
+        if ahead <= 0. {
+            self.start.lerp_to_gamma(self.tint, t / progress.max(f32::EPSILON))
+        } else if ahead < 0.09 {
+            self.tint.lerp_to_gamma(self.fade, ahead / 0.09)
+        } else {
+            self.fade.lerp_to_gamma(UNPLAYED, ((ahead - 0.18) / 0.12).clamp(0., 1.))
+        }
+    }
 }
 
 // Lift dark artwork toward white while retaining its hue on black surfaces.
@@ -51,11 +62,116 @@ fn bar_level(levels: &[f32]) -> f32 {
     levels.iter().sum::<f32>() / levels.len().max(1) as f32
 }
 
+// Long, mastered mixes can have almost constant mean power. Measure the
+// visible columns in dB, then fit the central 96% to the drawing area.
+// Unbuffered parts of a stream must not set the noise floor.
+fn envelope(waveform: &[f32], count: usize) -> Vec<f32> {
+    envelope_prefix(waveform, count, count)
+}
+
+fn envelope_prefix(waveform: &[f32], width: usize, count: usize) -> Vec<f32> {
+    let mut db = Vec::with_capacity(count);
+    for i in 0..count {
+        let start = i * waveform.len() / width;
+        let end = ((i + 1) * waveform.len() / width).max(start + 1).min(waveform.len());
+        let power = bar_level(&waveform[start..end]);
+        db.push(10. * power.clamp(1e-6, 1.).log10());
+    }
+    let mut levels = Vec::with_capacity(count);
+    for i in 0..count {
+        if db[i] <= -40. {
+            levels.push(-60.);
+            continue;
+        }
+        let at = |d| {
+            let neighbor = db[i.saturating_add_signed(d).min(count - 1)];
+            if neighbor <= -40. { db[i] } else { neighbor }
+        };
+        levels.push((at(-2) + 2. * at(-1) + 3. * db[i] + 2. * at(1) + at(2)) / 9.);
+    }
+    db.clear();
+    db.extend(levels.iter().copied().filter(|v| *v > -40.));
+    if db.is_empty() {
+        levels.fill(0.);
+        return levels;
+    }
+    let trim = db.len() / 50;
+    let last = db.len() - 1 - trim;
+    let low = *db.select_nth_unstable_by(trim, f32::total_cmp).1;
+    let high = *db.select_nth_unstable_by(last, f32::total_cmp).1;
+    // Keep steady tones visible without exaggerating tiny fluctuations.
+    let span = (high - low).max(2.);
+    let floor = (low + high - span) * 0.5;
+    for v in &mut levels {
+        *v = ((*v - floor) / span).clamp(0., 1.).powf(0.92);
+    }
+    levels
+}
+
+// The volume range of a partially decoded song changes on every update.
+// Capture each column once, after normalization, so later chunks can never
+// pump the part already on screen. Both players share this timeline.
+#[derive(Default)]
+struct Fill {
+    elapsed: f32,
+    decoded: usize,
+    complete: bool,
+    width: usize,
+    columns: Vec<(f32, f32)>, // normalized height and start time
+    settle: Option<f32>,
+}
+
+impl Fill {
+    const RISE: f32 = 0.24;
+    const SETTLE: f32 = 0.48;
+
+    fn ease(t: f32) -> f32 {
+        let t = t.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    }
+
+    fn extend(&mut self, waveform: &[f32], count: usize) {
+        if waveform.is_empty() || self.settle.is_some() { return; }
+        // Keep the time buckets fixed during resizes and view transitions.
+        if self.width == 0 { self.width = count; }
+        let ready = if self.complete { self.width } else {
+            self.decoded.min(waveform.len()) * self.width / waveform.len()
+        };
+        let first = self.columns.len();
+        if ready > first {
+            let targets = envelope_prefix(waveform, self.width, ready);
+            let delay = if first == 0 && self.complete { 0.34 } else { 0.13 };
+            let step = (delay / (ready - first) as f32).min(0.022);
+            let start = self.elapsed.max(self.columns.last().map_or(0., |c| c.1));
+            for (i, &target) in targets[first..].iter().enumerate() {
+                self.columns.push((target, start + step * i as f32));
+            }
+        }
+        if self.complete {
+            self.settle = self.columns.last().map(|c| c.1 + Self::RISE);
+        }
+    }
+
+    fn heights(&self, waveform: &[f32], count: usize) -> Vec<f32> {
+        let blend = self.settle.map_or(0., |start| Self::ease((self.elapsed - start) / Self::SETTLE));
+        let mut heights = if blend > 0. { envelope(waveform, count) } else { vec![0.; count] };
+        for (i, value) in heights.iter_mut().enumerate() {
+            let index = (2 * i + 1) * self.width / (2 * count);
+            if let Some(&(target, start)) = self.columns.get(index) {
+                let shown = target * Self::ease((self.elapsed - start) / Self::RISE);
+                *value = egui::lerp(shown..=*value, blend);
+            }
+        }
+        heights
+    }
+}
+
 /// Scrub state: while the pointer is held the bar previews `scrub`
 /// seconds locally (Lacrima's _dragValue); the player only hears
 /// about it on release.
 #[derive(Default)]
 pub struct WaveformBar {
+    fill: Option<Fill>,
     scrub: Option<f64>,
     /// Released scrub target shown until the player reports it — seek
     /// applies asynchronously, so reverting to `position` instantly
@@ -66,6 +182,25 @@ pub struct WaveformBar {
 impl WaveformBar {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn begin_track(&mut self) {
+        self.fill = Some(Fill::default());
+        self.pending = None;
+        self.scrub = None;
+    }
+
+    // Tick once per app frame, including during transitions where both
+    // players can paint. Limit a single step after a stalled download.
+    pub fn advance(&mut self, dt: f32, decoded: usize, complete: bool) {
+        if let Some(fill) = &mut self.fill {
+            fill.elapsed += dt.clamp(0., 0.05);
+            fill.decoded = decoded;
+            fill.complete = complete;
+            if fill.settle.is_some_and(|start| fill.elapsed >= start + Fill::SETTLE) {
+                self.fill = None;
+            }
+        }
     }
 
     /// Paint + interact. `position`/`duration` are seconds. Returns the
@@ -84,7 +219,7 @@ impl WaveformBar {
         interactive: bool,
         s: f32,
     ) -> Option<f64> {
-        let played = progress_color(accent);
+        let colors = WaveColors::new(accent);
         let mut seek = None;
         let painter = ui.painter();
         let font = FontId::proportional(22. * s);
@@ -136,104 +271,70 @@ impl WaveformBar {
             0.0
         };
 
-        // --- Bars (DrawWaveformSection, symmetric solid mode) ---------
+        // One sample per visible column. Smooth the envelope over adjacent
+        // samples without changing the horizontal time scale.
         let h = rect.height();
-        let avail_h = (h - V_OFFSET * s).max(0.0);
-        let center_y = rect.min.y + (h + V_OFFSET * s) * 0.5;
-        let indicator_x = (rect.min.x + progress * rect.width()).round();
+        let indicator_x = rect.left() + progress * rect.width();
+        let p = painter.with_clip_rect(rect);
+        let count = (rect.width() / (11.5 * s).max(4.)).round().max(1.) as usize;
+        let pitch = rect.width() / count as f32;
+        let width = pitch * 0.61;
+        let center_y = rect.center().y;
+        let levels = if let Some(fill) = &mut self.fill {
+            fill.extend(waveform, count);
+            if fill.settle.is_some() || fill.columns.last().is_some_and(|c| fill.elapsed < c.1 + Fill::RISE) {
+                ui.ctx().request_repaint();
+            }
+            fill.heights(waveform, count)
+        } else {
+            envelope(waveform, count)
+        };
 
-        if !waveform.is_empty() && avail_h > 0.0 {
-            let count = waveform.len();
-            // Leave a clear gap between neighboring capsules at every scale.
-            let slot = (4.0 * s).max(3.0);
-            let bar_w = slot * 0.58;
-            let n_bars = ((rect.width() + slot - bar_w) / slot).floor() as usize;
-            let radius = (bar_w * 0.5).min(2.5 * s);
-            let min_h = bar_w.max(MIN_BAR_H * s);
-            for pass in 0..2 {
-                let base = if pass == 0 { UNPLAYED } else { played };
-                let sheen = if pass == 0 { 0.035 } else { 0.12 };
-                let p = match pass {
-                    0 => painter.with_clip_rect(rect),
-                    _ => painter.with_clip_rect(Rect::from_min_max(
-                        rect.min,
-                        Pos2::new(indicator_x, rect.max.y),
-                    )),
-                };
-                for b in 0..n_bars {
-                    let i0 = b * count / n_bars;
-                    let i1 = (((b + 1) * count) / n_bars).max(i0 + 1).min(count);
-                    let v = bar_level(&waveform[i0..i1]);
-                    let bar_h = (v * avail_h).clamp(0.0, avail_h).max(min_h);
-                    let cx = rect.min.x + (b as f32 + 0.5) * slot;
-                    let r = Rect::from_center_size(
-                        Pos2::new(cx, center_y),
-                        Vec2::new(bar_w, bar_h),
-                    );
-                    if r.min.x >= rect.max.x {
-                        break;
+        // Fade the light vertically behind the bars in a single mesh.
+        let mut glow = egui::epaint::Mesh::default();
+        let layer = p.add(Shape::Noop);
+        for (i, &level) in levels.iter().enumerate() {
+            let height = (0.075 + level * 0.695) * h;
+            let t = (i as f32 + 0.5) / count as f32;
+            let x = rect.left() + t * rect.width();
+            let color = colors.at(t, progress);
+            let bar = Rect::from_center_size(Pos2::new(x, center_y), Vec2::new(width, height));
+            p.rect_filled(bar, width.min(height) * 0.5, color.gamma_multiply(alpha));
+
+            if color != UNPLAYED {
+                let idx = glow.vertices.len() as u32;
+                let edge = (i.min(count - 1 - i) as f32 * 0.5).min(1.);
+                let lit = color.gamma_multiply((0.035 + 0.155 * level) * alpha * edge);
+                let radius = (height * 0.5 + h * 0.22).min(h * 0.5);
+                for (y, tint) in [(center_y - radius, Color32::TRANSPARENT),
+                    (center_y, lit), (center_y + radius, Color32::TRANSPARENT)]
+                {
+                    glow.colored_vertex(Pos2::new(x, y), tint);
+                }
+                if idx > 0 {
+                    for a in [idx - 3, idx - 2] {
+                        glow.add_triangle(a, a + 1, a + 3);
+                        glow.add_triangle(a + 3, a + 1, a + 4);
                     }
-                    p.rect_filled(r, radius, base.gamma_multiply(alpha));
-                    // Sheen: a lighter cap at the bar's top edge.
-                    let cap = Rect::from_min_max(
-                        r.min,
-                        Pos2::new(r.max.x, r.min.y + (bar_h * 0.22).max(2.0 * s)),
-                    );
-                    p.rect_filled(
-                        cap,
-                        egui::CornerRadius {
-                            nw: radius as u8,
-                            ne: radius as u8,
-                            sw: 0,
-                            se: 0,
-                        },
-                        Color32::WHITE.gamma_multiply(sheen * alpha),
-                    );
                 }
             }
-            // Soft glow band around the playhead — two triangles fading
-            // from the indicator color to transparent at the edges.
-            let glow_w = 10.0 * s;
-            let mut gm = egui::epaint::Mesh::default();
-            let gc = |a: f32| {
-                played.gamma_multiply(a * alpha)
-            };
-            for (x, a) in [
-                (indicator_x - glow_w, 0.0),
-                (indicator_x, 0.16),
-                (indicator_x + glow_w, 0.0),
-            ] {
-                gm.vertices.push(egui::epaint::Vertex {
-                    pos: Pos2::new(x, rect.min.y),
-                    uv: egui::epaint::WHITE_UV,
-                    color: gc(a),
-                });
-                gm.vertices.push(egui::epaint::Vertex {
-                    pos: Pos2::new(x, rect.max.y),
-                    uv: egui::epaint::WHITE_UV,
-                    color: gc(a),
-                });
-            }
-            gm.indices
-                .extend_from_slice(&[0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4]);
-            painter.add(Shape::Mesh(std::sync::Arc::new(gm)));
+        }
+        if !glow.indices.is_empty() {
+            p.set(layer, Shape::mesh(glow));
         }
 
-        // Indicator: full-height 2px line at the playhead.
-        painter.rect_filled(
-            Rect::from_min_size(
-                Pos2::new(indicator_x - 1.0, rect.min.y),
-                Vec2::new(INDICATOR_W, h),
-            ),
-            0.0,
-            INDICATOR.gamma_multiply(alpha),
-        );
-
-        // Triangle hanging above the playhead, tip 2px off the bar top
-        // (base at TriangleOffset, apex base+TriangleHeight).
-        let pin = Pos2::new(indicator_x, rect.top());
-        painter.circle_filled(pin, 11. * s, played.gamma_multiply(0.17 * alpha));
-        painter.circle_filled(pin, 5. * s, INDICATOR.gamma_multiply(alpha));
+        // Draw the pin outside the bars' clip so both endpoints stay round.
+        let pin = Pos2::new(indicator_x, rect.top() + h * 0.09);
+        let stem = Rect::from_min_max(Pos2::new(pin.x - 1.9 * s, pin.y),
+            Pos2::new(pin.x + 1.9 * s, rect.bottom()));
+        let halo = colors.tint;
+        for (r, strength) in [(11., 0.07), (6., 0.16), (3., 0.32)] {
+            let tint = halo.gamma_multiply(alpha * strength);
+            painter.rect_filled(stem.expand2(Vec2::new(r * s, 0.)), r * s, tint);
+            painter.circle_filled(pin, (6. + r) * s, tint);
+        }
+        painter.rect_filled(stem, 2. * s, INDICATOR.gamma_multiply(alpha));
+        painter.circle_filled(pin, 6. * s, INDICATOR.gamma_multiply(alpha));
 
         let tip_x = if self.scrub.is_some() {
             ui.ctx().input(|i| i.pointer.interact_pos())
@@ -256,8 +357,8 @@ impl WaveformBar {
             }
         }
 
-        // Loading spinner while the waveform decodes.
-        if loading {
+        // Once the first data arrives the sweep itself shows progress.
+        if loading && waveform.is_empty() {
             self.loading(ui, rect, alpha, s);
         }
 
@@ -414,6 +515,150 @@ mod tests {
     use super::*;
 
     #[test]
+    fn waveform_mirrors_full_width_bars_at_both_player_sizes() {
+        let ctx = egui::Context::default();
+        let levels: Vec<_> = (0..1000).map(|i| (i % 200) as f32 / 200.).collect();
+        for (width, height, s) in [(1650., 60., 1.), (880., 46., 0.74)] {
+            let rect = Rect::from_min_size(egui::pos2(40., 90.), egui::vec2(width, height));
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1800., 240.))),
+                ..Default::default()
+            }, |ui| {
+                WaveformBar::new().ui(ui, rect, &levels, Some(Color32::GREEN), 35., 100., false, 1., true, s);
+            });
+            out.textures_delta.clear();
+            let bars: Vec<_> = out.shapes.iter().filter_map(|sh| match &sh.shape {
+                Shape::Rect(r) if r.fill.a() == 255 && r.rect.width() > 5. * s => Some(r),
+                _ => None,
+            }).collect();
+            assert!((80..=135).contains(&bars.len()), "got {} bars", bars.len());
+            let pitch = bars[1].rect.center().x - bars[0].rect.center().x;
+            for bar in &bars {
+                assert!((bar.rect.center().y - rect.center().y).abs() < 0.01);
+                assert!((bar.rect.width() - pitch * 0.61).abs() < 0.01);
+                assert!(rect.contains_rect(bar.rect));
+            }
+            assert!(bars.iter().any(|b| b.rect.height() > height * 0.45));
+            assert!(bars.iter().any(|b| b.rect.height() < height * 0.1));
+            assert!(bars[0].fill.r() > 200 && bars[0].fill.g() > 225);
+            assert!(bars.iter().any(|b| b.fill.g() > 220 && b.fill.b() > 220 && b.fill.r() < 40));
+            assert_eq!(bars.last().unwrap().fill, UNPLAYED);
+            assert!(out.shapes.iter().any(|sh| matches!(&sh.shape,
+                Shape::Circle(c) if c.fill == Color32::WHITE && c.center.y < rect.center().y)));
+        }
+    }
+
+    #[test]
+    fn compressed_mix_uses_the_full_height_at_both_sizes() {
+        let ctx = egui::Context::default();
+        for (width, height, s) in [(1650., 60., 1.), (880., 46., 0.74)] {
+            let rect = Rect::from_min_size(egui::pos2(40., 90.), egui::vec2(width, height));
+            let levels: Vec<_> = (0..4000).map(|i| 0.19 + 0.08 * (i as f32 * 0.01).sin()).collect();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                WaveformBar::new().ui(ui, rect, &levels, None, 0., 100., false, 1., true, s);
+            });
+            out.textures_delta.clear();
+            let heights: Vec<_> = out.shapes.iter().filter_map(|sh| match &sh.shape {
+                Shape::Rect(r) if r.fill == UNPLAYED => Some(r.rect.height() / height),
+                _ => None,
+            }).collect();
+            assert!(heights.iter().any(|&v| v >= 0.70));
+            assert!(heights.iter().any(|&v| v < 0.12));
+            assert!(heights.iter().all(|&v| (0.06..=0.82).contains(&v)));
+        }
+    }
+
+    #[test]
+    fn later_chunks_do_not_rescale_the_already_visible_bars() {
+        let ctx = egui::Context::default();
+        let mut bar = WaveformBar::new();
+        let rect = Rect::from_min_size(egui::pos2(40., 90.), egui::vec2(1338., 60.));
+        bar.begin_track();
+        let mut frame = |levels: &[f32], decoded: usize| {
+            bar.advance(1. / 60., decoded, false);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                bar.ui(ui, rect, levels, None, 0., 100., true, 1., true, 1.);
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill.a() == 255 && r.rect.width() > 5. => Some(r.rect.height()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut mix = vec![0.; 4000];
+        for (i, v) in mix[..1200].iter_mut().enumerate() {
+            *v = 0.1 + (i % 200) as f32 * 0.0005;
+        }
+        for _ in 0..30 { frame(&mix, 1200); }
+        let first = frame(&mix, 1200);
+        assert!(first[..30].iter().any(|h| *h > 18.));
+        mix[1200..2400].fill(0.9);
+        for _ in 0..30 { frame(&mix, 2400); }
+        let louder = frame(&mix, 2400);
+        assert_eq!(&first[..30], &louder[..30]);
+        mix[2400..3400].fill(0.01);
+        for _ in 0..30 { frame(&mix, 3400); }
+        let quieter = frame(&mix, 3400);
+        assert_eq!(&first[..30], &quieter[..30]);
+    }
+
+    #[test]
+    fn fill_sweeps_in_order_then_settles_without_overshoot() {
+        let levels: Vec<_> = (0..4000).map(|i| if i < 2000 { 0.1 } else { 0.8 }).collect();
+        let mut fill = Fill { decoded: 2000, ..Default::default() };
+        fill.extend(&levels, 100);
+        assert!(fill.heights(&levels, 100).iter().all(|&v| v == 0.));
+        fill.elapsed = 0.09;
+        let early = fill.heights(&levels, 100);
+        assert!(early[0] > early[22] && early[22] > 0. && early[49] == 0.);
+        fill.elapsed = 0.6;
+        let before = fill.heights(&levels, 100);
+        assert!(before[0] > 0. && before[50..].iter().all(|&v| v == 0.));
+        fill.complete = true;
+        fill.extend(&levels, 100);
+        assert_eq!(before, fill.heights(&levels, 100));
+        let target = envelope(&levels, 100);
+        let mut last = before;
+        for _ in 0..65 {
+            fill.elapsed += 1. / 60.;
+            let next = fill.heights(&levels, 100);
+            assert!(next[0] <= last[0] && next[75] >= last[75]);
+            assert!(next.iter().zip(&last).all(|(a,b)| (a-b).abs() < 0.11));
+            last = next;
+        }
+        assert_eq!(last, target);
+        assert_eq!(fill.heights(&levels, 80), envelope(&levels, 80));
+    }
+
+    #[test]
+    fn cached_track_grows_once_and_next_track_starts_empty() {
+        let mut bar = WaveformBar::new();
+        bar.begin_track();
+        bar.advance(0., 4000, true);
+        let levels = vec![0.4; 4000];
+        let fill = bar.fill.as_mut().unwrap();
+        fill.extend(&levels, 100);
+        fill.elapsed = 0.20;
+        let preview = fill.heights(&levels, 100);
+        assert!(preview[0] > 0. && preview[99] == 0.);
+        for _ in 0..80 { bar.advance(1. / 60., 4000, true); }
+        assert!(bar.fill.is_none());
+        bar.begin_track();
+        assert_eq!(bar.fill.unwrap().heights(&[], 100), vec![0.; 100]);
+    }
+
+    #[test]
+    fn unloaded_stream_tail_and_silence_stay_at_the_baseline() {
+        assert_eq!(envelope(&[], 3), vec![0.; 3]);
+        assert_eq!(envelope(&[0.; 32], 8), vec![0.; 8]);
+        let mut partial = vec![0.22; 64];
+        partial.extend([0.; 64]);
+        let trace = envelope(&partial, 32);
+        assert!(trace[0] > 0.4 && trace[0] < 0.7);
+        assert_eq!(trace[31], 0.);
+    }
+
+    #[test]
     fn waveform_gray_and_quiet_passages() {
         assert_eq!(UNPLAYED, Color32::from_gray(84));
         assert!(bar_level(&[0.05, 0.05, 1., 0.05, 0.05]) < 0.25);
@@ -421,13 +666,25 @@ mod tests {
     }
 
     #[test]
-    fn waveform_progress_uses_artwork_with_contrast_fallback() {
-        let gold = Color32::from_rgb(220, 184, 12);
-        assert_eq!(progress_color(Some(gold)), gold);
-        for accent in [None, Some(UNPLAYED), Some(Color32::from_rgb(90, 98, 102))] {
-            assert_eq!(progress_color(accent), PLAYED);
+    fn waveform_tracks_the_song_tint_and_defaults_to_gray() {
+        let neutral = WaveColors::new(None);
+        for t in [0., 0.35, 0.41, 0.5, 0.7, 1.] {
+            let c = neutral.at(t, 0.35);
+            assert!(c.r() == c.g() && c.g() == c.b());
         }
-        let red = progress_color(Some(Color32::from_rgb(110, 22, 22)));
+        assert!(neutral.at(0., 0.35).r() > UNPLAYED.r());
+        for (tint, fade) in [(Color32::GREEN, Color32::CYAN),
+            (Color32::RED, Color32::YELLOW), (Color32::BLUE, Color32::MAGENTA)]
+        {
+            let colors = WaveColors::new(Some(tint));
+            assert_eq!(colors.at(0.35, 0.35), readable_accent(tint));
+            let derived = colors.at(0.47, 0.35);
+            for (a, b) in derived.to_array().into_iter().zip(fade.to_array()) {
+                assert_eq!(a == 255, b == 255);
+            }
+            assert_eq!(colors.at(0.8, 0.35), UNPLAYED);
+        }
+        let red = WaveColors::new(Some(Color32::from_rgb(110, 22, 22))).tint;
         assert!(red.r() > 180 && red.r() > red.g() && red.g() == red.b());
     }
 }

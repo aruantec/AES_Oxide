@@ -4406,7 +4406,8 @@ mod tests {
             }, |ui| {
                 view(ui, screen, 1., true, &mut v, &mut cfg, &settings::Carousel::default(), 1.);
             });
-            let out = frame(vec![]);
+            let mut out = frame(vec![]);
+            out.textures_delta.clear();
             let label = |name: &str| out.shapes.iter().find_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.text() == name =>
                     Some(Rect::from_min_size(t.pos, t.galley.size())),
@@ -4427,7 +4428,7 @@ mod tests {
             for pressed in [true, false] {
                 frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
                     pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
-                }]);
+                }]).textures_delta.clear();
             }
             assert!(v.details);
         }
@@ -4453,9 +4454,10 @@ mod tests {
                 } else { v.exe_prompt = None; }
                 v.filter_open = mode == 1;
                 let screen = Rect::from_min_size(Pos2::ZERO,Vec2::new(width,width*0.62));
-                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     view(ui,screen,1.,true,&mut v,&mut cfg,&settings::Carousel::default(),1.);
                 });
+                out.textures_delta.clear();
                 assert!(out.shapes.len() > 15);
             }
         }

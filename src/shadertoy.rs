@@ -78,19 +78,19 @@ struct Uniforms {
     primary: [f32; 3],
     corner: f32,
     secondary: [f32; 3],
-    _p1: f32,
+    pulse: f32,
     tertiary: [f32; 3],
-    _p2: f32,
+    mid: f32,
     grad0: [f32; 3],
-    _g0: f32,
+    high: f32,
     grad1: [f32; 3],
-    _g1: f32,
+    kick: f32,
     grad2: [f32; 3],
-    _g2: f32,
+    bass: f32,
     grad3: [f32; 3],
-    _g3: f32,
+    low_mid: f32,
     grad4: [f32; 3],
-    _g4: f32,
+    presence: f32,
     disc: [f32; 4],
 }
 
@@ -110,19 +110,19 @@ layout(std140, set = 0, binding = 0) uniform Globals {
     vec3 u_primary;
     float u_corner;
     vec3 u_secondary;
-    float _p1;
+    float u_aesPulse;
     vec3 u_tertiary;
-    float _p2;
+    float u_aesMid;
     vec3 u_grad0;
-    float _g0;
+    float u_aesHigh;
     vec3 u_grad1;
-    float _g1;
+    float u_aesKick;
     vec3 u_grad2;
-    float _g2;
+    float u_aesBass;
     vec3 u_grad3;
-    float _g3;
+    float u_aesLowMid;
     vec3 u_grad4;
-    float _g4;
+    float u_aesPresence;
     vec4 u_disc;
 };
 layout(set = 0, binding = 1) uniform texture2D _ch0_tex;
@@ -156,6 +156,8 @@ const FORBIDDEN: &[&str] = &[
     "iResolution", "iTime", "iFrame", "iMouse", "u_fade", "iChannel0", "iChannel1",
     "iChannel1Size", "u_primary", "u_secondary", "u_tertiary", "u_grad0", "u_grad1",
     "u_grad2", "u_grad3", "u_grad4", "u_disc", "u_corner",
+    "u_aesPulse", "u_aesMid", "u_aesHigh",
+    "u_aesKick", "u_aesBass", "u_aesLowMid", "u_aesPresence",
 ];
 
 /// Fullscreen triangle for the shared vertex stage.
@@ -250,6 +252,54 @@ struct Shared {
     spec_tex: wgpu::Texture,
 }
 
+/// Each ElectricBlur strand follows one band. Track a slower reference per
+/// band so a kick, snare and hi-hat can jump and settle independently.
+#[derive(Default)]
+struct ElectricLevels {
+    bands: [f32; 6],
+    floor: [f32; 6],
+}
+
+impl ElectricLevels {
+    fn update(&mut self, bins: &[f32], rate: Option<u32>, dt: f32) {
+        let dt = dt.clamp(0.0, 0.1);
+        let mut target = [0.0; 6];
+        if let Some(hz) = rate.filter(|&r| r > 0) {
+            // The shader spectrum spans the first quarter of the sample rate.
+            let bin = |f: f32| ((f * 4.0 * bins.len() as f32 / hz as f32).ceil() as usize).min(bins.len());
+            let mut start = bin(35.0);
+            for (i, hz) in [150.0, 300.0, 700.0, 2200.0, 4800.0, 11000.0].into_iter().enumerate() {
+                let end = bin(hz);
+                // A tone between FFT bins spills into adjacent bands. Count
+                // only local maxima so its shoulders don't fire other strands.
+                let peak = (start..end)
+                    .filter(|&j| (j == 0 || bins[j] >= bins[j - 1])
+                        && (j + 1 == bins.len() || bins[j] >= bins[j + 1]))
+                    .map(|j| bins[j])
+                    .fold(0.0f32, f32::max);
+                // Before per-frame normalization, so quiet passages stay quiet.
+                target[i] = ((peak - 2.0) / [42.0, 40.0, 38.0, 36.0, 31.0, 28.0][i]).clamp(0.0, 1.0);
+                start = end;
+            }
+        }
+        let follow = 1.0 - (-dt / 0.38).exp();
+        for (i, wanted) in target.into_iter().enumerate() {
+            let time = if wanted > self.bands[i] { 0.019 } else { 0.135 - 0.012 * i as f32 };
+            self.bands[i] += (wanted - self.bands[i]) * (1.0 - (-dt / time).exp());
+            self.floor[i] += (self.bands[i] - self.floor[i]) * follow;
+        }
+    }
+
+    fn strike(&self, i: usize) -> f32 {
+        let level = self.bands[i];
+        (0.32 * level + 1.85 * (level - self.floor[i]).max(0.0)).min(1.0)
+    }
+
+    fn pulse(&self) -> f32 {
+        self.strike(0).max(self.strike(1) * 0.75)
+    }
+}
+
 /// Owns the GPU resources and produces per-frame paint callbacks.
 /// Pipelines are translated lazily per shader name and cached.
 pub struct Shadertoy {
@@ -278,6 +328,7 @@ pub struct Shadertoy {
     order: Vec<String>,
     current: String,
     smoothed: Vec<f32>,
+    electric: ElectricLevels,
     palette: [[f32; 3]; 8],
     mouse: [f32; 4],
     /// `u_disc`: the player widget's vinyl disc as a shader occluder —
@@ -358,7 +409,7 @@ impl Shadertoy {
         // iChannel0: 512x1 spectrum bins. R16Float is filterable in
         // core WebGPU (R32Float/R16Unorm need optional features) and
         // gives ~2048 levels over 0..1 — R8's 256 visibly banded in
-        // shaders that amplify small bin deltas (ElectricBlur's shear).
+        // shaders that amplify small bin deltas.
         let spec_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shadertoy_channel0"),
             size: wgpu::Extent3d {
@@ -573,6 +624,7 @@ impl Shadertoy {
             order,
             current: String::new(),
             smoothed: vec![0.0; SPEC_BINS],
+            electric: ElectricLevels::default(),
             palette: DEFAULT_PALETTE,
             mouse: [0.0; 4],
             disc: [0.0; 4],
@@ -660,7 +712,8 @@ impl Shadertoy {
     /// Feed the per-frame spectrum bars — `UpdateAudioTexture`: stretch
     /// the snapshot to 512 bins, normalize by the loudest, then smooth
     /// each bin toward the target by 0.15 per frame.
-    pub fn update_spectrum(&mut self, bars: &[f32]) {
+    pub fn update_spectrum(&mut self, bars: &[f32], playing_rate: Option<u32>, dt: f32) {
+        self.electric.update(bars, playing_rate, dt);
         if bars.is_empty() {
             return;
         }
@@ -808,19 +861,19 @@ impl Shadertoy {
                 primary: palette[0],
                 corner: corner_radius,
                 secondary: palette[1],
-                _p1: 0.0,
+                pulse: self.electric.pulse(),
                 tertiary: palette[2],
-                _p2: 0.0,
+                mid: self.electric.strike(3),
                 grad0: palette[3],
-                _g0: 0.0,
+                high: self.electric.strike(5),
                 grad1: palette[4],
-                _g1: 0.0,
+                kick: self.electric.strike(0),
                 grad2: palette[5],
-                _g2: 0.0,
+                bass: self.electric.strike(1),
                 grad3: palette[6],
-                _g3: 0.0,
+                low_mid: self.electric.strike(2),
                 grad4: palette[7],
-                _g4: 0.0,
+                presence: self.electric.strike(4),
                 disc: self.disc,
             },
             spectrum: self
@@ -1486,8 +1539,74 @@ mod tests {
     const EMB: &str = "// shader v2\nfloat x = 1.0;\n";
 
     #[test]
+    fn electric_blur_tracks_real_fft_bands_and_releases_when_paused() {
+        for rate in [44100, 48000, 96000] {
+            for (band, hz) in [95.0, 220.0, 500.0, 1000.0, 3250.0, 6000.0].into_iter().enumerate() {
+                let mut spectrum = crate::audio::Spectrum::new(rate as f32);
+                let mut samples = Vec::new();
+                for i in 0..2048 {
+                    let phase = std::f32::consts::TAU * hz * i as f32 / rate as f32;
+                    samples.extend([phase.sin() * 0.3; 2]);
+                }
+                spectrum.feed(&samples);
+                spectrum.bars();
+                let mut levels = ElectricLevels::default();
+                let bins = spectrum.shader_bins();
+                levels.update(bins, Some(rate), 0.06);
+                assert!(levels.bands[band] > 0.75, "{rate} Hz, {hz} Hz {:?}", levels.bands);
+                for i in 0..6 {
+                    if i != band { assert!(levels.strike(i) < 0.25, "{rate} Hz, {hz} Hz {:?}", levels.bands); }
+                }
+                let onset = levels.strike(band);
+                for _ in 0..120 { levels.update(bins, Some(rate), 1.0 / 60.0); }
+                assert!(onset > levels.strike(band) + 0.3);
+                // A paused player can still expose the last FFT snapshot.
+                for _ in 0..60 { levels.update(bins, None, 1.0 / 60.0); }
+                assert!(levels.bands.iter().all(|&x| x < 0.001));
+            }
+        }
+    }
+
+    #[test]
+    fn electric_blur_strikes_do_not_retrigger_a_sustained_neighbour() {
+        let mut levels = ElectricLevels::default();
+        let mut bins = [0.0; SPEC_BINS];
+        bins[4] = 45.0; // 94 Hz kick at 48 kHz
+        for _ in 0..120 { levels.update(&bins, Some(48000), 1.0 / 60.0); }
+        let held = levels.strike(0);
+        bins[8] = 42.0; // 188 Hz accent over the held kick
+        levels.update(&bins, Some(48000), 1.0 / 60.0);
+        assert!(levels.strike(1) > 0.9);
+        assert!((levels.strike(0) - held).abs() < 0.01);
+        assert!(levels.strike(2) < 0.001);
+    }
+
+    #[test]
+    fn electric_blur_compiles_with_the_existing_uniform_layout() {
+        assert_eq!(std::mem::size_of::<Uniforms>(), 192);
+        assert_eq!(std::mem::offset_of!(Uniforms, disc), 176);
+        let src = include_str!("../shaders/shadertoys/ElectricBlur.frag");
+        validate_fragment(src);
+    }
+
+    #[test]
+    fn electric_blur_samples_the_fft_texture() {
+        // The global pulse alone loses the moving detail between kicks.
+        // Check the shader IR for actual reads, not just the shared declaration.
+        let module = validate_fragment(include_str!("../shaders/shadertoys/ElectricBlur.frag"));
+        assert!(module.functions.iter().any(|(_, f)| f.expressions.iter().any(|(_, expr)| {
+            let naga::Expression::ImageSample { image, .. } = expr else { return false };
+            let naga::Expression::GlobalVariable(handle) = f.expressions[*image] else { return false };
+            module.global_variables[handle].binding.as_ref().is_some_and(|b| b.group == 0 && b.binding == 1)
+        })), "ElectricBlur must sample iChannel0");
+    }
+
+    #[test]
     fn radial_spectrum_shader_compiles() {
-        let src = include_str!("../shaders/shadertoys/ElectricGalaxy.frag");
+        validate_fragment(include_str!("../shaders/shadertoys/ElectricGalaxy.frag"));
+    }
+
+    fn validate_fragment(src: &str) -> naga::Module {
         let body = process_shader(src.trim_start_matches('\u{feff}'));
         let body = replace_ident(&body, "iChannel0", "sampler2D(_ch0_tex, _ch0_sam)");
         let glsl = format!("{GLSL_PRELUDE}{body}\n{GLSL_MAIN}");
@@ -1495,6 +1614,7 @@ mod tests {
             .parse(&naga::front::glsl::Options::from(naga::ShaderStage::Fragment), &glsl).unwrap();
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all()).validate(&module).unwrap();
+        module
     }
 
     #[test]

@@ -847,6 +847,28 @@ impl Editor {
             ..body
         };
         let mut changed = previous != bank.playstation;
+        #[cfg(windows)]
+        {
+            use crate::settings::PadSource::*;
+            let source = &mut bank.profiles[bank.active].source;
+            let name = match *source {
+                Auto => router.auto_label(),
+                XInput => "XInput",
+                DirectInput => "DirectInput",
+                WindowsGamingInput => "Windows Gaming Input",
+            };
+            let header_canvas = Canvas { origin: area.min, ..c.clone() };
+            header_canvas.title(561., 38., "Input", 18., SUB);
+            header_canvas.combo(&mut ui, header_canvas.rect(626., 15., 360., 46.), "pad-source", name, |ui| {
+                for (value, label) in [(Auto,"Auto"), (XInput,"XInput"), (DirectInput,"DirectInput"), (WindowsGamingInput,"Windows Gaming Input")] {
+                    if ui.selectable_value(source, value, label).changed() {
+                        changed = true;
+                        self.pending = None;
+                        ui.close();
+                    }
+                }
+            });
+        }
         changed |= self.sidebar(&mut ui, &c, router, bank);
         self.diagram(&ui, &c, router);
         changed |= self.assignment(
@@ -924,6 +946,8 @@ mod tests {
                 })
                 .collect();
             assert!(labels.contains(&"Controller Mapping"));
+            #[cfg(windows)]
+            assert!(labels.contains(&"Input") && labels.contains(&"Auto"));
             assert!(
                 !labels.contains(&"Mapping"),
                 "redundant tab in a single-view editor"

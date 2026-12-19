@@ -395,6 +395,9 @@ impl Session {
             // Before the device opens (once per process); later sessions
             // keep the first dir.
             aruannex::n3ds::gpu::host::set_gpu_cache_dir(Some(gpu_cache_dir()));
+            // Test workers open the renderer synchronously under GPU_TEST_LOCK.
+            // Avoid leaving a detached device initializer after the test.
+            #[cfg(not(test))]
             let _ = std::thread::Builder::new().name("aes-3ds-gpu".into()).spawn(|| {
                 if let Err(e) = aruannex::n3ds::gpu::host::warm_up() {
                     note(&format!("3ds: no GPU renderer: {e}"));
@@ -1305,6 +1308,7 @@ mod tests {
             eprintln!("skipped: {} not found", game.display());
             return;
         }
+        let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
         let s = Session::start(&game, 0).unwrap();
         s.set_turbo(true);
         let t = std::time::Instant::now();
@@ -1383,6 +1387,7 @@ mod tests {
             return;
         }
         let secs: u64 = std::env::var("AES_3DS_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
         let s = Session::start(&game, 0).unwrap();
         s.set_upscale(AUTO);
         let mut seen = Vec::new();
@@ -1430,6 +1435,7 @@ mod tests {
             std::env::set_var("AES_3DS_AQLOG", &log);
             std::env::set_var("AES_MUTE_AUDIO", "1");
         }
+        let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
         let s = Session::start(&game, 0).unwrap();
         s.set_upscale(setting);
         // The UI stand-in: wakes every 1/60 s at normal priority and
@@ -1496,6 +1502,7 @@ mod tests {
         let other_game = dir.join("another.3ds");
         std::fs::write(&other_game, b"not an image").unwrap();
         let picked = pack_layout(Layout::Large, true);
+        let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
         let s = Session::start(&other_game, picked).unwrap();
         assert_eq!(s.layout(), (Layout::Large, true));
         drop(s);

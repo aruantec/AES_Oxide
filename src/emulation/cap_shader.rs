@@ -603,11 +603,22 @@ impl CaptureShader {
         Some(self.frame.as_ref()?.bind_group.clone())
     }
 
-    pub(super) fn display_device(&self) -> (wgpu::Device, wgpu::Queue) {
-        (self.device.clone(), self.queue.clone())
+    pub fn display_texture(&mut self, texture: Arc<wgpu::Texture>) {
+        self.ensure_frame(texture.width(), texture.height());
+        self.frame_seq = 0;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let target = &self.frame.as_ref().unwrap()._tex;
+        encoder.copy_texture_to_texture(texture.as_image_copy(), target.as_image_copy(), texture.size());
+        self.queue.submit([encoder.finish()]);
+        // Retain the reader until the GPU has finished the copy. A
+        // subsequent draw samples the UI's private presentation texture.
+        self.queue.on_submitted_work_done(move || drop(texture));
     }
 
     pub fn display_buffer(&mut self, buffer: &wgpu::Buffer, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
         self.ensure_frame(w, h);
         self.frame_seq = 0;
         let pipeline = self.unpack.get_or_insert_with(|| {

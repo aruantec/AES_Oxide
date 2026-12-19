@@ -189,6 +189,26 @@ pub enum Action {
     ChooseExe(PathBuf),
 }
 
+/// Keep the playing item's labels when browsing replaces the carousel.
+struct PlaybackLabels {
+    path: PathBuf,
+    source: Option<String>,
+    title: String,
+    artist: String,
+    album: String,
+    duration: Option<f64>,
+    unresolved: bool,
+    lookup: Option<std::sync::mpsc::Receiver<Vec<TrackInfo>>>,
+}
+
+fn track_title(info: &TrackInfo) -> String {
+    let title = crate::library::strip_leading_track_no(&info.title, info.number);
+    match info.number {
+        Some(n) => format!("{n:02}. {title}"),
+        None => title.to_owned(),
+    }
+}
+
 /// One carousel/grid item = one track of the loaded album.
 pub struct Item {
     /// Identity — a file path, a URL, or a synthetic key (Re/Decomp
@@ -412,6 +432,7 @@ pub struct Carousel {
     /// (Lacrima: URL children belong to LoadedAlbum; AddUrl is gated
     /// on one being loaded).
     album_key: Option<String>,
+    playing: Option<PlaybackLabels>,
     /// Loaded album's title — survives Clear Album (suggested .apl
     /// export name, like Lacrima's LoadedAlbum.Title).
     album_title: String,
@@ -425,6 +446,7 @@ pub struct Carousel {
     /// text filter — the Re/Decomp kind tabs (All/Ports/Recomps/…)
     /// restrict the list without rebuilding `items`. `None` = all.
     subset: Option<std::collections::HashSet<PathBuf>>,
+    rom_filter_title: Option<String>,
     /// Last frame's grid geometry + view rect — arrow-key navigation
     /// scrolls the target card into view between paints.
     nav_geo: Option<(GridGeo, Rect)>,
@@ -520,12 +542,14 @@ impl Carousel {
             cancel: Default::default(),
             reorder_dirty: false,
             album_key: None,
+            playing: None,
             album_title: String::new(),
             transition_alpha: 1.0,
             mode: Mode::Carousel,
             layers: Vec::with_capacity(4),
             mode_t: 1.0,
             subset: None,
+            rom_filter_title: None,
             nav_geo: None,
             focus_flash: 0.0,
             pop: 0.0,
@@ -584,6 +608,7 @@ impl Carousel {
             marker: None,
             progress: None,
         };
+        self.album_title = album.title.clone();
         self.items = album.tracks.iter().map(|p| mk(p)).collect();
         // "Add Files" extras — local files outside the album's scanned
         // folder, persisted per album via library.added_items.
@@ -597,7 +622,6 @@ impl Carousel {
             self.push_url_item(u);
         }
         self.album_key = Some(album.dir.to_string_lossy().into_owned());
-        self.album_title = album.title.clone();
         self.reset_view();
         (
             self.items.iter().map(|i| i.path.clone()).collect(),
@@ -627,6 +651,21 @@ impl Carousel {
         self.album_key = Some(album.dir.to_string_lossy().into_owned());
         self.album_title = album.title.clone();
         self.reset_view();
+    }
+
+    /// Keep a board view separate from section metadata and the saved item order.
+    pub(crate) fn filter_roms(&mut self, title: Option<String>, paths: Option<std::collections::HashSet<PathBuf>>, query: &str) {
+        if self.rom_filter_title == title && self.subset == paths { return; }
+        let keep = self.focused_path(query);
+        self.rom_filter_title = title;
+        self.subset = paths;
+        self.reset_positions();
+        self.sel_set.clear();
+        let indices = self.visible(query);
+        if let Some(&first) = indices.first() {
+            let idx = indices.iter().copied().find(|&i| Some(&self.items[i].path) == keep.as_ref()).unwrap_or(first);
+            self.reveal(&self.items[idx].path.clone());
+        }
     }
 
     fn rom_item(
@@ -846,17 +885,18 @@ impl Carousel {
     /// Push one URL item (deduped like Lacrima's IsMediaDuplicate —
     /// same string or same canonical YouTube video id). Caller persists
     /// the url into settings.
-    pub fn add_url(&mut self, url: &str) -> bool {
-        if self.shelves.active.is_some() { return false; }
+    /// Return the exact key for metadata lookup, including after URL normalization.
+    pub fn add_url(&mut self, url: &str) -> Option<PathBuf> {
+        if self.shelves.active.is_some() { return None; }
         // Canonical form (Lacrima's GetCleanVideoLink): the same video
         // submitted as a playlist/mix link must not become a distinct
         // item — or a distinct stream-cache key — from the watch url.
         let url = crate::youtube::clean_video_link(url.trim());
         if url.is_empty() || self.is_duplicate(&url) {
-            return false;
+            return None;
         }
         self.push_url_item(&url);
-        true
+        Some(PathBuf::from(url))
     }
 
     fn push_url_item(&mut self, url: &str) {
@@ -869,11 +909,7 @@ impl Carousel {
             fallback: None,
             title: id.unwrap_or_else(|| url.to_string()),
             artist: String::new(),
-            album: self
-                .items
-                .first()
-                .map(|i| i.album.clone())
-                .unwrap_or_default(),
+            album: self.album_title.clone(),
             keywords: String::new(),
             duration: None,
             marker: None,
@@ -1077,6 +1113,9 @@ impl Carousel {
     /// Keep the loaded album's label in sync when the tile's inline
     /// title edit commits while the album is open (Rename Album).
     pub fn set_album_title(&mut self, title: &str) {
+        if let Some(p) = &mut self.playing && p.source == self.album_key && p.album == self.album_title {
+            p.album = title.to_owned();
+        }
         self.album_title = title.to_string();
     }
 
@@ -1107,11 +1146,7 @@ impl Carousel {
     pub fn apply_info(&mut self, path: &Path, info: &TrackInfo) {
         if let Some(i) = self.index_of(path) {
             let item = &mut self.items[i];
-            let title = crate::library::strip_leading_track_no(&info.title, info.number);
-            item.title = match info.number {
-                Some(n) => format!("{:02}. {}", n, title),
-                None => title.to_string(),
-            };
+            item.title = track_title(info);
             item.artist = info.artist.clone();
             item.album = info.album.clone();
             // A known duration survives a metadata result without one
@@ -1120,6 +1155,10 @@ impl Carousel {
             item.duration = info.duration.or(item.duration);
             if let Some(u) = &info.cover_url {
                 item.cover = Self::item_cover(&item.path, u);
+            }
+            if self.playing.as_ref().is_some_and(|p| p.path == path && p.source == self.album_key) {
+                self.remember_playing(path);
+                if let Some(p) = &mut self.playing { p.unresolved = false; }
             }
         }
     }
@@ -1141,11 +1180,7 @@ impl Carousel {
     /// "05 Renegade" tagged as track 5 doesn't render "05. 05 …".
     pub fn set_info(&mut self, infos: Vec<TrackInfo>) {
         for (item, info) in self.items.iter_mut().zip(infos) {
-            let title = crate::library::strip_leading_track_no(&info.title, info.number);
-            item.title = match info.number {
-                Some(n) => format!("{:02}. {}", n, title),
-                None => title.to_string(),
-            };
+            item.title = track_title(&info);
             item.artist = info.artist;
             item.album = info.album;
             item.duration = info.duration;
@@ -1155,6 +1190,9 @@ impl Carousel {
             if let Some(u) = info.cover_url {
                 item.cover = Self::item_cover(&item.path, &u);
             }
+        }
+        if let Some(p) = &self.playing && p.source == self.album_key {
+            self.remember_playing(&p.path.clone());
         }
     }
 
@@ -1191,6 +1229,9 @@ impl Carousel {
     /// Fill an item's duration once it becomes known (resolved stream
     /// `dur=`, late metadata) — the mini list re-renders from this.
     pub fn set_item_duration(&mut self, path: &Path, secs: f64) {
+        if let Some(p) = &mut self.playing && p.path == path {
+            p.duration.get_or_insert(secs);
+        }
         if let Some(it) = self.items.iter_mut().find(|i| i.path == path) {
             if it.duration.is_none() {
                 it.duration = Some(secs);
@@ -1401,7 +1442,7 @@ impl Carousel {
     /// as `arrow` — ±1 horizontally, ±columns vertically in grids.
     pub fn move_selection(&mut self, filter: &str, dx: i32, dy: i32) {
         if self.shelves.active.is_some() { return; }
-        if (dx == 0 && dy == 0) || !filter.trim().is_empty() {
+        if (dx == 0 && dy == 0) || !filter.trim().is_empty() || self.rom_filter_title.is_some() {
             return;
         }
         // Steps count cards as shown (collapsed disc sets are one).
@@ -1630,7 +1671,59 @@ impl Carousel {
         }
     }
 
+    pub fn remember_playing(&mut self, path: &Path) {
+        self.playing = self.index_of(path).map(|i| {
+            let item = &self.items[i];
+            let unresolved = item.title == path.to_string_lossy()
+                || path.file_stem().is_some_and(|s| s == item.title.as_str())
+                || (crate::library::is_url(path)
+                    && crate::youtube::extract_video_id(&path.to_string_lossy()).as_deref() == Some(item.title.as_str()));
+            PlaybackLabels {
+                path: path.to_owned(), source: self.album_key.clone(),
+                title: item.title.clone(), artist: item.artist.clone(),
+                album: item.album.clone(), duration: item.duration, unresolved, lookup: None,
+            }
+        });
+    }
+
+    /// Opening a different album cancels the old album's metadata job.
+    /// Finish an outstanding lookup for the playing item independently.
+    pub fn poll_playing_labels(&mut self, current: Option<&Path>) -> bool {
+        let Some(p) = &mut self.playing else { return false };
+        if current != Some(&p.path) {
+            self.playing = None;
+            return false;
+        }
+        if !p.unresolved || (p.source == self.album_key && self.items.iter().any(|i| i.path == p.path)) {
+            return false;
+        }
+        let rx = p.lookup.get_or_insert_with(|| crate::library::spawn_track_info(
+            vec![p.path.clone()], p.album.clone(),
+        ));
+        match rx.try_recv() {
+            Ok(infos) => if let Some(info) = infos.into_iter().next() {
+                p.title = track_title(&info);
+                p.artist = info.artist;
+                p.album = info.album;
+                p.duration = info.duration.or(p.duration);
+            },
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+        p.lookup = None;
+        p.unresolved = false;
+        false
+    }
+
+    pub fn playing_duration(&self, path: &Path) -> Option<f64> {
+        self.playing.as_ref().filter(|p| p.path == path).and_then(|p| p.duration)
+            .or_else(|| self.index_of(path).and_then(|i| self.items[i].duration))
+    }
+
     pub fn display_for(&self, path: &Path) -> (String, String, String) {
+        if let Some(p) = &self.playing && p.path == path {
+            return (p.title.clone(), p.artist.clone(), p.album.clone());
+        }
         if let Some(i) = self.index_of(path) {
             let it = &self.items[i];
             return (it.title.clone(), it.artist.clone(), it.album.clone());
@@ -2415,7 +2508,7 @@ impl Carousel {
         let rail_for = |layout| {
             let area = area_for(rect, layout);
             if audio && layout == Mode::Carousel {
-                area.shrink2(Vec2::new(area.width() * 0.235, 0.))
+                oxide::audio_rail_area(area)
             } else { area }
         };
         let (grid_area, rect) = bounds_for(mode);
@@ -2474,7 +2567,7 @@ impl Carousel {
         let visible = self.visible(filter);
         // Reorder permutes `items` by visible position — under a
         // filter that mapping is ambiguous, so the gesture is off.
-        let reorderable = filter.trim().is_empty() && self.shelves.active.is_none();
+        let reorderable = filter.trim().is_empty() && self.shelves.active.is_none() && self.rom_filter_title.is_none();
         // Shift held = reorder armed — the selection lifts slightly,
         // signaling it can be moved. A still press on an item arms it
         // the same way (the hold-to-lift cue) and a live drag keeps
@@ -3573,23 +3666,28 @@ impl Carousel {
                         Stroke::new(width * s, oxide::highlight(painter.ctx()).gamma_multiply(focus * strength * opacity)),
                     ));
                 }
+                oxide::bevel(painter, &edge, rot, h * sc * PROJECTION_DIST / (PROJECTION_DIST - tz), opacity);
             }
-            oxide::bevel(painter, &edge, rot, h * sc * PROJECTION_DIST / (PROJECTION_DIST - tz), opacity);
             painter.add(Shape::mesh(mesh));
-            let playing_edge = playing.then(|| edge.clone());
-            painter.add(Shape::closed_line(
-                edge,
-                Stroke::new(
-                    ((2.1 + focus * 1.7) * s).max(1.2),
-                    crate::song_tint(painter.ctx()).filter(|_| focus > 0.).unwrap_or(Color32::from_rgb(212, 237, 255)).gamma_multiply((0.42 + focus * 0.58) * opacity),
-                ),
-            ));
-            playing_edge
+            if focus > 0. {
+                let playing_edge = playing.then(|| edge.clone());
+                painter.add(Shape::closed_line(
+                    edge,
+                    Stroke::new(
+                        ((2.1 + focus * 1.7) * s).max(1.2),
+                        crate::song_tint(painter.ctx()).unwrap_or(Color32::from_rgb(212, 237, 255))
+                            .gamma_multiply((0.42 + focus * 0.58) * opacity),
+                    ),
+                ));
+                playing_edge
+            } else {
+                None
+            }
         } else {
             painter.add(Shape::mesh(self.item_mesh(
                 tx, tz, rot, sc, center, w, h, tex.size(), tex.id(), opacity, false,
             )));
-            playing.then(|| self.item_corners(tx, tz, rot, sc, center, w, h).to_vec())
+            (playing && focus > 0.).then(|| self.item_corners(tx, tz, rot, sc, center, w, h).to_vec())
         };
 
         if let Some(edge) = playing_edge {
@@ -3604,16 +3702,16 @@ impl Carousel {
                 Stroke::new((1.2 + 0.3 * pulse) * s.max(1.0),
                     crate::song_tint(painter.ctx()).unwrap_or(Color32::WHITE).gamma_multiply((225.0 + 30.0 * pulse) / 255.0 * opacity)),
             ));
-            if loading {
-                let corners = self.item_corners(tx, tz, rot, sc, center, w, h);
-                let cc = Pos2::new(
-                    corners.iter().map(|p| p.x).sum::<f32>() / 4.0,
-                    corners.iter().map(|p| p.y).sum::<f32>() / 4.0,
-                );
-                let rr = corners.iter().map(|p| p.distance(cc)).sum::<f32>() / 4.0 * 0.22;
-                let phase = painter.ctx().input(|i| i.time) as f32 * 7.5;
-                spinner(painter, cc, rr, phase, opacity, s);
-            }
+        }
+        if playing && loading {
+            let corners = self.item_corners(tx, tz, rot, sc, center, w, h);
+            let cc = Pos2::new(
+                corners.iter().map(|p| p.x).sum::<f32>() / 4.0,
+                corners.iter().map(|p| p.y).sum::<f32>() / 4.0,
+            );
+            let rr = corners.iter().map(|p| p.distance(cc)).sum::<f32>() / 4.0 * 0.22;
+            let phase = painter.ctx().input(|i| i.time) as f32 * 7.5;
+            spinner(painter, cc, rr, phase, opacity, s);
         }
     }
 
@@ -3672,6 +3770,9 @@ impl Carousel {
             db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
         });
 
+        // A swipe can leave two covers within one slot of the center.
+        // Only the nearest cover (or the one being carried) owns the rim.
+        let focused = self.item_drag.as_ref().map_or(self.current.round() as usize, |d| d.index);
         let groups = self.disc_groups();
         for vi in order {
             let idx = visible[vi];
@@ -3744,7 +3845,8 @@ impl Carousel {
             if lifted.is_some() { continue; }
             self.paint_cover_face(
                 &painter, tx, tz, rot, sc, center, w, h, &tex, base_opacity,
-                (1. - diff).max(0.), Some(vi) == playing_vidx, Some(vi) == loading_vidx, s,
+                if vi == focused { (1. - diff).max(0.) } else { 0. },
+                Some(vi) == playing_vidx, Some(vi) == loading_vidx, s,
             );
 
             if let Some(mc) = marker {
@@ -3806,7 +3908,7 @@ impl Carousel {
                 self.paint_cover_face(
                     ui.painter(), mix(from.tx, tx), mix(from.tz, tz), mix(from.rot, rot),
                     mix(from.scale, sc), lerp_pos(start, center, settle), w, h, &tex,
-                    alpha * mix(held, self.cover_opacity(distance)), focus,
+                    alpha * mix(held, self.cover_opacity(distance)), if vi == focused { focus } else { 0. },
                     Some(vi) == playing_vidx, Some(vi) == loading_vidx, s,
                 );
             }
@@ -4025,7 +4127,7 @@ impl Carousel {
                             &FontId::proportional(29. * k), width)
                     } else if self.decomp_menu || self.shelves.active.is_some() {
                         format!("{}   /   {:02} of {}", item.album, pos, visible.len())
-                    } else { format!("{}   /   {:02} of {}", self.album_title, pos, visible.len()) },
+                    } else { format!("{}   /   {:02} of {}", self.rom_filter_title.as_ref().unwrap_or(&self.album_title), pos, visible.len()) },
                     FontId::proportional(29. * k),
                     Color32::from_rgb(192, 207, 222).gamma_multiply(alpha),
                 );
@@ -5211,6 +5313,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn playing_labels_survive_a_late_result_and_same_path_in_another_album() {
+        let mut c = Carousel::new();
+        let item = Path::new("music/filename.mp3");
+        let files = [item.display().to_string()];
+        let first = Album::virtual_album("apl://one", "One".into(), &[]);
+        let second = Album::virtual_album("apl://two", "Two".into(), &[]);
+        c.open(&first, &[], &files);
+        c.remember_playing(item);
+        let (tx, rx) = std::sync::mpsc::channel();
+        c.playing.as_mut().unwrap().lookup = Some(rx);
+        c.open(&second, &[], &files);
+        assert!(c.poll_playing_labels(Some(item)));
+        let info = |album: &str| TrackInfo {
+            title: "Song".into(), artist: "Artist".into(), album: album.into(),
+            number: Some(3), duration: Some(123.), cover_url: None,
+        };
+        tx.send(vec![info("One")]).unwrap();
+        assert!(!c.poll_playing_labels(Some(item)));
+        c.apply_info(item, &info("Two"));
+        assert_eq!(c.display_for(item), ("03. Song".into(), "Artist".into(), "One".into()));
+        c.remember_playing(item);
+        c.close();
+        assert_eq!(c.display_for(item).2, "Two");
+        assert!(!c.poll_playing_labels(None));
+        assert!(c.playing.is_none());
+    }
+
+    #[test]
+    fn side_covers_have_only_untinted_art_even_when_playing() {
+        let ctx = egui::Context::default();
+        let mut c = Carousel::new();
+        c.audio_view = true;
+        let tex = ctx.load_texture("art", egui::ColorImage::filled([8, 8], Color32::WHITE),
+            egui::TextureOptions::LINEAR);
+        for playing in [false, true] {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                crate::set_song_tint(&ctx, Some(Color32::GREEN));
+                c.paint_cover_face(ui.painter(), 0., 0., 0.4, 1., Pos2::new(200., 200.),
+                    120., 120., &tex, 1., 0., playing, false, 1.);
+            });
+            out.textures_delta.clear();
+            assert_eq!(out.shapes.len(), 1);
+            let Shape::Mesh(m) = &out.shapes[0].shape else { panic!("expected cover art") };
+            assert_eq!(m.texture_id, tex.id());
+            assert!(m.vertices.iter().all(|v| v.color == Color32::WHITE));
+        }
+    }
+
+    #[test]
     fn playing_cover_keeps_rounded_rim_and_grab_point_during_lift() {
         let ctx = egui::Context::default();
         let mut row = AlbumRow::new();
@@ -5235,7 +5386,7 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 });
             }
-            let out = ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(rect), events, ..Default::default()
             }, |ui| {
                 if !first {
@@ -5244,6 +5395,7 @@ mod tests {
                 }
                 c.paint_carousel(ui, rect, rect, &[0], &mut row, Some(0), None, &cfg, 1., 1.);
             });
+            out.textures_delta.clear();
             let rings: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
                 Shape::Path(p) if p.closed => Some(&p.points),
                 _ => None,
@@ -5295,11 +5447,11 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 c.ui(ui, area, area, &mut row, None, false, "", &settings::Carousel::default(),
                     Mode::Carousel, 1., true, false, 1.);
                 back |= ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            });
+            }).textures_delta.clear();
             back
         };
         frame(&mut c, false);
@@ -5693,17 +5845,23 @@ mod tests {
     #[test]
     fn add_url_stores_canonical_watch_link() {
         let mut c = Carousel::new();
-        assert!(c.add_url(
+        let path = c.add_url(
             "https://www.youtube.com/watch?v=PiwDxH2HgIM&list=RDPiwDxH2HgIM&start_radio=1"
-        ));
+        ).unwrap();
+        c.apply_info(&path, &TrackInfo {
+            title: "Morning Song".into(), artist: "The Artist".into(), album: "Mix".into(),
+            number: None, duration: None, cover_url: None,
+        });
+        assert_eq!(c.display_for(&path).0, "Morning Song");
+        assert_eq!(c.visible("morning"), [0]);
         assert_eq!(
             c.items.last().unwrap().path,
             PathBuf::from("https://www.youtube.com/watch?v=PiwDxH2HgIM")
         );
         // A later plain-link add of the same video still dedupes.
-        assert!(!c.add_url("https://www.youtube.com/watch?v=PiwDxH2HgIM"));
+        assert!(c.add_url("https://www.youtube.com/watch?v=PiwDxH2HgIM").is_none());
         // Non-YouTube urls pass through untouched.
-        assert!(c.add_url("https://example.com/radio.pls"));
+        assert!(c.add_url("https://example.com/radio.pls").is_some());
         assert_eq!(
             c.items.last().unwrap().path,
             PathBuf::from("https://example.com/radio.pls")

@@ -281,6 +281,15 @@ pub(super) fn vertical(mode: Mode) -> bool {
     matches!(mode, Mode::VerticalGrid | Mode::TextList)
 }
 
+pub(crate) fn audio_rail_area(area: Rect) -> Rect {
+    area.shrink2(Vec2::new(area.width() * 0.235, 0.))
+}
+
+/// Reserve the full rail even when filtering shortens the visible list.
+pub(crate) fn audio_rail_bounds(area: Rect, s: f32) -> Rect {
+    rail(audio_rail_area(area), s, Mode::Carousel, usize::MAX)
+}
+
 /// Short lists stay centered. Dense lists still use the full available rail.
 pub(super) fn rail(rect: Rect, s: f32, mode: Mode, n: usize) -> Rect {
     let span = 38. * s * n.saturating_sub(1).max(1) as f32;
@@ -527,13 +536,8 @@ impl Carousel {
             None
         };
         let rim = accent.unwrap_or(Color32::from_rgb(191, 219, 239)).gamma_multiply(alpha * 0.61);
-        for (r, opacity) in [(14., 0.08), (8., 0.16), (3., 0.25)] {
-            p.rect_filled(
-                panel.translate(Vec2::Y * 5. * s).expand(r * s),
-                (22. + r) * s,
-                Color32::BLACK.gamma_multiply(opacity * alpha),
-            );
-        }
+        // Semi-transparent like the Systems flyout: the bubble alone, no
+        // dark drop shadow underneath (it made the panel read as opaque).
         let (mut surface, mut outline) =
             bubble(if upright { transpose(panel) } else { panel }, px, s, alpha);
         if upright {
@@ -788,6 +792,46 @@ mod tests {
             frame(&mut c, row, Some(true));
             frame(&mut c, row, Some(false));
             assert_eq!(c.sel, 4);
+        }
+    }
+
+    /// Owner request: the index flyout is see-through like the Systems
+    /// flyout. Nothing opaque or dark may be painted under its bubble.
+    #[test]
+    fn index_flyout_is_semi_transparent_without_a_dark_backing() {
+        let ctx = egui::Context::default();
+        let mut c = Carousel::new();
+        c.rom_mode = true;
+        for i in 0..12 {
+            c.items.push(Carousel::rom_item(PathBuf::from(format!("Game {i}.zip")), &|_| None, &None, "Arcade"));
+        }
+        let visible: Vec<usize> = (0..12).collect();
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 700.));
+        let track = rail(area, 1., Mode::Carousel, visible.len());
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                events: vec![egui::Event::PointerMoved(track.center())],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| c.index_ui(ui, area, &visible, 1., true, 1.));
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        let panel = c.legend.panel.expect("flyout open");
+        let inside = panel.center();
+        for clipped in &shapes {
+            match &clipped.shape {
+                Shape::Rect(r) if r.rect.contains(inside) => {
+                    assert!(r.fill.a() == 0 || r.fill.r() > 40 || r.fill.g() > 40, "no dark backing rect: {:?}", r.fill);
+                }
+                Shape::Mesh(m) if m.vertices.iter().any(|v| v.pos.y > panel.top() && v.pos.y < panel.bottom()) => {
+                    // The bubble surface keeps its own translucency.
+                    assert!(m.vertices.iter().all(|v| v.color.a() < 255), "bubble stays translucent");
+                }
+                _ => {}
+            }
         }
     }
 

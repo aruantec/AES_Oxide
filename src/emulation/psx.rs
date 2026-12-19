@@ -768,10 +768,14 @@ impl Gamepad {
     /// Pump gilrs events — REQUIRED for `is_pressed` freshness — and
     /// return a transient note when a pad connects or disconnects.
     pub fn pump(&mut self) -> Option<String> {
+        self.router.begin_frame();
+        #[cfg(windows)]
+        let native = self.router.native_sample(self.gilrs.as_ref());
+        #[cfg(not(windows))]
+        let native: Option<usize> = None;
         let g = self.gilrs.as_mut()?;
         // Pads that reported a connection change this pump, in order.
         let mut changed: Vec<gilrs::GamepadId> = Vec::new();
-        self.router.begin_frame();
         while let Some(ev) = g.next_event() {
             use gilrs::{Button, EventType};
             let id = usize::from(ev.id);
@@ -823,10 +827,12 @@ impl Gamepad {
                 (p.is_connected(), p.name().to_string())
             })
             .collect();
-        let count = g.gamepads().count();
+        let count = native.unwrap_or_else(|| g.gamepads().count());
         let note = pad_note(&states, count, self.last_count);
         self.last_count = count;
-        self.router.sample(g, &self.unknown);
+        if native.is_none() {
+            self.router.sample(g, &self.unknown);
+        }
         note
     }
 

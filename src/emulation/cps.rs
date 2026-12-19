@@ -10,6 +10,7 @@
 //! that does not assemble as a CPS-1 board is simply "not ours":
 //! with no pinned FBN default the launch falls back to RetroArch.
 
+mod modelx;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -203,6 +204,9 @@ struct Shared {
 /// A running embedded CPS-1 board.
 pub struct Session {
     pub(super) native_arcade: bool,
+    pub(super) modelx: Option<(aruanmodelx::Board, Arc<AtomicU32>)>,
+    pub(super) motorcycle: bool,
+    pub(super) modelx_filter: Option<Arc<AtomicU8>>,
     pub game: PathBuf,
     status: Arc<Mutex<Shared>>,
     frames: Arc<Mutex<wgc::FrameSlot>>,
@@ -368,6 +372,9 @@ impl Session {
         };
         Ok(Self {
             native_arcade,
+            modelx: None,
+            motorcycle: false,
+            modelx_filter: None,
             game: game.to_path_buf(),
             status,
             frames,
@@ -441,10 +448,19 @@ impl Session {
     }
 
     pub(super) fn controls(&mut self, bits: u16, stick: [f32; 2], raw_start: bool) {
-        let bits = super::arcade_controls::directions(bits, stick);
+        // Keep the motorcycle ADC continuous. Other cabinets take eight-way switches.
+        let bits = if self.motorcycle { bits } else if self.modelx.is_some() {
+            // Derive vertical switches here. Preserve independent horizontal
+            // travel for the ADC and let the board convert it to switches.
+            super::arcade_controls::directions(bits, [0.0, stick[1]])
+        } else { super::arcade_controls::directions(bits, stick) };
         let paused = self.is_paused();
         let (bits, toggle) = self.panel.route(bits, raw_start, paused);
-        self.set_pad_bits(bits);
+        if self.modelx.is_some() && !paused && !toggle {
+            self.pad.store(modelx::packet(bits, stick[0]), Ordering::Relaxed);
+        } else {
+            self.set_pad_bits(bits);
+        }
         if toggle {
             self.set_paused(!paused);
         }
@@ -524,6 +540,9 @@ impl Session {
     pub(crate) fn dummy(game: PathBuf) -> Self {
         Self {
             native_arcade: false,
+            modelx: None,
+            motorcycle: false,
+            modelx_filter: None,
             game,
             status: Arc::new(Mutex::new(Shared {
                 status: xenia::Status::Capturing,
@@ -822,7 +841,14 @@ fn run(roms: Roms, w: Worker) {
     w.status.lock().unwrap_or_else(|p| p.into_inner()).status = xenia::Status::Exited;
 }
 
-fn run_native<B: aruanarcade::NativeBoard>(mut machine: B, w: Worker) {
+fn run_native<B: aruanarcade::NativeBoard>(machine: B, w: Worker) {
+    run_native_panel(machine, w, |packet| {
+        let inputs = panel_inputs(packet as u16);
+        (inputs.p1, inputs.system)
+    });
+}
+
+fn run_native_panel<B: aruanarcade::NativeBoard>(mut machine: B, w: Worker, panel: fn(u32) -> (u16, u8)) {
     let (width, height) = B::SIZE;
     let audio: AudioQueue = Arc::new(Mutex::new(VecDeque::with_capacity(8192)));
     let _stream = psx::start_audio(audio.clone(), B::AUDIO_HZ as f64);
@@ -889,8 +915,8 @@ fn run_native<B: aruanarcade::NativeBoard>(mut machine: B, w: Worker) {
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
-        let inputs = panel_inputs(w.pad.load(Ordering::Relaxed) as u16);
-        let samples = match machine.run_frame(inputs.p1, inputs.system) {
+        let (p1, system) = panel(w.pad.load(Ordering::Relaxed));
+        let samples = match machine.run_frame(p1, system) {
             Ok(data) => data,
             Err(e) => {
                 status(xenia::Status::Failed(format!("Arcade: {e}")));

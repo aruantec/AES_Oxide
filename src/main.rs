@@ -4,12 +4,14 @@ mod album_row;
 mod apl;
 mod audio;
 mod carousel;
+mod channel_import;
 mod disc_group;
 mod edge_border;
 mod emoji;
 mod emulation;
 mod equalizer;
 mod exe_icon;
+mod home_dock;
 mod icons;
 mod input_gate;
 mod library;
@@ -405,13 +407,10 @@ fn main() -> eframe::Result<()> {
             boot_mark("creation ctx (window+wgpu device ready)");
             if let Some(rs) = &cc.wgpu_render_state {
                 let i = rs.adapter.get_info();
-                #[cfg(windows)]
-                if std::env::var("AES_DIRECT_GPU").as_deref() != Ok("0")
-                    && i.device_type != eframe::wgpu::DeviceType::Cpu
-                {
-                    aruangen::present::install(&rs.adapter, &rs.device, &rs.queue);
-                    aruannex::present::install(&rs.adapter, &rs.device, &rs.queue);
-                }
+                // The window owns this queue. wgpu waits for an empty queue
+                // inside Surface::configure, so a concurrent submission from
+                // a core can turn a resize into a fatal GpuWaitTimeout.
+                // GEN and NEX create their own GPU devices without a host.
                 boot_mark(&format!(
                     "wgpu adapter: {} backend={:?} type={:?}",
                     i.name, i.backend, i.device_type
@@ -611,12 +610,25 @@ mod win_dpi_defer {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, WINDOWPOS, WM_DPICHANGED, WM_ENTERSIZEMOVE,
-        WM_EXITSIZEMOVE, WM_WINDOWPOSCHANGING,
+        GetWindowRect, HTCAPTION, IDC_ARROW, LoadCursorW, SetCursor, WINDOWPOS,
+        WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCLBUTTONDOWN,
+        WM_SETCURSOR, WM_WINDOWPOSCHANGING,
     };
 
     // Single root window — process-wide state is fine.
     static IN_MOVE: AtomicBool = AtomicBool::new(false);
+    static CAPTION_DRAG: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn caption_dragging() -> bool {
+        CAPTION_DRAG.load(Ordering::Relaxed)
+    }
+
+    fn show_arrow() -> bool {
+        let Ok(cursor) = (unsafe { LoadCursorW(None, IDC_ARROW) }) else { return false };
+        unsafe { SetCursor(Some(cursor)) };
+        true
+    }
+
     /// The stashed DPICHANGED wparam (new DPI); the message's suggested
     /// rect is intentionally NOT kept — winit anchors the resize to it,
     /// and the stashed top-left would teleport the window back to
@@ -641,6 +653,16 @@ mod win_dpi_defer {
         _dwrefdata: usize,
     ) -> LRESULT {
         match umsg {
+            // winit releases capture before starting a native drag. Its synthetic
+            // mouse move at (0, 0) can otherwise select the top-left resize grip.
+            WM_NCLBUTTONDOWN if wparam.0 == HTCAPTION as usize => {
+                CAPTION_DRAG.store(true, Ordering::Relaxed);
+                show_arrow();
+                let result = unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) };
+                CAPTION_DRAG.store(false, Ordering::Relaxed);
+                return result;
+            }
+            WM_SETCURSOR if caption_dragging() && show_arrow() => return LRESULT(1),
             WM_ENTERSIZEMOVE => IN_MOVE.store(true, Ordering::Relaxed),
             WM_EXITSIZEMOVE => {
                 IN_MOVE.store(false, Ordering::Relaxed);
@@ -961,9 +983,6 @@ struct AesRustApp {
     /// leave it None.
     player: Option<audio::AudioPlayer>,
     waveform: audio::waveform::Overview,
-    /// Damped copy of `waveform` — the bar paints this so progressive
-    /// generation snapshots ease in instead of popping.
-    waveform_shown: Vec<f32>,
     waveform_rx: Option<std::sync::mpsc::Receiver<audio::waveform::Overview>>,
     /// Flag the previous generation checks so stale results are dropped.
     waveform_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -1016,10 +1035,10 @@ struct AesRustApp {
     /// stale Finished latch or an early end_hit on the old source
     /// fires a SECOND advance and skips a track.
     end_armed_gen: Option<u64>,
-    /// Expanded playlist member urls arriving from the page scrape.
-    playlist_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    /// Active playlist expansion or YouTube channel import.
+    playlist_rx: Option<channel_import::Import>,
     /// Online metadata for freshly added url items (pairs with path).
-    url_info_rx: Option<std::sync::mpsc::Receiver<Vec<(std::path::PathBuf, library::TrackInfo)>>>,
+    url_info_rx: Vec<InfoReceiver>,
     /// Throttled batched stream-duration backfill — items missing a
     /// duration get offered from the url_info drain (covers adds,
     /// album opens and rescans through one point).
@@ -1565,9 +1584,7 @@ fn open_album(
     album_cover_rx: &mut Option<
         std::sync::mpsc::Receiver<(String, Option<egui::ColorImage>)>,
     >,
-    url_info_rx: &mut Option<
-        std::sync::mpsc::Receiver<Vec<(std::path::PathBuf, library::TrackInfo)>>,
-    >,
+    url_info_rx: &mut Vec<InfoReceiver>,
 ) {
     if let Some(src) = album.covers.last().cloned() {
         let dir = album.dir.to_string_lossy().into_owned();
@@ -1608,7 +1625,28 @@ fn open_album(
     // on this key.
     settings.library.last_album = Some(album.dir.to_string_lossy().into_owned());
     settings::save(settings);
-    *url_info_rx = Some(library::spawn_url_info(tracks, title));
+    *url_info_rx = vec![library::spawn_url_info(tracks, title)];
+}
+
+type InfoReceiver = std::sync::mpsc::Receiver<Vec<(std::path::PathBuf, library::TrackInfo)>>;
+
+/// Appending an item must keep earlier lookups alive. Opening another album replaces
+/// the whole set so results from the previous view cannot update the new one.
+fn drain_item_info(
+    pending: &mut Vec<InfoReceiver>,
+    mut apply: impl FnMut(std::path::PathBuf, library::TrackInfo),
+) {
+    pending.retain(|rx| loop {
+        match rx.try_recv() {
+            Ok(batch) => {
+                for (path, info) in batch {
+                    apply(path, info);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => break true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => break false,
+        }
+    });
 }
 
 /// The Add Url / Add Playlist prompt's draw + result handling —
@@ -1623,52 +1661,57 @@ fn run_url_prompt(
     carousel: &mut carousel::Carousel,
     albums: &mut Vec<library::Album>,
     settings: &mut settings::Settings,
-    url_info_rx: &mut Option<
-        std::sync::mpsc::Receiver<Vec<(std::path::PathBuf, library::TrackInfo)>>,
-    >,
-    playlist_rx: &mut Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    url_info_rx: &mut Vec<InfoReceiver>,
+    playlist_rx: &mut Option<channel_import::Import>,
 ) {
     if !url_prompt.is_open() {
         return;
     }
     if let Some((kind, url)) = url_prompt.ui(ui, content, s) {
-        match kind {
-            url_prompt::Kind::Url => {
-                if carousel.add_url(&url) {
-                    persist_url_items(carousel, albums, settings);
-                    let title = carousel.display_for(std::path::Path::new(&url)).2;
-                    *url_info_rx = Some(library::spawn_url_info(
-                        vec![std::path::PathBuf::from(url)],
-                        title,
-                    ));
-                    ui.ctx().request_repaint();
-                }
+        if kind == url_prompt::Kind::Channel || youtube::channel_url(&url).is_some() {
+            let target = if kind == url_prompt::Kind::Channel {
+                None
+            } else {
+                carousel.album_key().map(str::to_owned)
+            };
+            url_prompt.playlist_busy = true;
+            *playlist_rx = Some(channel_import::Import::channel(
+                url, target, url_prompt.after.take(), &settings.library,
+            ));
+            ui.ctx().request_repaint();
+        } else if kind == url_prompt::Kind::Url {
+            if let Some(path) = carousel.add_url(&url) {
+                persist_url_items(carousel, albums, settings);
+                url_info_rx.push(library::spawn_url_info(vec![path], carousel.album_title()));
+                ui.ctx().request_repaint();
             }
-            url_prompt::Kind::Playlist => {
-                // Expand the playlist on a worker — Lacrima's
-                // GetPlaylistVideoUrls page scrape; members land on
-                // playlist_rx.
-                url_prompt.playlist_busy = true;
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::Builder::new()
-                    .name("aes-playlist-expand".into())
-                    .spawn(move || {
-                        let _ = tx.send(youtube::playlist_video_urls(&url));
-                    })
-                    .ok();
-                *playlist_rx = Some(rx);
-            }
+        } else {
+            url_prompt.playlist_busy = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("aes-playlist-expand".into())
+                .spawn(move || {
+                    let _ = tx.send(youtube::playlist_video_urls(&url));
+                })
+                .ok();
+            *playlist_rx = Some(channel_import::Import::Playlist(rx));
         }
     }
 }
 
-/// "Create Album" (Lacrima's AddUserAlbum) — append an empty virtual
+fn remember_album_order(albums: &[library::Album], lib: &mut settings::Library) {
+    lib.album_order = albums.iter().map(|a| a.dir.to_string_lossy().into_owned()).collect();
+    lib.cached_albums.clone_from(&lib.album_order);
+}
+
+/// "Create Album" (Lacrima's AddUserAlbum) — insert an empty virtual
 /// album with a unique title. Returns (dir, title) so the caller arms
 /// the right inline editor: the strip's tile editor in the normal
 /// view, the albums list's title editor in the mini shell.
 fn create_virtual_album(
     albums: &mut Vec<library::Album>,
-    settings: &mut settings::Settings,
+    lib: &mut settings::Library,
+    after: Option<&str>,
 ) -> (String, String) {
     let mut title = "New Album".to_string();
     let mut n = 2;
@@ -1686,14 +1729,18 @@ fn create_virtual_album(
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     );
-    albums.push(library::Album::virtual_album(&dir, title.clone(), &[]));
-    let lib = &mut settings.library;
+    let at = match after {
+        Some(dir) => albums.iter().position(|a| a.dir.to_string_lossy() == dir)
+            .map_or(albums.len(), |i| i + 1),
+        None => 0,
+    };
+    albums.insert(at, library::Album::virtual_album(&dir, title.clone(), &[]));
+    remember_album_order(albums, lib);
     lib.virtual_albums.push(settings::VirtualAlbum {
         dir: dir.clone(),
         title: title.clone(),
     });
     lib.url_items.insert(dir.clone(), Vec::new());
-    settings::save(settings);
     (dir, title)
 }
 
@@ -1707,7 +1754,7 @@ fn apply_album_rename(
     title: &str,
     albums: &mut [library::Album],
     carousel: &mut carousel::Carousel,
-    settings: &mut settings::Settings,
+    lib: &mut settings::Library,
 ) {
     let title = title.trim().to_string();
     if title.is_empty() {
@@ -1716,7 +1763,6 @@ fn apply_album_rename(
     if let Some(a) = albums.iter_mut().find(|a| a.dir.to_string_lossy() == dir) {
         a.title = title.clone();
     }
-    let lib = &mut settings.library;
     lib.album_titles.insert(dir.to_string(), title.clone());
     if let Some(ia) = lib.virtual_albums.iter_mut().find(|ia| ia.dir == dir) {
         ia.title = title.clone();
@@ -1724,7 +1770,6 @@ fn apply_album_rename(
     if carousel.album_key() == Some(dir) {
         carousel.set_album_title(&title);
     }
-    settings::save(settings);
 }
 
 /// The "Open Folder" pick's outcome — `Duplicate` lets the caller
@@ -2204,7 +2249,6 @@ impl AesRustApp {
             album_row: album_row::AlbumRow::new(),
             player: None,
             waveform: Default::default(),
-            waveform_shown: Vec::new(),
             waveform_rx: None,
             waveform_cancel: None,
             waveform_loading: false,
@@ -2231,7 +2275,7 @@ impl AesRustApp {
             resolve_rx: None,
             end_armed_gen: None,
             playlist_rx: None,
-            url_info_rx: None,
+            url_info_rx: Vec::new(),
             dur_loader: library::DurLoader::new(),
             playing_cover_rx: None,
             album_cover_rx: None,
@@ -2388,7 +2432,7 @@ impl AesRustApp {
                         // resolve — swap to the spinner only now that
                         // the new stream is actually starting.
                         self.waveform = Default::default();
-                        self.waveform_shown.clear();
+                        self.waveform_bar.begin_track();
                         self.waveform_loading = true;
                         let cancel =
                             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2520,6 +2564,7 @@ impl AesRustApp {
         // The new playing item owns the selection and gets scrolled
         // into view (transport steps land here too).
         self.carousel.reveal(&track);
+        self.carousel.remember_playing(&track);
         // Keep the source album even if browsing changes while a stream resolves.
         self.recent_track = self.carousel.shortcut(&track).map(|entry| (None, entry));
         // The gradient follows the track's own art.
@@ -2639,7 +2684,7 @@ impl AesRustApp {
                 c.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             self.waveform = Default::default();
-            self.waveform_shown.clear();
+            self.waveform_bar.begin_track();
             self.trailing_silence_s = 0.0;
             self.silence_entered = None;
             self.waveform_loading = true;
@@ -2674,6 +2719,7 @@ impl AesRustApp {
             return;
         };
         self.carousel.reveal(&track);
+        self.carousel.remember_playing(&track);
         self.recent_track = None;
         if library::is_url(&track) {
             // The remote thumb rides the same fetch worker as a real
@@ -2704,7 +2750,7 @@ impl AesRustApp {
             );
             self.playing_cover = img.map(|image| PlayingCover::new(ctx, image));
             self.waveform = Default::default();
-            self.waveform_shown.clear();
+            self.waveform_bar.begin_track();
             self.waveform_loading = true;
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.waveform_rx = Some(audio::waveform::spawn(track.clone(), cancel.clone()));
@@ -2860,6 +2906,7 @@ impl eframe::App for AesRustApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let _ = frame; // only the unix miniwin path below uses it
+        icons::set_custom_cursor(ui.ctx(), self.settings.ui.custom_cursor);
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             if self.miniwin.is_none() && !self.miniwin_tried {
@@ -3355,24 +3402,10 @@ impl AesRustApp {
                 }
             }
         }
-        // Display-side smoothing: buckets damp toward the latest
-        // snapshot so streamed generation sweeps in smoothly (and a
-        // cache hit gets a quick grow-in rather than a pop).
-        if self.waveform_shown.len() != self.waveform.levels.len() {
-            self.waveform_shown = vec![0.0; self.waveform.levels.len()];
-        }
-        if !self.waveform.levels.is_empty() {
-            let k = 1.0 - (-14.0 * dt).exp();
-            let mut settled = true;
-            for (s, &t) in self.waveform_shown.iter_mut().zip(self.waveform.levels.iter()) {
-                *s += (t - *s) * k;
-                if (t - *s).abs() > 0.003 {
-                    settled = false;
-                }
-            }
-            if !settled {
-                ui.ctx().request_repaint();
-            }
+        self.waveform_bar.advance(dt, self.waveform.decoded_buckets, self.waveform_rx.is_none());
+        if self.waveform_rx.is_some() {
+            // Poll for the next chunk even if paused or the home widget is idle.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
 
         let Self {
@@ -3394,7 +3427,7 @@ impl AesRustApp {
             album_row,
             album_rx,
             player,
-            waveform_shown,
+            waveform,
             waveform_loading,
             waveform_bar,
             transport,
@@ -3434,66 +3467,66 @@ impl AesRustApp {
             shadertoy,
             ..
         } = self;
-        // Playlist expansion landed — add every member (deduped) and
-        // fetch their metadata (Lacrima's AddPlaylistAsync batch).
-        if let Some(rx) = playlist_rx.as_ref() {
-            match rx.try_recv() {
-                Ok(urls) => {
-                    url_prompt.playlist_busy = false;
-                    let mut added = Vec::new();
-                    for u in urls {
-                        if carousel.add_url(&u) {
-                            added.push(u);
-                        }
-                    }
+        let importing_channel = matches!(playlist_rx, Some(channel_import::Import::Channel(_)));
+        if let Some(import) = playlist_rx {
+            use channel_import::Update;
+            let keep = match import.poll(ui.ctx(), albums, &mut settings.library) {
+                Update::Waiting => true,
+                Update::Stop => false,
+                Update::Error(message) => {
+                    *notice = Some((message, ui.ctx().input(|i| i.time) + 5.0));
+                    false
+                }
+                Update::Playlist(urls) => {
+                    let added: Vec<_> = urls.iter().filter_map(|u| carousel.add_url(u)).collect();
                     if !added.is_empty() {
                         persist_url_items(carousel, albums, settings);
-                        let title = carousel.display_for(std::path::Path::new(&added[0])).2;
-                        let paths: Vec<std::path::PathBuf> =
-                            added.iter().map(std::path::PathBuf::from).collect();
-                        *url_info_rx = Some(library::spawn_url_info(paths, title));
+                        url_info_rx.push(library::spawn_url_info(added, carousel.album_title()));
                         ui.ctx().request_repaint();
                     }
-                    *playlist_rx = None;
+                    false
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    url_prompt.playlist_busy = false;
-                    *playlist_rx = None;
+                Update::Stored { index, urls, more, total } => {
+                    let album = &albums[index];
+                    let dir = album.dir.to_string_lossy().into_owned();
+                    album_search.text.clear();
+                    search.text.clear();
+                    album_row.reveal_dir = Some(dir.clone());
+                    // Commit before showing the next prompt. Append in place
+                    // so earlier metadata jobs and scroll position survive.
+                    if carousel.album_key() == Some(dir.as_str()) {
+                        let added = urls.iter().filter_map(|u| carousel.add_url(u)).collect();
+                        url_info_rx.push(library::spawn_url_info(added, carousel.album_title()));
+                        settings::save(settings);
+                    } else {
+                        open_album(album, settings, carousel, album_cover_rx, url_info_rx);
+                    }
+                    if !more {
+                        let noun = if total == 1 { "video" } else { "videos" };
+                        *notice = Some((format!("Added {total} {noun}"), ui.ctx().input(|i| i.time) + 3.0));
+                    }
+                    more
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            };
+            if !keep {
+                url_prompt.playlist_busy = false;
+                *playlist_rx = None;
             }
         }
         // Metadata for loaded items lands per-item from the worker
         // pool — patch each label as it arrives (and swap the guessed
         // thumbnail for the real one on url items). The receiver is
         // dropped only when every worker finished.
-        let mut infos_done = false;
         let mut infos_landed = false;
-        if let Some(rx) = url_info_rx.as_ref() {
-            loop {
-                match rx.try_recv() {
-                    Ok(infos) => {
-                        for (p, info) in infos {
-                            // Still no duration after the cache +
-                            // online-metadata pass — queue it for the
-                            // throttled batch backfill.
-                            if info.duration.is_none() {
-                                dur_loader.offer(&p);
-                            }
-                            carousel.apply_info(&p, &info);
-                        }
-                        infos_landed = true;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        infos_done = true;
-                        break;
-                    }
-                }
+        drain_item_info(url_info_rx, |p, info| {
+            if info.duration.is_none() {
+                dur_loader.offer(&p);
             }
-        }
-        if infos_done {
-            *url_info_rx = None;
+            carousel.apply_info(&p, &info);
+            infos_landed = true;
+        });
+        if carousel.poll_playing_labels(playing_track.as_deref()) || !url_info_rx.is_empty() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
         // Duration backfill results — update the row live and persist
         // into the metadata cache (merge-only: a stub entry with an
@@ -3688,7 +3721,10 @@ impl AesRustApp {
         // keep the GPU selection in sync with the persisted name (the
         // UI-tab ComboBox writes settings, this applies it live).
         if let Some(toy) = shadertoy {
-            toy.update_spectrum(spectrum.shader_bins());
+            let playing_rate = player.as_ref()
+                .filter(|p| p.state() == audio::PlayerState::Playing && !p.buffering())
+                .map(|p| p.output_rate());
+            toy.update_spectrum(spectrum.shader_bins(), playing_rate, dt);
             if toy.current() != settings.effects.shadertoy {
                 toy.select(&settings.effects.shadertoy);
             }
@@ -3830,6 +3866,7 @@ impl AesRustApp {
             ui.ctx()
                 .animate_bool_with_time(egui::Id::unique("settings-overlay"), *settings_open, 0.3);
         let view_interactive = interactive
+            && !importing_channel
             && self.mode_switch.is_none()
             && overlay_slide < 0.001
             && !tag_editor.is_open()
@@ -3869,7 +3906,7 @@ impl AesRustApp {
             ui,
             "AES Oxide",
             logo,
-            oxide_accent,
+            logo::TitleColors::new(oxide_accent, song_palette),
             elapsed,
             back_icon,
             back_alpha,
@@ -3972,7 +4009,7 @@ impl AesRustApp {
                             playing_cover.as_ref().map(|cover| &cover.texture),
                             palette_pending.is_some(),
                             stream_loading,
-                            waveform_shown,
+                            &waveform.levels,
                             *waveform_loading,
                             waveform_bar,
                             transport,
@@ -4054,7 +4091,8 @@ impl AesRustApp {
                         // The albums list's inline rename — the same
                         // title override the strip's editor applies.
                         if let Some((dir, title)) = mout.rename {
-                            apply_album_rename(&dir, &title, albums, carousel, settings);
+                            apply_album_rename(&dir, &title, albums, carousel, &mut settings.library);
+                            settings::save(settings);
                         }
                         // Playlist row's "Edit Metadata" — the tag
                         // editor's compact overlay paints below.
@@ -4092,12 +4130,7 @@ impl AesRustApp {
                         // A landed album reorder — persist like the
                         // strip's take_order_dirty drain does.
                         if mout.albums_dirty {
-                            settings.library.album_order = albums
-                                .iter()
-                                .map(|a| a.dir.to_string_lossy().into_owned())
-                                .collect();
-                            settings.library.cached_albums =
-                                settings.library.album_order.clone();
+                            remember_album_order(albums, &mut settings.library);
                             settings::save(settings);
                         }
                         // The "+" footer's menu — same code paths the
@@ -4116,7 +4149,7 @@ impl AesRustApp {
                                     let added = carousel.add_files(&files);
                                     if !added.is_empty() {
                                         persist_url_items(carousel, albums, settings);
-                                        *url_info_rx = Some(library::spawn_url_info(
+                                        url_info_rx.push(library::spawn_url_info(
                                             added,
                                             carousel.album_title(),
                                         ));
@@ -4131,8 +4164,19 @@ impl AesRustApp {
                                 url_prompt
                                     .open(url_prompt::Kind::Playlist, &ui.ctx().clone());
                             }
+                            Some(mini::MiniMenu::Channel) => {
+                                url_prompt.open(url_prompt::Kind::Channel, ui.ctx());
+                                url_prompt.after = mout.create_after.or_else(|| {
+                                    albums.last().map(|a| a.dir.to_string_lossy().into_owned())
+                                });
+                            }
                             Some(mini::MiniMenu::CreateAlbum) => {
-                                let (dir, title) = create_virtual_album(albums, settings);
+                                let after = mout.create_after.or_else(|| {
+                                    albums.last().map(|a| a.dir.to_string_lossy().into_owned())
+                                });
+                                let (dir, title) = create_virtual_album(albums, &mut settings.library, after.as_deref());
+                                album_search.text.clear();
+                                settings::save(settings);
                                 // The strip's inline editor only
                                 // paints in the normal view — arm the
                                 // albums list's own title editor.
@@ -4260,7 +4304,7 @@ impl AesRustApp {
                                 .as_ref()
                                 .map(|p| p.duration().as_secs_f64())
                                 .unwrap_or(0.0),
-                            playing, waveform_shown, tint, view_interactive, waveform_bar,
+                            playing, &waveform.levels, tint, view_interactive, waveform_bar,
                         );
                         if let Some(cur) = playing_track.as_deref() {
                             let wrap = transport.repeat == transport::RepeatMode::All;
@@ -4369,7 +4413,7 @@ impl AesRustApp {
                                         playing_cover.as_ref(),
                                         track_color,
                                         stream_loading,
-                                        waveform_shown,
+                                        &waveform.levels,
                                         *waveform_loading,
                                         waveform_bar,
                                         transport,
@@ -4414,7 +4458,7 @@ impl AesRustApp {
                                         });
                                         *album_cover_rx = None;
                                         let paths = carousel.item_paths().map(|(_, p, _)| p.to_owned()).collect();
-                                        *url_info_rx = Some(library::spawn_url_info(paths, carousel.album_title()));
+                                        *url_info_rx = vec![library::spawn_url_info(paths, carousel.album_title())];
                                     }
                                     edit_path = ed;
                                     prompt_kind = pr;
@@ -4467,11 +4511,7 @@ impl AesRustApp {
                 // manifest cache too, or next launch's seeded order
                 // would briefly show the pre-drag layout.
                 if album_row.take_order_dirty() {
-                    settings.library.album_order = albums
-                        .iter()
-                        .map(|a| a.dir.to_string_lossy().into_owned())
-                        .collect();
-                    settings.library.cached_albums = settings.library.album_order.clone();
+                    remember_album_order(albums, &mut settings.library);
                     settings::save(settings);
                 }
                 // A landed item reorder: the new URL order persists
@@ -4570,6 +4610,7 @@ impl AesRustApp {
                     && nav.target() == View::Emulation
                     && !emu.input_tun
                     && (emu.active.is_some() || !emu.sections.is_empty())
+                    && !egui::Popup::is_any_open(ui.ctx())
                     && !emu.editor.is_open()
                     && !emu.patches.is_open()
                     && !emu.cfg_ov.is_open()
@@ -5493,19 +5534,28 @@ impl AesRustApp {
                                             },
                                         );
                                     }
-                                    *url_info_rx = Some(library::spawn_url_info(tracks, t));
+                                    *url_info_rx = vec![library::spawn_url_info(tracks, t)];
                                     settings::save(settings);
                                 }
                             }
                             ui.ctx().request_repaint();
                         }
                     }
-                    album_row::Action::Create => {
-                        let (dir, title) = create_virtual_album(albums, settings);
+                    album_row::Action::Channel(after) => {
+                        url_prompt.open(url_prompt::Kind::Channel, ui.ctx());
+                        url_prompt.after = after;
+                    }
+                    album_row::Action::Create(after) => {
+                        let (dir, title) = create_virtual_album(albums, &mut settings.library, after.as_deref());
+                        // A filter that matched the source tile can hide "New Album"
+                        // and remove its inline editor on the very next frame.
+                        album_search.text.clear();
+                        settings::save(settings);
                         album_row.edit_album(&dir, &title);
                     }
                     album_row::Action::Rename(dir, title) => {
-                        apply_album_rename(&dir, &title, albums, carousel, settings);
+                        apply_album_rename(&dir, &title, albums, carousel, &mut settings.library);
+                        settings::save(settings);
                     }
                     album_row::Action::Opened(dir) => {
                         // Double-click loads the album's tracks into the
@@ -5715,7 +5765,7 @@ impl AesRustApp {
                 // toggle and the Ui tab's mini-shell options compare
                 // separately instead of joining fx_before.
                 let title_bar_before = settings.effects.show_album_title_bar;
-                let ui_before = (settings.ui.progress_knob, settings.ui.mini_btn_scale, settings.effects.song_tint);
+                let ui_before = (settings.ui.progress_knob, settings.ui.mini_btn_scale, settings.ui.custom_cursor, settings.effects.song_tint);
                 let slide = overlay_slide;
                 if slide > 0.001 {
                     // Freeze the overlay's own scale while it's open —
@@ -5847,7 +5897,7 @@ impl AesRustApp {
                         settings.effects.lacrima_cover_color,
                     )
                     || settings.effects.show_album_title_bar != title_bar_before
-                    || (settings.ui.progress_knob, settings.ui.mini_btn_scale, settings.effects.song_tint) != ui_before
+                    || (settings.ui.progress_knob, settings.ui.mini_btn_scale, settings.ui.custom_cursor, settings.effects.song_tint) != ui_before
                     || settings.equalizer.bands != eq_before;
                 // Audio-tab changes apply live to the player — Lacrima
                 // mirrors the same set onto AudioPlayer and recomputes
@@ -6316,7 +6366,7 @@ impl AesRustApp {
                 FsTarget::Window => set_fullscreen(ui.ctx(), true),
             }
         }
-        if back_clicked || esc_back {
+        if (back_clicked || esc_back) && !importing_channel {
             if self.url_prompt.is_open() {
                 self.url_prompt.dismiss();
             } else if self.tag_editor.is_open() {
@@ -6471,7 +6521,7 @@ fn lacrima_window_frame(
     ui: &mut egui::Ui,
     title: &str,
     logo: &logo::TitleLogo,
-    oxide_accent: Option<Color32>,
+    title_colors: logo::TitleColors,
     elapsed: f32,
     back_icon: egui::TextureId,
     back_alpha: f32,
@@ -6688,10 +6738,14 @@ fn lacrima_window_frame(
                 },
             );
 
-            if mini_active || chrome_rect.width() < 660.0 * scale {
+            let compact_title = mini_active || chrome_rect.width() < 660.0 * scale;
+            if resize_dir.is_none() {
+                logo.site_link(ui, chrome_rect, scale, back_alpha, compact_title, title_colors);
+            }
+            if compact_title {
                 logo.paint(&painter, chrome_rect, elapsed, title, animate_title);
             } else {
-                logo.oxide(&painter, chrome_rect, scale, back_alpha, animate_title, oxide_accent);
+                logo.oxide(&painter, chrome_rect, scale, back_alpha, animate_title, title_colors);
             }
             if project_page && !mini_active && chrome_rect.width() >= 850. * scale
                 && (decomp.session.is_none() || decomp.viewport_dismissed) {
@@ -6915,7 +6969,14 @@ fn resize_direction(
     if maximized {
         return None;
     }
-    let pos = ctx.input(|i| i.pointer.hover_pos())?;
+    #[cfg(windows)]
+    if win_dpi_defer::caption_dragging() {
+        return None;
+    }
+    // A drag keeps the grip it started on, including no grip for title/content drags.
+    let pos = ctx.input(|i| {
+        if i.pointer.primary_down() { i.pointer.press_origin() } else { i.pointer.hover_pos() }
+    })?;
     if !rect.contains(pos) {
         return None;
     }
@@ -6969,14 +7030,15 @@ fn menu_activate(i: usize, menu_len: usize, settings_open: &mut bool, nav: &mut 
     }
 }
 
+const DOCK_WIDTH: f32 = 1020.;
 const DOCK_HEIGHT: f32 = 88.;
-const DOCK_BOTTOM: f32 = 20.;
+const DOCK_BOTTOM: f32 = 36.;
 const DOCK_RESERVE: f32 = DOCK_HEIGHT + DOCK_BOTTOM + 6.;
 
 fn dock_scale(rect: Rect, s: f32) -> f32 {
-    // Keep the dock near three-fifths of a normal landscape window,
-    // with legible labels on compact windows and a ceiling on ultrawide ones.
-    (rect.width()/1536.).clamp(s, 1.45*s).min(rect.width()/992.).min(rect.height()/970.)
+    // Match the glass dock's 68% landscape width while leaving compact
+    // windows enough room for both end caps and the player above.
+    (rect.width()/1500.).clamp(s, 1.45*s).min(rect.width()/(DOCK_WIDTH + 76.)).min(rect.height()/970.)
 }
 
 fn main_menu(ui: &mut egui::Ui, icons: &icons::MenuIcons, hover: &mut [f32; 4],
@@ -6986,20 +7048,13 @@ fn main_menu(ui: &mut egui::Ui, icons: &icons::MenuIcons, hover: &mut [f32; 4],
     if s <= 0. { return None; }
     let dock = Rect::from_center_size(
         area.center_bottom() - Vec2::Y * (DOCK_BOTTOM + DOCK_HEIGHT * 0.5) * s,
-        Vec2::new(916., DOCK_HEIGHT) * s,
+        Vec2::new(DOCK_WIDTH, DOCK_HEIGHT) * s,
     );
     let p = ui.painter();
-    let radius = 24.*s;
-    p.rect_filled(dock.translate(Vec2::Y*4.*s).expand(4.*s),radius+4.*s,Color32::from_black_alpha(65));
-    p.rect(dock, radius, Color32::from_rgba_unmultiplied(14,15,19,213),
-        Stroke::new(1.,Color32::from_white_alpha(98)),egui::StrokeKind::Inside);
-    for j in 0..8 {
-        p.rect_filled(dock.shrink(j as f32*s),radius-j as f32*s,Color32::from_white_alpha(2));
-    }
+    let tint = accent.unwrap_or(carousel::oxide::ICE);
+    home_dock::glass(p, dock, accent);
     let mut clicked = None;
-    let glow = accent.unwrap_or(Color32::from_rgb(22, 164, 235));
-    let highlight = accent.unwrap_or(carousel::oxide::ICE);
-    let edges = [0.,304.,642.,916.];
+    let edges = [0., DOCK_WIDTH * 0.33, DOCK_WIDTH * 0.71, DOCK_WIDTH];
     let dt = ui.input(|i| i.stable_dt);
     for (i,(label,tex)) in menu_entries(icons).into_iter().take(3).enumerate() {
         let c = Pos2::new(dock.left()+(edges[i]+edges[i+1])*0.5*s,dock.center().y);
@@ -7009,27 +7064,22 @@ fn main_menu(ui: &mut egui::Ui, icons: &icons::MenuIcons, hover: &mut [f32; 4],
         let hot = interactive && response.hovered();
         if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         if interactive && response.clicked() { clicked = Some(i); }
-        let target = if hot {1.} else {0.};
+        let target = if hot || (interactive && (response.has_focus() || response.is_pointer_button_down_on())) {
+            1.
+        } else { 0. };
         hover[i] += (target-hover[i])*(1.-(-dt*17.).exp());
         if (target-hover[i]).abs()>0.002 { ui.ctx().request_repaint(); }
         if i>0 {
             p.vline(hit.left(), c.y-19.*s..=c.y+19.*s, Stroke::new(1., Color32::from_white_alpha(64)));
         }
         let t = hover[i];
-        if t>0.001 {
-            for j in 0..12 {
-                let w = (hit.width()-52.*s) * (1.-j as f32/18.);
-                p.rect_filled(Rect::from_center_size(c,Vec2::new(w,60.*s)),30.*s,
-                    Color32::from_rgba_unmultiplied(glow.r(), glow.g(), glow.b(), (6.*t) as u8));
-                for y in [c.y-30.*s,c.y+30.*s] {
-                    p.hline(c.x-w*0.36..=c.x+w*0.36,y,Stroke::new(s,highlight.gamma_multiply(0.08*t)));
-                }
-            }
+        if t > 0.001 {
+            home_dock::selection(p, hit, tint, t);
         }
         let galley = p.layout_no_wrap(label.to_string(),FontId::proportional((21.*s).round().max(1.)),Color32::WHITE);
         let left = c.x-(galley.size().x+62.*s)*0.5;
         let icon = Rect::from_center_size(Pos2::new(left+23.*s,c.y),Vec2::splat((46.+3.*t)*s));
-        let tint = Color32::WHITE.lerp_to_gamma(highlight, t);
+        let tint = Color32::WHITE.lerp_to_gamma(tint, t);
         p.image(tex.id(),icon,Rect::from_min_max(Pos2::ZERO,Pos2::new(1.,1.)),tint);
         p.galley(Pos2::new(left+62.*s,c.y-galley.size().y*0.5),galley,Color32::WHITE);
     }
@@ -7040,8 +7090,8 @@ fn main_menu(ui: &mut egui::Ui, icons: &icons::MenuIcons, hover: &mut [f32; 4],
 const TRANSPORT_BAND_H: f32 = 140.0;
 /// Compact mode's now-playing bar at the top of the cover area.
 const COMPACT_BAR_H: f32 = 52.0;
-const WAVEFORM_BAR_H: f32 = 60.0;
-const WAVEFORM_ROW_H: f32 = 75.0; // 60 + 5 top + 10 bottom margins
+const WAVEFORM_BAR_H: f32 = 70.0;
+const WAVEFORM_ROW_H: f32 = WAVEFORM_BAR_H + 15.0;
 const BAND_BG: Color32 = Color32::from_gray(13);
 const GRID_BG: Color32 = Color32::from_gray(6);
 
@@ -7477,7 +7527,7 @@ fn music_view(
         };
         let spec_rect =
             Rect::from_min_max(Pos2::new(content.min.x, upper.max.y - spec_h), upper.max);
-        spectrum.paint(&painter, spec_rect.shrink2(Vec2::new(20. * s, 0.)), spec_cfg, colors, spec_alpha);
+        spectrum.paint(&painter, spec_rect, spec_cfg, colors, spec_alpha, s);
     }
     let (position, duration) = player
         .map(|p| (p.position().as_secs_f64(), p.duration().as_secs_f64()))
@@ -7820,9 +7870,7 @@ fn on_tag_saved(
     saved: &std::path::Path,
     album_row: &mut album_row::AlbumRow,
     carousel: &carousel::Carousel,
-    url_info_rx: &mut Option<
-        std::sync::mpsc::Receiver<Vec<(std::path::PathBuf, library::TrackInfo)>>,
-    >,
+    url_info_rx: &mut Vec<InfoReceiver>,
     track_info_rx: &mut Option<std::sync::mpsc::Receiver<Vec<library::TrackInfo>>>,
     playing_track: Option<&std::path::Path>,
     playing_cover: &mut Option<PlayingCover>,
@@ -7845,7 +7893,7 @@ fn on_tag_saved(
             album_row.invalidate_cover(&library::CoverSrc::Web(vec![t]));
         }
         if let Some((tracks, title)) = carousel.info_refresh_args() {
-            *url_info_rx = Some(library::spawn_url_info(tracks, title));
+            *url_info_rx = vec![library::spawn_url_info(tracks, title)];
         }
         // Re-read the now-playing art off the UI thread — without an
         // override this is a remote fetch.
@@ -8255,11 +8303,24 @@ fn ui_tab_effects(
     // slider's manual-offset math works against the same value.
     dpi_base: f32,
 ) {
+    // Keep the tabs and footer fixed when the extra rows exceed the panel height.
+    let body = Rect::from_min_max(panel.min + Vec2::Y * (78. * s), panel.max - Vec2::Y * (74. * s));
+    if !body.is_positive() { return; }
+    let mut child = ui.new_child(UiBuilder::new().max_rect(body));
+    child.shrink_clip_rect(body);
+    egui::ScrollArea::vertical().id_salt("effects-scroll").auto_shrink([false, false])
+        .show(&mut child, |ui| effects_rows(ui, t, settings, toy_names, s, dpi_base));
+}
+
+fn effects_rows(
+    ui: &mut egui::Ui, t: f32, settings: &mut settings::Settings,
+    toy_names: &[String], s: f32, dpi_base: f32,
+) {
     let painter = ui.painter().clone();
-    // TabControl margin-left 15 + StackPanel margin 15,20 (75px header).
+    let panel = ui.max_rect();
     let x = panel.min.x + 30.0 * s;
     let right = panel.max.x - 30.0 * s;
-    let mut y = panel.min.y + 95.0 * s;
+    let mut y = panel.min.y + 17.0 * s;
     let label = FontId::proportional(20.0 * s);
     let text = |painter: &egui::Painter, y: f32, s: &str| {
         painter.text(
@@ -8432,12 +8493,11 @@ fn ui_tab_effects(
         &mut settings.effects.animate_title,
         "animate-title-toggle",
     );
-    let tint_x = x + 224. * s;
-    let tint_label = painter.text(Pos2::new(tint_x, y), Align2::LEFT_TOP, "Song tint",
-        label.clone(), Color32::from_gray(225).gamma_multiply(t));
-    let sw = Rect::from_min_size(Pos2::new(tint_label.right() + 8. * s, y - 2. * s),
-        Vec2::new(44. * s, 22. * s));
-    toggle_switch(ui, sw, "song-tint-toggle", &mut settings.effects.song_tint, t);
+    y += 40.0 * s;
+    label_row(ui, y, "Song tint", &mut settings.effects.song_tint, "song-tint-toggle");
+    y += 40.0 * s;
+    label_row(ui, y, "Custom cursor", &mut settings.ui.custom_cursor, "custom-cursor-toggle");
+    icons::set_custom_cursor(ui.ctx(), settings.ui.custom_cursor);
     y += 46.0 * s;
 
     // "ShaderToy" section — Show toggle + "Current" ComboBox listing
@@ -8533,6 +8593,7 @@ fn ui_tab_effects(
         &mut settings.ui.progress_knob,
         "progress-knob-toggle",
     );
+    ui.set_min_height(y + 40. * s - panel.top());
 }
 
 /// Audio tab content: Lacrima's "Spectrum" section — height/width/
@@ -10476,6 +10537,67 @@ fn release_list(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn settings_stack_tint_and_custom_cursor_and_toggle_independently() {
+        let ctx = egui::Context::default();
+        icons::install_pointer(&ctx);
+        let mut settings = settings::Settings::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(550., 1100.));
+        let frame = |settings: &mut settings::Settings, events| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events,
+                ..Default::default() }, |ui| {
+                ui_tab_effects(ui, rect, 1., settings, &[], 1., 1.);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let out = frame(&mut settings, vec![]);
+        let label = |name| out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == name => Some(t.visual_bounding_rect()),
+            _ => None,
+        }).unwrap();
+        let title = label("Animate title");
+        let tint = label("Song tint");
+        let cursor = label("Custom cursor");
+        assert!(title.bottom() < tint.top() && tint.bottom() < cursor.top());
+        assert!((title.left() - tint.left()).abs() < 2.);
+        let pos = cursor.right_center() + Vec2::X * 30.;
+        let _ = frame(&mut settings, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(&mut settings, vec![egui::Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(!settings.ui.custom_cursor);
+        assert!(settings.effects.song_tint);
+    }
+
+    #[test]
+    fn resize_grip_follows_press_origin_through_title_drag() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 600.));
+        let frame = |pos, pressed: Option<bool>| {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut dir = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() },
+                |_| dir = resize_direction(&ctx, rect, false, None));
+            out.textures_delta.clear();
+            dir
+        };
+        let title = Pos2::new(250., 25.);
+        let corner = Pos2::new(1., 1.);
+        assert_eq!(frame(title, Some(true)), None);
+        assert_eq!(frame(corner, None), None);
+        assert_eq!(frame(corner, Some(false)), Some(ResizeDirection::NorthWest));
+        assert_eq!(frame(corner, Some(true)), Some(ResizeDirection::NorthWest));
+        assert_eq!(frame(title, None), Some(ResizeDirection::NorthWest));
+    }
+
+    #[test]
     fn music_views_keep_spectrum_in_coverflow_and_respect_palette() {
         let ctx = egui::Context::default();
         let mut carousel = carousel::Carousel::new();
@@ -10526,7 +10648,8 @@ mod tests {
             if layout == 0 {
                 assert!(bars.iter().any(|&x| x < width * 0.25));
                 assert!(bars.iter().any(|&x| x > width * 0.75));
-                assert!(bars.iter().all(|&x| (x - width * 0.5).abs() > width * 0.25));
+                assert!(bars.iter().any(|&x| (x - width * 0.5).abs() < 10.));
+                assert!(bars.iter().any(|&x| x < 6.) && bars.iter().any(|&x| x > width - 6.));
             } else {
                 assert!(bars.is_empty());
             }
@@ -10755,6 +10878,54 @@ mod tests {
         assert!(!album_palette_applies(false, false));
     }
 
+    #[test]
+    fn new_album_keeps_its_position_and_title_across_reload() {
+        let mut albums = vec![
+            library::Album::placeholder("first"), library::Album::placeholder("hidden"),
+            library::Album::placeholder("third"), library::Album::placeholder("last"),
+        ];
+        let mut lib = settings::Library::default();
+        let (dir, _) = create_virtual_album(&mut albums, &mut lib, Some("third"));
+        assert_eq!(lib.album_order, ["first", "hidden", "third", dir.as_str(), "last"]);
+        assert_eq!(lib.cached_albums, lib.album_order);
+        let mut c = carousel::Carousel::new();
+        c.open(&albums[3], &[], &[]);
+        apply_album_rename(&dir, "  Jazz  ", &mut albums, &mut c, &mut lib);
+        assert_eq!(albums[3].title, "Jazz");
+        assert_eq!(c.album_title(), "Jazz");
+        let lib: settings::Library = serde_json::from_str(&serde_json::to_string(&lib).unwrap()).unwrap();
+        assert_eq!(lib.virtual_albums[0].title, "Jazz");
+        assert_eq!(lib.cached_albums[3], dir);
+        let mut restored = Vec::new();
+        merge_virtual_albums(&mut restored, &lib);
+        assert_eq!(restored[0].title, "Jazz");
+    }
+
+    #[test]
+    fn added_stream_titles_land_even_when_lookups_finish_out_of_order() {
+        let mut c = carousel::Carousel::new();
+        c.open(&library::Album::virtual_album("apl://mix", "Mix".into(), &[]), &[], &[]);
+        let a = c.add_url("https://youtu.be/PiwDxH2HgIM?t=5").unwrap();
+        let b = c.add_url("https://example.com/radio.pls").unwrap();
+        let (tx1, first) = std::sync::mpsc::channel();
+        let (tx2, second) = std::sync::mpsc::channel();
+        let mut pending = vec![first, second];
+        let info = |title: &str| library::TrackInfo {
+            title: title.into(), artist: "artist".into(), album: "Mix".into(),
+            number: None, duration: None, cover_url: None,
+        };
+        tx2.send(vec![(b.clone(), info("Radio"))]).unwrap();
+        drop(tx2);
+        drain_item_info(&mut pending, |path, data| c.apply_info(&path, &data));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(c.display_for(&b).0, "Radio");
+        tx1.send(vec![(a.clone(), info("Song"))]).unwrap();
+        drop(tx1);
+        drain_item_info(&mut pending, |path, data| c.apply_info(&path, &data));
+        assert!(pending.is_empty());
+        assert_eq!(c.display_for(&a).0, "Song");
+    }
+
     /// Regression: `row_action = ra` used to overwrite the confirmed
     /// `DeleteAlbum` the delete prompt re-injected, because the view
     /// returns `Action::None` on idle frames — Confirm deleted nothing.
@@ -10937,8 +11108,41 @@ mod tests {
     fn home_dock_matches_landscape_proportions_at_high_dpi() {
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(912.,596.));
         let s = dock_scale(area, 1./2.3);
-        assert!((0.58..0.61).contains(&(916.*s/area.width())));
+        assert!((0.67..0.69).contains(&(DOCK_WIDTH*s/area.width())));
         assert!(area.height()*(1.-0.844) > DOCK_RESERVE*s);
+    }
+
+    #[test]
+    fn glass_and_selection_follow_the_track_accent() {
+        let ctx = egui::Context::default();
+        let icons = icons::load(&ctx);
+        for accent in [Some(Color32::GREEN), Some(Color32::MAGENTA), None] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1500., 1000.))),
+                ..Default::default()
+            }, |ui| {
+                main_menu(ui, &icons, &mut [1., 0., 0., 0.], true, 1., accent);
+            });
+            out.textures_delta.clear();
+            let mut glass = false;
+            let mut selection = false;
+            for sh in out.shapes {
+                if let Shape::Mesh(m) = sh.shape {
+                    assert!(m.is_valid());
+                    if m.texture_id == egui::TextureId::default() {
+                        let bounds = m.calc_bounds();
+                        if bounds.width() > 900. {
+                            glass |= m.vertices.iter().any(|v| v.color == settings_accent(accent).gamma_multiply(0.62));
+                        } else {
+                            let tint = accent.unwrap_or(carousel::oxide::ICE);
+                            selection |= m.vertices.iter().any(|v| v.color.a() > 40 &&
+                                v.color == tint.gamma_multiply(v.color.a() as f32 / 255.));
+                        }
+                    }
+                }
+            }
+            assert!(glass && selection, "glass or hover mismatch for {accent:?}");
+        }
     }
 
     #[test]
@@ -10948,7 +11152,7 @@ mod tests {
         for width in [720., 1536.] {
             let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 972.));
             let s = dock_scale(screen, 1.);
-            for (i, x) in [-306.,15.,321.].into_iter().enumerate() {
+            for (i, x) in [-342.,20.,362.].into_iter().enumerate() {
                 let pos = screen.center_bottom()+Vec2::new(x,-64.)*s;
                 let mut selected = None;
                 for press in [None, Some(true), Some(false)] {
@@ -11116,7 +11320,7 @@ mod tests {
     fn end_advance_repeats_wraps_and_stops() {
         let mut c = carousel::Carousel::new();
         for u in ["https://a/1", "https://a/2", "https://a/3"] {
-            assert!(c.add_url(u));
+            assert!(c.add_url(u).is_some());
         }
         let p = |s: &str| std::path::PathBuf::from(s);
         assert!(matches!(

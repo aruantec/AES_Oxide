@@ -735,7 +735,9 @@ impl Session {
         let pak = Arc::new(PakShared::default());
         // The GPU renderer's device and kernels get ready while the game
         // loads.
-        if want_gpu() {
+        // In tests the session worker opens the renderer under GPU_TEST_LOCK.
+        // A detached warm-up could outlive the session and the lock.
+        if !cfg!(test) && want_gpu() {
             let _ = std::thread::Builder::new().name("aes-n64-gpu".into()).spawn(|| {
                 aruannex::n64::rdp::gpu::set_cache_dir(Some(gpu_cache_dir()));
                 if let Err(e) = aruannex::n64::rdp::gpu::warm_up() {
@@ -1355,6 +1357,7 @@ mod tests {
     #[test]
     #[ignore]
     fn auto_climbs_on_the_gpu_with_clean_audio() {
+        let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
         let dir = std::env::var("AES_N64_GAMES").unwrap_or_else(|_| r"F:\Games\Consoles\Nintendo\N64".into());
         let secs: u64 = std::env::var("AES_N64_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
         aruannex::n64::rdp::gpu::set_cache_dir(Some(gpu_cache_dir()));
@@ -1877,6 +1880,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let copy = dir.join("sm64.zip");
         std::fs::copy(&game, &copy).unwrap();
+        let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
         let s = Session::start(&copy).unwrap();
         s.set_upscale(2);
         s.set_turbo(true);
@@ -2013,6 +2017,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let copy = dir.join("oot.zip");
         std::fs::copy(&game, &copy).unwrap();
+        let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
         let s = Session::start(&copy).unwrap();
         s.set_accessory(ACC_RUMBLE);
         s.set_turbo(true);
@@ -2058,6 +2063,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let copy = dir.join("sm64.zip");
         std::fs::copy(&game, &copy).unwrap();
+        let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
         let s = Session::start(&copy).unwrap();
         s.set_turbo(true);
         let t = Instant::now();

@@ -100,7 +100,7 @@ void mainImage( out vec4 fragColor, in vec2 fragCoord )
 
     if (vinyl) {
         float halo = 1.0 - smoothstep(0.25, 0.48, d);
-        col *= 0.13 + 0.36 * halo;
+        col *= mix(1.0, 0.13 + 0.36 * halo, 0.5);
     }
     fragColor = vec4(col * u_fade, 1.0);
 }

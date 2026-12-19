@@ -208,3 +208,91 @@ fn display_roundtrip() {
         _ => panic!("expected psp, sat, dc or n64"),
     }
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "set AES_RESIZE_DC to a raw Dreamcast disc, requires a DX12 adapter"]
+fn resize_while_dreamcast_gpu_runs() {
+    use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
+    use std::{num::NonZeroIsize, time::Duration};
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOZORDER, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+    };
+
+    let _gpu = wgc::GPU_TEST_LOCK.lock().unwrap();
+    let path = std::path::PathBuf::from(std::env::var_os("AES_RESIZE_DC").unwrap());
+    // No WS_VISIBLE. All resizes and presentation happen on this thread.
+    let hwnd = unsafe {
+        CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("AES resize test"),
+            WS_OVERLAPPEDWINDOW, 0, 0, 1280, 720, None, None, None, None)
+    }.unwrap();
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::DX12;
+    let instance = wgpu::Instance::new(desc);
+    // SAFETY: this test owns the HWND and drops the surface before destroying it.
+    let surface = unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(raw_window_handle::WindowsDisplayHandle::new().into()),
+            raw_window_handle: RawWindowHandle::Win32(Win32WindowHandle::new(
+                NonZeroIsize::new(hwnd.0 as isize).unwrap())),
+        })
+    }.unwrap();
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        compatible_surface: Some(&surface), ..Default::default()
+    })).unwrap();
+    let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
+    let mut config = surface.get_default_config(&adapter, 1280, 720).unwrap();
+    surface.configure(&device, &config);
+    let renderer = eframe::egui_wgpu::Renderer::new(&device, config.format, Default::default());
+    let mut shader = CaptureShader::new(&eframe::egui_wgpu::RenderState {
+        adapter: adapter.clone(), available_adapters: vec![adapter], instance,
+        device: device.clone(), queue: queue.clone(), target_format: config.format,
+        renderer: Arc::new(eframe::epaint::mutex::RwLock::new(renderer)),
+    });
+    let frames = Arc::new(Mutex::new(wgc::FrameSlot::default()));
+    let output = frames.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new().stack_size(16 << 20).spawn(move || {
+        let mut dc = aruangen::dc::Dreamcast::load(&path).unwrap();
+        dc.set_renderer_gpu(true);
+        dc.set_scale(2);
+        let mut scratch = vec![];
+        let render = Arc::new(wgc::RenderShared::default());
+        let mut sent = 0;
+        for _ in 0..900 {
+            dc.run_frame();
+            drop(dc.take_audio());
+            if !dc.gpu_active() { continue; }
+            assert!(dc.display_buffer().is_none(), "game must own a separate GPU queue");
+            let (px, w, h) = dc.framebuffer();
+            psx::publish_frame(&output, &render, px, w, h, &mut scratch, 4. / 3.);
+            if tx.send(()).is_err() { break; }
+            sent += 1;
+            if sent == 120 { break; }
+        }
+        sent
+    }).unwrap();
+    let mut resized = 0;
+    while rx.recv_timeout(Duration::from_secs(60)).is_ok() {
+        let width = [1200, 900, 600, 360, 480, 940, 1360, 1600][resized % 8];
+        unsafe {
+            SetWindowPos(hwnd, None, 0, 0, width, 720, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER)
+        }.unwrap();
+        config.width = width as u32;
+        surface.configure(&device, &config);
+        {
+            let frame = frames.lock().unwrap();
+            shader.upload_frame(frame.seq, &frame.rgba, frame.w as u32, frame.h as u32);
+        }
+        queue.submit([]);
+        resized += 1;
+    }
+    drop(rx);
+    assert_eq!(worker.join().unwrap(), 120);
+    assert_eq!(resized, 120);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    drop(surface);
+    unsafe { DestroyWindow(hwnd) }.unwrap();
+}

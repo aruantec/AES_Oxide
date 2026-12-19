@@ -529,7 +529,12 @@ impl PlayerInfoWidget {
                 match i {
                     -1 => transport::icon_prev(&p, button, 1.),
                     1 => transport::icon_next(&p, button, 1.),
-                    _ => transport::icon_play(&p, button, playing, 1.),
+                    _ => {
+                        let tint = accent.map(crate::waveform_bar::readable_accent)
+                            .unwrap_or(crate::carousel::oxide::ICE);
+                        crate::home_dock::play_glow(&p, button, tint);
+                        transport::icon_play(&p, button, playing, 1.);
+                    }
                 }
             }
         }
@@ -1404,9 +1409,19 @@ mod tests {
         // The home waveform should use the gap above the control hit boxes.
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let _ = info.ui(ui, screen, screen, false, 0., 1.,
-                Some(("Track", "Artist", "Album")), 5., 60., true, &[0.5;64], None, true, &mut bar);
+                Some(("Track", "Artist", "Album")), 5., 60., true, &[0.5;64], Some(Color32::GREEN), true, &mut bar);
         });
         output.textures_delta.clear();
+        let tint = crate::waveform_bar::readable_accent(Color32::GREEN);
+        let halo = output.shapes.iter().find_map(|sh| match &sh.shape {
+            egui::Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == tint.gamma_multiply(0.85))
+                => Some(m),
+            _ => None,
+        }).expect("play button should glow in the track color");
+        assert!(halo.is_valid());
+        let bounds = halo.calc_bounds();
+        assert!(bounds.center().distance(rect.center() + Vec2::Y * 71. * k) < 0.01);
+        assert!(bounds.width() > 52. * k && bounds.width() < 94. * k);
         assert!(output.shapes.iter().any(|shape| {
             let clip = shape.clip_rect;
             clip.width() > 300.*k && clip.height() >= 44.*k

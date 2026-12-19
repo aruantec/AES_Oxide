@@ -69,12 +69,26 @@ fn pointer_image(layer: &str) -> egui::ColorImage {
         .expect("valid AES arrow")
 }
 
+pub fn set_custom_cursor(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("custom-cursor"), enabled));
+}
+
 pub fn install_pointer(ctx: &egui::Context) {
     let texture = ctx.load_texture("AES pointer", pointer_image(&format!("{HALO}{ARROW}")), egui::TextureOptions::LINEAR);
     let mask = HALO.replace("#65bfff", "#ffffff").replace("#389fff", "#ffffff").replace("#429df5", "#ffffff");
     let halo = ctx.load_texture("Pointer halo", pointer_image(&mask), egui::TextureOptions::LINEAR);
     let outline = ctx.load_texture("Pointer outline", pointer_image(ARROW), egui::TextureOptions::LINEAR);
     ctx.on_end_pass("AES pointer", std::sync::Arc::new(move |ctx| {
+        // Windows owns the pointer during a caption drag, even if capture
+        // was released and egui no longer sees a held mouse button.
+        #[cfg(windows)]
+        if ctx.viewport_id() == egui::ViewportId::ROOT && crate::win_dpi_defer::caption_dragging() {
+            ctx.set_cursor_icon(egui::CursorIcon::Default);
+            return;
+        }
+        if ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("custom-cursor"))) == Some(false) {
+            return;
+        }
         let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return };
         if !ctx.content_rect().contains(pos) {
             return;
@@ -106,6 +120,24 @@ pub fn install_pointer(ctx: &egui::Context) {
 mod pointer_tests {
     use super::*;
     use egui::{CursorIcon, Event, Shape, pos2};
+
+    #[test]
+    fn custom_cursor_can_switch_to_native_and_back_live() {
+        let ctx = egui::Context::default();
+        install_pointer(&ctx);
+        for enabled in [true, false, true] {
+            set_custom_cursor(&ctx, enabled);
+            for icon in [CursorIcon::Default, CursorIcon::PointingHand, CursorIcon::ResizeVertical] {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    events: vec![Event::PointerMoved(pos2(80., 80.))], ..Default::default()
+                }, |ui| ui.ctx().set_cursor_icon(icon));
+                out.textures_delta.clear();
+                let painted = enabled && icon != CursorIcon::ResizeVertical;
+                assert_eq!(out.platform_output.cursor_icon, if painted { CursorIcon::None } else { icon });
+                assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(_))), painted);
+            }
+        }
+    }
 
     #[test]
     fn cursor_tints_only_the_halo_and_resets() {

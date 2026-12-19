@@ -462,6 +462,158 @@ fn html_unescape(s: &str) -> String {
         .replace("&gt;", ">")
 }
 
+/// Accept channel roots and their video tabs, keeping watch/playlist links
+/// on their normal paths. Only send YouTube addresses to the resolver.
+pub fn channel_url(input: &str) -> Option<String> {
+    let input = input.trim().split(['?', '#']).next()?.trim_end_matches('/');
+    let path = if input.starts_with('@') {
+        input
+    } else {
+        let address = input.strip_prefix("https://").or_else(|| input.strip_prefix("http://")).unwrap_or(input);
+        let (host, path) = address.split_once('/')?;
+        if !matches!(host.to_ascii_lowercase().as_str(), "www.youtube.com" | "youtube.com" | "m.youtube.com" | "music.youtube.com") {
+            return None;
+        }
+        path
+    };
+    let mut parts = path.split('/');
+    let first = parts.next()?;
+    let root = match first {
+        "channel" | "user" | "c" => {
+            let name = parts.next()?;
+            if name.is_empty() { return None; }
+            format!("{first}/{name}")
+        }
+        handle if handle.starts_with('@') && handle.len() > 1 => handle.to_owned(),
+        _ => return None,
+    };
+    if !matches!(parts.next(), None | Some("videos" | "featured" | "shorts" | "streams" | "playlists"))
+        || parts.next().is_some() || root.contains([' ', '\\']) {
+        return None;
+    }
+    Some(format!("https://www.youtube.com/{root}"))
+}
+
+use innertube_rs::models::playlist::PlaylistVideoItem;
+
+pub const CHANNEL_BATCH: usize = 50;
+
+#[derive(Default)]
+pub struct Uploads {
+    pub id: String,
+    pub name: String,
+    videos: std::collections::VecDeque<PlaylistVideoItem>,
+    token: Option<String>,
+    pages: HashSet<String>,
+    seen: HashSet<String>,
+}
+
+impl Uploads {
+    pub fn open(url: &str) -> Result<Self, String> {
+        let url = channel_url(url).ok_or("Enter a YouTube channel link")?;
+        let yt = client().ok_or("Could not connect to YouTube")?;
+        let id = if let Some((_, id)) = url.split_once("/channel/") {
+            id.to_owned()
+        } else {
+            run(innertube_rs::endpoints::navigation::resolve_url(&yt, &url))
+                .and_then(Result::ok).and_then(|endpoint| endpoint.browse)
+                .ok_or("Could not find that YouTube channel")?.browse_id
+        };
+        if !id.starts_with("UC") || id.len() != 24 || !id.bytes().all(is_id_char) {
+            return Err("Invalid YouTube channel ID".into());
+        }
+        // The channel's public uploads playlist includes videos beyond
+        // the first grid of cards and supplies the track labels directly.
+        let list = format!("UU{}", &id[2..]);
+        let first = run(playlist::get_playlist(&yt, &list)).and_then(Result::ok)
+            .ok_or("Could not load the channel's uploads")?;
+        let name = first.author.filter(|s| !s.trim().is_empty())
+            .or_else(|| first.videos.first().map(|v| v.author.clone()).filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| url.rsplit('/').next().unwrap().to_string());
+        let mut feed = Self {
+            id, name, videos: first.videos.into(), token: first.continuation_token, ..Default::default()
+        };
+        feed.filter();
+        Ok(feed)
+    }
+
+    pub fn exclude(&mut self, urls: &[String]) {
+        let ids: HashSet<_> = urls.iter().filter_map(|u| extract_video_id(u)).collect();
+        self.videos.retain(|v| !ids.contains(&v.id));
+        self.seen.extend(ids);
+    }
+
+    fn filter(&mut self) {
+        self.videos.retain(|v| v.id.len() == 11 && v.id.bytes().all(is_id_char)
+            && v.is_playable && self.seen.insert(v.id.clone()));
+    }
+
+    pub fn more(&self) -> bool {
+        !self.videos.is_empty() || self.token.is_some()
+    }
+
+    pub fn next_label(&self) -> String {
+        if self.token.is_none() && self.videos.len() <= CHANNEL_BATCH {
+            let n = self.videos.len();
+            format!("Add the remaining {n} video{}?", if n == 1 { "" } else { "s" })
+        } else if self.videos.len() >= CHANNEL_BATCH {
+            format!("Add the next {CHANNEL_BATCH} videos?")
+        } else {
+            format!("Add up to {CHANNEL_BATCH} more videos?")
+        }
+    }
+
+    /// Keep a page's unused entries in memory until the user accepts.
+    pub fn next_batch(&mut self) -> Result<Vec<PlaylistVideoItem>, String> {
+        self.take_with(|token| {
+            let yt = client().ok_or("Could not reconnect to YouTube")?;
+            let page = run(playlist::get_playlist_continuation(&yt, token))
+                .and_then(Result::ok).ok_or("Could not load more uploads. Reopen the channel to resume.")?;
+            Ok((page.videos, page.continuation_token))
+        })
+    }
+
+    fn take_with(&mut self, mut fetch: impl FnMut(&str) -> Result<(Vec<PlaylistVideoItem>, Option<String>), String>)
+        -> Result<Vec<PlaylistVideoItem>, String>
+    {
+        let mut batch = Vec::new();
+        loop {
+            let n = self.videos.len().min(CHANNEL_BATCH - batch.len());
+            batch.extend(self.videos.drain(..n));
+            if batch.len() == CHANNEL_BATCH { break; }
+            let Some(token) = self.token.take() else { break };
+            if !self.pages.insert(token.clone()) {
+                return Err("YouTube repeated a page of uploads. Reopen the channel to resume.".into());
+            }
+            let (page, next) = fetch(&token)?;
+            self.videos = page.into();
+            self.token = next;
+            self.filter();
+        }
+        Ok(batch)
+    }
+}
+
+pub fn cache_video(v: PlaylistVideoItem) -> String {
+    let url = clean_video_link(&v.id);
+    // Reuse the browse results instead of fetching every song again.
+    // Existing entries can contain edits made in the tag editor.
+    if !v.title.is_empty() && !v.author.is_empty() && crate::meta_cache::load(&url).is_none() {
+        crate::meta_cache::save(
+            &url,
+            &crate::meta_cache::CachedMeta {
+                title: v.title,
+                artist: v.author,
+                thumb: v.thumbnail,
+                duration: v.duration_ms.filter(|&ms| ms > 0).map(|ms| ms as f64 / 1000.0),
+                ..Default::default()
+            },
+        );
+    }
+    url
+}
+
+
 fn playlist_items(yt: &Session, list: &str) -> Option<Vec<String>> {
     let first = run(playlist::get_playlist(yt, list))?.ok()?;
     let mut items = first.videos;
@@ -481,24 +633,7 @@ fn playlist_items(yt: &Session, list: &str) -> Option<Vec<String>> {
     let urls: Vec<_> = items
         .into_iter()
         .filter(|v| v.id.len() == 11 && v.id.bytes().all(is_id_char) && seen.insert(v.id.clone()))
-        .map(|v| {
-            let url = clean_video_link(&v.id);
-            // Reuse the browse results instead of fetching every song again.
-            // Existing entries can contain edits made in the tag editor.
-            if !v.title.is_empty() && !v.author.is_empty() && crate::meta_cache::load(&url).is_none() {
-                crate::meta_cache::save(
-                    &url,
-                    &crate::meta_cache::CachedMeta {
-                        title: v.title,
-                        artist: v.author,
-                        thumb: v.thumbnail,
-                        duration: v.duration_ms.filter(|&ms| ms > 0).map(|ms| ms as f64 / 1000.0),
-                        ..Default::default()
-                    },
-                );
-            }
-            url
-        })
+        .map(cache_video)
         .collect();
     (!urls.is_empty()).then_some(urls)
 }
@@ -628,8 +763,84 @@ fn query_param(url: &str, key: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn uploads(count: usize) -> Uploads {
+        let mut feed = Uploads {
+            videos: (0..count).map(|i| PlaylistVideoItem {
+                id: format!("{i:011}"), is_playable: true, title: String::new(), author: String::new(),
+                author_id: None, duration: None, duration_ms: None, thumbnail: None,
+                index: None, set_video_id: None,
+            }).collect(),
+            ..Default::default()
+        };
+        feed.filter();
+        feed
+    }
+
+    #[test]
+    fn only_channel_links_are_expanded_as_uploads() {
+        let link = "https://www.youtube.com/@BOOMBAPEMPIRE-k3e";
+        for input in [link, "@BOOMBAPEMPIRE-k3e", "m.youtube.com/@BOOMBAPEMPIRE-k3e/videos?view=0"] {
+            assert_eq!(channel_url(input).as_deref(), Some(link));
+        }
+        for other in ["https://www.youtube.com/watch?v=xs-OGuFaDMI&list=RDxs-OGuFaDMI",
+            "https://youtube.com/playlist?list=PL123", "https://other.example/@music",
+            "https://youtube.com.example/@music", "https://youtube.com/@"] {
+            assert_eq!(channel_url(other), None);
+        }
+    }
+
+    #[test]
+    fn channel_batches_wait_at_fifty_and_stop_at_end() {
+        let mut feed = uploads(100);
+        feed.token = Some("next".into());
+        for start in [0, 50] {
+            let batch = feed.take_with(|_| panic!("page fetched too early")).unwrap();
+            assert_eq!(batch.len(), 50);
+            assert_eq!(batch[0].id, format!("{start:011}"));
+            assert!(feed.more());
+        }
+        let last = feed.take_with(|t| {
+            assert_eq!(t, "next");
+            let mut page = uploads(124);
+            page.videos.back_mut().unwrap().is_playable = false;
+            Ok((page.videos.into(), None))
+        }).unwrap();
+        assert_eq!(last.len(), 23);
+        assert!(!feed.more());
+        let mut exact = uploads(50);
+        assert_eq!(exact.next_batch().unwrap().len(), 50);
+        assert!(!exact.more());
+        let mut resumed = uploads(101);
+        resumed.exclude(&(0..50).map(|i| format!("https://youtu.be/{i:011}")).collect::<Vec<_>>());
+        assert_eq!(resumed.next_batch().unwrap()[0].id, "00000000050");
+        assert_eq!(resumed.next_label(), "Add the remaining 1 video?");
+        assert_eq!(resumed.next_batch().unwrap().len(), 1);
+        assert!(!resumed.more());
+    }
+
+    #[test]
+    #[ignore = "live YouTube request, set AES_CHANNEL_URL"]
+    fn public_channel_uploads() {
+        let mut feed = Uploads::open(&std::env::var("AES_CHANNEL_URL").unwrap()).unwrap();
+        let videos = feed.next_batch().unwrap();
+        assert!((1..=CHANNEL_BATCH).contains(&videos.len()));
+        eprintln!("{} {} videos, more = {}", feed.name, videos.len(), feed.more());
+        if let Some(path) = std::env::var_os("AES_CHANNEL_APL") {
+            let path = std::path::Path::new(&path);
+            let count = videos.len();
+            let items = videos.into_iter().map(|v| crate::apl::Item {
+                url: clean_video_link(&v.id), title: Some(v.title), artist: Some(v.author),
+                album: Some(feed.name.clone()), duration: v.duration_ms.unwrap_or_default() as f64 / 1000.,
+                track: 0,
+            }).collect();
+            crate::apl::write(path, &feed.name, items).unwrap();
+            assert_eq!(crate::apl::read(path).unwrap().items.len(), count);
+        }
+    }
+
 
     #[test]
     fn rejected_visitor_is_replaced_once_even_with_late_prefetch() {

@@ -1939,13 +1939,18 @@ fn fbn_title(path: &Path) -> Option<String> {
 // as FBN (the dat's rom() hashes the set zip itself).
 // ------------------------------------------------------------------
 
+mod arcade_art;
+
 fn arcade_title(path: &Path) -> Option<String> {
-    arcade_local_title(path).or_else(|| hash_db_resolve_file(path, &["arcade.json"]))
+    arcade_local_title(path).or_else(|| arcade_art::title(path))
+        .or_else(|| hash_db_resolve_file(path, &["arcade.json"]))
 }
 
 fn arcade_local_title(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
-    let dat = path.parent()?.join("Mame.dat");
+    let root = path.parent()?;
+    let dat = ["Mame.dat","Model 1.dat","Model 2.dat","Model 3.dat"]
+        .into_iter().map(|name|root.join(name)).find(|path|path.is_file())?;
     if std::fs::metadata(&dat).ok()?.len() > 16 * 1024 * 1024 {
         return None;
     }
@@ -4941,7 +4946,7 @@ pub fn spawn_resolver(
                         cover: None,
                         cover_replaced: false,
                     });
-                    if info.title.is_some() || info.cover.is_some() {
+                    if key == "ARCADE" || info.title.is_some() || info.cover.is_some() {
                         if tx.send(info).is_err() {
                             break;
                         }
@@ -4981,7 +4986,10 @@ fn resolve_one(
     // once — the binary inspection replaces both (Lacrima's self-
     // heal). User-edited titles are never touched.
     let sidecar = cached_title(path);
-    let stale_arcade = section_key == "ARCADE" && !doc.user_edited;
+    let stale_arcade = section_key == "ARCADE" && !doc.user_edited
+        && (doc.cover_rev < ARCADE_COVER_REV || sidecar.as_ref().is_some_and(|s| {
+            path.file_stem().and_then(|v| v.to_str()).is_some_and(|id| id.eq_ignore_ascii_case(s))
+        }));
     let stale_3ds = section_key == "3DS" && !doc.user_edited && doc.title_rev < TITLE_REV;
     let title = sidecar
         .clone()
@@ -5044,7 +5052,9 @@ fn resolve_one(
     let revision = if arcade { ARCADE_COVER_REV } else { COVER_REV };
     let local_arcade = (arcade && !(manual && have)).then(|| arcade_local_cover(path)).flatten();
     let keep = have && (manual || (doc.cover_rev >= revision
-        && (arcade || cached_is_front(&cached, section_key))));
+        && if arcade {
+            std::fs::read(&cached).is_ok_and(|bytes| is_cover_image(&bytes))
+        } else { cached_is_front(&cached, section_key) }));
     let mut cover_replaced = false;
     let cover = if let Some(local) = local_arcade {
         Some(local)
@@ -5057,7 +5067,8 @@ fn resolve_one(
             stamp_cover_rev(path, revision);
         }
         cover_replaced = have && fetched.is_some();
-        fetched.or_else(|| (have && !arcade).then_some(cached))
+        fetched.or_else(|| (have && (!arcade || std::fs::read(&cached)
+            .is_ok_and(|bytes| is_cover_image(&bytes)))).then_some(cached))
     };
     RomInfo {
         path: path.to_path_buf(),
@@ -5193,19 +5204,7 @@ fn fetch_cover(
     let hint = hint.or_else(|| ids.first().and_then(|n| region_of(n)));
 
     if section_key == "ARCADE" {
-        // Use exact arcade identities. General image search regularly
-        // confuses short set IDs with cabinet accessories.
-        let names = title.into_iter().chain(std::iter::once(stem.as_str()))
-            .map(|name| format!("{}.png", lr_file_stem(name)));
-        for name in names {
-            if !ok() {
-                return (None, false);
-            }
-            if let Some(bytes) = libretro_bytes(agent, "MAME", &name) {
-                return (ok().then(|| save_cover(path, &bytes)).flatten(), true);
-            }
-        }
-        return (None, false);
+        return arcade_art::fetch(agent, path, title, &stem, cancel);
     }
 
     // 1. LibRetro — exact identity, then title matches, against the

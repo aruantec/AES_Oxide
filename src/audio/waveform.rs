@@ -41,6 +41,10 @@ const CACHE_VERSION: u32 = 3;
 #[derive(Default, Serialize, Deserialize)]
 pub struct Overview {
     pub levels: Vec<f32>,
+    /// Complete time buckets, including actual silence. Only needed for live
+    /// snapshots. Cached overviews are always complete.
+    #[serde(skip)]
+    pub decoded_buckets: usize,
     pub silent_tail: f64,
 }
 
@@ -147,7 +151,7 @@ fn load_cache(path: &Path) -> Option<Overview> {
                 }
             }
         }
-        return Some(entry.waveform);
+        return Some(Overview { decoded_buckets: BUCKETS, ..entry.waveform });
     }
     // Stale for a changed file or a different bucket count — drop it
     // like Lacrima so it can't be resurrected by a future read.
@@ -164,7 +168,7 @@ fn save_cache(path: &Path, g: &Gen, waveform: &Overview) {
         size,
         modified,
         dur_secs: g.dur_secs.unwrap_or(0.0),
-        waveform: Overview { levels: waveform.levels.clone(), silent_tail: waveform.silent_tail },
+        waveform: Overview { levels: waveform.levels.clone(), silent_tail: waveform.silent_tail, ..Default::default() },
     };
     let Ok(json) = serde_json::to_string(&entry) else {
         return;
@@ -378,7 +382,8 @@ impl Gen {
             }
         }
         let tail = peaks.iter().rev().take_while(|&&v| v < max_peak * 0.05).count();
-        Overview { levels: power, silent_tail: tail as f64 / BUCKETS as f64 }
+        let decoded_buckets = ((self.slots.len() as f64 * scale) as usize).min(BUCKETS);
+        Overview { levels: power, decoded_buckets, silent_tail: tail as f64 / BUCKETS as f64 }
     }
 
     fn finish(&self) -> Option<Overview> {
@@ -538,6 +543,16 @@ mod tests {
         let v = overview.levels;
         assert!(v[200] < 0.1 && v[1500] > 0.8 && v[2500] < 0.3);
         assert!(v[3000..].iter().all(|&x| x == 0.));
+    }
+
+    #[test]
+    fn progressive_coverage_includes_silence_but_excludes_partial_buckets() {
+        let mut g = Gen::default();
+        g.slots = vec![Slot::default(); 999];
+        let half = g.snapshot(2000.);
+        assert_eq!(half.decoded_buckets, 1998);
+        assert!(half.levels.iter().all(|v| *v == 0.));
+        assert_eq!(g.snapshot(10000.).decoded_buckets, 399);
     }
 
     #[test]

@@ -94,9 +94,9 @@ pub enum Action {
     /// "Import Playlist" — pick an .apl file to add as an album
     /// (Lacrima's ImportOnlinePlaylistCommand).
     Import,
-    /// "Create Album" — append an empty virtual album and enter
-    /// inline title edit on it (Lacrima's AddUserAlbum).
-    Create,
+    /// Insert after the pointed album (None means the leading gap).
+    Create(Option<String>),
+    Channel(Option<String>),
     /// Inline title edit committed — carries the album's dir (stable
     /// key) and the new title.
     Rename(String, String),
@@ -283,6 +283,7 @@ pub struct AlbumRow {
     cancel: DragCancel,
     /// Album index the context menu was opened on (PointedFolder).
     menu_album: Option<usize>,
+    menu_after: Option<String>,
     /// Cached cover decodes keyed by source, stamped with the file
     /// signature read at decode time (`cover_sig`) — a changed file
     /// re-decodes instead of serving the stale frame forever.
@@ -435,6 +436,7 @@ impl AlbumRow {
             drag: None,
             cancel: DragCancel::default(),
             menu_album: None,
+            menu_after: None,
             accents: HashMap::new(),
             textures: HashMap::new(),
             placeholder: None,
@@ -656,6 +658,17 @@ impl AlbumRow {
             Pos2::new(x, rect.min.y + m.tile_top),
             Vec2::new(m.tile_w, m.tile_h),
         )
+    }
+
+    /// Capture the insertion point when the menu opens, before the pointer
+    /// moves to the menu button. Use a dir because search shows a subset.
+    fn insertion_anchor(&self, rect: Rect, m: &Metrics, albums: &[Album], x: f32) -> Option<String> {
+        let local = x - rect.min.x + self.current_scroll - PAD_X * self.scale;
+        if local < 0.0 || albums.is_empty() {
+            return None;
+        }
+        let i = (local / (m.tile_w + SPACING * self.scale)) as usize;
+        Some(albums[i.min(albums.len() - 1)].dir.to_string_lossy().into_owned())
     }
 
     fn hit_tile(&self, rect: Rect, m: &Metrics, count: usize, pos: Pos2) -> i32 {
@@ -1407,6 +1420,8 @@ impl AlbumRow {
         // Right-click captures the pointed tile for the context menu's
         // item entries (Lacrima's PointedFolder).
         if interactive && resp.secondary_clicked() {
+            self.menu_after = ui.ctx().input(|i| i.pointer.interact_pos())
+                .and_then(|p| self.insertion_anchor(rect, &m, albums, p.x));
             self.menu_album = ui
                 .ctx()
                 .input(|i| i.pointer.interact_pos())
@@ -1731,6 +1746,7 @@ impl AlbumRow {
                     let r = ui.put(
                         edit_rect,
                         egui::TextEdit::singleline(&mut self.edit_text)
+                            .id(ui.scope_id().with(("album-title", &dir)))
                             .font(font)
                             .text_color(Color32::WHITE)
                             .align(egui::Align2::CENTER_CENTER)
@@ -1758,13 +1774,14 @@ impl AlbumRow {
                         r.request_focus();
                         self.edit_armed = true;
                     }
-                    let esc = ui
-                        .ctx()
-                        .input(|i| i.key_pressed(egui::Key::Escape))
-                        && r.has_focus();
+                    let esc = (r.has_focus() || r.lost_focus())
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
                     if esc {
                         self.editing = None;
                     } else if r.lost_focus() {
+                        // TextEdit surrenders focus on Enter but leaves the key
+                        // for navigation, which would replace Rename with Opened.
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                         let text = self.edit_text.trim().to_string();
                         if !text.is_empty() {
                             action = Action::Rename(dir, text);
@@ -2029,6 +2046,10 @@ impl AlbumRow {
             *action = Action::Rescan;
             ui.close();
         }
+        if ui.button("Add YouTube Channel").clicked() {
+            *action = Action::Channel(self.menu_after.take());
+            ui.close();
+        }
         if ui.button("Import Playlist").clicked() {
             *action = Action::Import;
             ui.close();
@@ -2042,7 +2063,7 @@ impl AlbumRow {
             ui.close();
         }
         if ui.button("Create Album").clicked() {
-            *action = Action::Create;
+            *action = Action::Create(self.menu_after.take());
             ui.close();
         }
         if let Some(i) = self.menu_album {
@@ -2445,6 +2466,48 @@ pub(crate) fn dashed_rect(
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn album_menu_uses_clicked_tile_and_gap_after_scrolling() {
+        let mut row = AlbumRow::new();
+        let rect = Rect::from_min_size(Pos2::new(40., 0.), Vec2::new(400., 250.));
+        let albums: Vec<_> = ["one", "three", "four", "five"].iter()
+            .map(|dir| Album::virtual_album(dir, dir.to_string(), &[])).collect();
+        let m = row.metrics(rect, albums.len());
+        assert_eq!(row.insertion_anchor(rect, &m, &albums, rect.left()), None);
+        row.current_scroll = m.tile_w + SPACING;
+        let tile = row.tile_rect(rect, &m, 1);
+        for x in [tile.center().x, tile.right() + SPACING / 2.] {
+            assert_eq!(row.insertion_anchor(rect, &m, &albums, x).as_deref(), Some("three"));
+        }
+    }
+
+    #[test]
+    fn album_edit_enter_commits_without_activating_the_previous_selection() {
+        let ctx = egui::Context::default();
+        let mut row = AlbumRow::new();
+        let mut albums = vec![Album::virtual_album("apl://new", "New Album".into(), &[])];
+        row.edit_album("apl://new", "New Album");
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 260.));
+        let mut frame = |events| {
+            let mut action = Action::None;
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(rect), focused: true, events, ..Default::default()
+            }, |ui| {
+                action = row.ui(ui, rect, &mut albums, 1., true, 1., false, false);
+            }).textures_delta.clear();
+            action
+        };
+        frame(vec![]);
+        frame(vec![egui::Event::Text("  Morning mix  ".into())]);
+        let result = frame(vec![egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(matches!(result, Action::Rename(dir, title)
+            if dir == "apl://new" && title == "Morning mix"));
+        assert!(!ctx.input(|i| i.key_pressed(egui::Key::Enter)), "Enter leaked to album navigation");
+    }
 
     /// A fresh temp folder for cover files.
     #[test]

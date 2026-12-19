@@ -46,42 +46,48 @@ float scrolledSpecU(float specU, float layerTime, float scrollSpeed) {
 }
 
 float specTap(float u) {
-    return texture(iChannel0, vec2(fract(u), 0.5)).r;
+    return textureLod(iChannel0, vec2(fract(u), 0.5), 0.0).r;
 }
 
 float specKernel(float u, float tap) {
     return (specTap(u - tap) + specTap(u) + specTap(u + tap)) / 3.0;
 }
 
-// Wrap-aware spectrum sample: keeps the normal look but bridges the scroll seam.
+// The seam only covers the outer 11% on either side. Away from it
+// the two wrap weights are zero and the wide kernel has zero weight.
 float sampleSpec(float specU) {
     float u = fract(specU);
     float tap = 1.0 / 180.0;
-    float center = specKernel(u, tap);
-
     float seamW = 0.11;
-    float wLo = 1.0 - smoothstep(0.0, seamW, u);
-    float wHi = smoothstep(1.0 - seamW, 1.0, u);
-
-    float fromHigh = specKernel(u + 1.0 - seamW, tap);
-    float fromLow = specKernel(u - 1.0 + seamW, tap);
-    float lo = mix(center, fromHigh, wLo);
-    float blended = mix(lo, fromLow, wHi);
-
+    float center = specKernel(u, tap);
     float edge = min(u, 1.0 - u);
-    float seamFade = smoothstep(0.0, seamW, edge);
-    float wide = 0.0;
-    for (int i = -3; i <= 3; i++) {
-        wide += specTap(u + float(i) * tap);
+    float blended = center;
+    if (edge < seamW) {
+        float wrap = u < seamW ? u + 1.0 - seamW : u - 1.0 + seamW;
+        float weight = u < seamW ? 1.0 - smoothstep(0.0, seamW, u)
+                                   : smoothstep(1.0 - seamW, 1.0, u);
+        float other = specKernel(wrap, tap);
+        float wide = 0.0;
+        for (int i = -3; i <= 3; i++) {
+            wide += specTap(u + float(i) * tap);
+        }
+        blended = mix(wide / 7.0, mix(center, other, weight), smoothstep(0.0, seamW, edge));
     }
-    wide /= 7.0;
-    blended = mix(wide, blended, seamFade);
-
     return pow(max(blended, 0.001), 0.52);
 }
 
 float waveAt(float specU, float amp) {
-    return sampleSpec(specU) * amp;
+    float magnitude = sampleSpec(specU);
+    // The rotating low bins repeat at the wrap seam on every layer.
+    // Preserve the scrolling treble texture there and leave bass motion
+    // to the strand envelopes, so a held bass note can't draw a ledge.
+    float u = fract(specU);
+    float seam = 1.0 - smoothstep(0.055, 0.138, min(u, 1.0 - u));
+    if (seam > 0.0) {
+        float detail = pow(max(specKernel(specU + 0.42, 1.0 / 180.0), 0.001), 0.52);
+        magnitude = mix(magnitude, detail, seam * 0.90);
+    }
+    return magnitude * amp;
 }
 
 float ribbonLine(float y, float waveY, float coreW, float glowK) {
@@ -105,58 +111,58 @@ bool discOccluderOn() {
     return u_disc.w > 0.5 && u_disc.z > 0.5;
 }
 
-// Soft disc contour with rounded left/right poles (no sharp bottleneck pinch).
-float softDiscLift(float dx, float r, float apron, float waveH) {
-    float reach = r + apron;
-    float q = clamp(dx / reach, 0.0, 1.0);
-    float lift = r * (1.0 - pow(q, 2.35));
-
-    // Smoothly close side poles into the open horizontal wave instead of pinching to zero.
-    float poleClose = smoothstep(r * 0.66, reach * 0.94, dx);
-    poleClose = poleClose * poleClose * (3.0 - 2.0 * poleClose);
-    return mix(lift, waveH, poleClose);
+// Estimate the moving bundle from the body of the spectrum, away from
+// the bass peak. Keep the original gain, motion and per-layer FFT detail.
+// Only individual excursions above the bundle enter the soft knee.
+float bundleHeight(float amplitude) {
+    float sum = 0.0;
+    for (int i = 0; i < 12; ++i) {
+        sum += specTap(0.18 + float(i) * 0.065);
+    }
+    return amplitude * pow(max(sum / 12.0, 0.001), 0.52);
 }
 
-// Wrap mirrored ribbons around the disc; stick controls how tightly layers hug the edge.
-float adaptWaveHeight(float waveH, vec2 uv, float animTime, float stick) {
-    if (!discOccluderOn()) return waveH;
-    vec2 dc = discCenterUv();
-    float r = discRadiusUv() * mix(0.992, 1.018, 1.0 - stick);
-    float dx = abs(uv.x - dc.x);
-    float apron = r * mix(0.38, 0.58, stick);
-    float reach = r + apron;
+const float kKnee = 0.032;
+const float kHeadroom = 0.039;
+float limitPeak(float h, float bundle) {
+    float excess = max(h - bundle - kKnee, 0.0);
+    return h - excess * (excess / (excess + kHeadroom));
+}
 
-    // Begin bending before the disc silhouette so horizontal waves curve in smoothly.
-    float columnBlend = 1.0 - smoothstep(r * 0.58, reach, dx);
-    float dist = length(uv - dc);
-    float cornerEase = 1.0 - smoothstep(reach * 1.02, r * 0.50, dist);
-    float bend = clamp(max(columnBlend, cornerEase), 0.0, 1.0);
-    bend = bend * bend * (3.0 - 2.0 * bend);
-    if (bend <= 0.0) return waveH;
+// The side bend is tangent both to the horizontal bundle and to the
+// circular path around the vinyl. The same curve anchors rays and sparks.
+// Compute in screen units before applying the layer's perspective factor.
+vec2 vinylPath(float bundle, float x, float layer, float pulse, float strike) {
+    if (!discOccluderOn()) return vec2(bundle, 0.0);
+    float dx = abs(x - discCenterUv().x);
+    float r = discRadiusUv();
+    float bend = 0.41 * r;
+    // Fan out on the beat. A band's own onset can also overtake its
+    // neighbours without changing the tangent at either shoulder.
+    float radius = max(r * (1.025 + 0.055 * pulse), bundle + 0.03 * r)
+                 + r * (layer * (0.23 + 0.155 * pulse) + strike * (0.115 + 0.105 * layer));
+    float cy = bundle + bend;
+    float reach = radius + bend;
+    float cx = sqrt(max(reach * reach - cy * cy, 0.0));
+    if (dx >= cx) return vec2(bundle, 0.0);
 
-    float lift = softDiscLift(dx, r, apron, waveH);
+    float arc;
+    if (dx * reach <= cx * radius) {
+        arc = sqrt(max(radius * radius - dx * dx, 0.0));
+    } else {
+        float offset = cx - dx;
+        arc = cy - sqrt(max(bend * bend - offset * offset, 0.0));
+    }
+    // Fade down displacement near the rim, leaving a little electric
+    // texture on the arcs without letting one strand cross the record.
+    float follow = smoothstep(0.0, 0.48 * r, arc - bundle);
+    return vec2(arc, follow);
+}
 
-    // Extra 2D soften where upper/lower arcs meet the left/right poles.
-    float sideAngle = abs(atan(uv.y - dc.y, max(dx, 0.0008)));
-    float hornBlend = smoothstep(0.42, 0.95, sideAngle) * smoothstep(r * 0.80, r + apron * 0.45, dx);
-    hornBlend = hornBlend * hornBlend * (3.0 - 2.0 * hornBlend);
-    lift = mix(lift, waveH, hornBlend * 0.55);
-
-    float angle = atan(uv.y - dc.y, uv.x - dc.x);
-    float arcU = fract(angle / 6.2831853 - animTime * 0.22 * kScroll);
-    float arcWave = waveAt(arcU, waveH / max(kMirrorSpread, 0.001)) * kMirrorSpread;
-    float reactive = max(waveH, arcWave * 1.12);
-
-    float pulse = 1.0 + clamp(reactive / max(lift, 0.002) - 1.0, -0.18, 0.22) * mix(0.14, 0.32, stick);
-    float hugged = lift * pulse;
-    float loose = lift + reactive * mix(0.55, 0.18, stick);
-    float adapted = mix(loose, hugged, stick);
-
-    // Seamless handoff back to the open horizontal wave past the apron.
-    float openMerge = smoothstep(reach * 0.78, reach * 1.02, dx);
-    openMerge = openMerge * openMerge * (3.0 - 2.0 * openMerge);
-    float wrapped = mix(adapted, waveH, openMerge);
-    return mix(waveH, wrapped, bend);
+float wrapVinyl(float h, float bundle, vec2 path) {
+    float delta = limitPeak(h, bundle) - bundle;
+    float width = 0.125 * discRadiusUv();
+    return path.x + mix(delta, clamp(delta, -width, width) * 0.24, path.y);
 }
 
 void mainImage(out vec4 fragColor, in vec2 fragCoord) {
@@ -178,11 +184,15 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     float waveAxisY = discOccluderOn() ? discCenterUv().y : 0.0;
     float symY = abs(uv.y - waveAxisY);
     float baseAmp = 0.28 * energy;
+    float bundle = bundleHeight(baseAmp * kMirrorSpread);
+    float pulse = clamp(0.35 * beat + 0.85 * u_aesPulse, 0.0, 1.0);
+    float strikes[6] = float[6](u_aesKick, u_aesLowMid, u_aesPresence,
+                                u_aesBass, u_aesMid, u_aesHigh);
 
     float mainScroll = t * 0.72;
     float mainU = scrolledSpecU(specU, mainScroll, 0.042);
-    float wY = waveAt(mainU, baseAmp) * kMirrorSpread;
-    wY = adaptWaveHeight(wY, uv, mainScroll, 1.0);
+    float wY = waveAt(mainU, baseAmp * kMirrorSpread);
+    wY = wrapVinyl(wY, bundle, vinylPath(bundle, uv.x, 0.0, pulse, 0.0));
     float normH = clamp(wY / max(baseAmp * kMirrorSpread, 0.001), 0.0, 1.0);
     vec3 beamCol = coverAccent(uvScreen.x, normH);
 
@@ -196,10 +206,17 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         float layerTime = t * mix(0.46, 0.84, depthT) - fI * 0.028;
         float layerU = scrolledSpecU(specU + (fI - 2.5) * 0.003 * zDepth, layerTime, scrollSpeed);
 
-        float h = waveAt(layerU, baseAmp / zDepth) * kMirrorSpread;
-        h = adaptWaveHeight(h, uv, layerTime, mix(0.45, 1.0, depthT));
+        float h = waveAt(layerU, baseAmp * kMirrorSpread);
         float n = noise(vec2(layerU * 22.0 + t * 1.8, fI * 1.1));
-        h += (n * 2.0 - 1.0) * 0.022 * h;
+        h += (n * 2.0 - 1.0) * 0.050 * h;
+        float layer = (6.0 - fI) / 6.0;
+        float hit = strikes[i];
+        // Move each strand's baseline along with its arc. Limit only the
+        // scrolling FFT excursion, leaving the band's full attack intact.
+        float lift = hit * (0.018 + 0.047 * n) + 0.008 * layer * pulse;
+        float base = bundle + lift;
+        vec2 path = vinylPath(base, uv.x, layer, pulse, hit);
+        h = wrapVinyl(h + lift, base, path) / zDepth;
 
         float line = ribbonLine(symY / zDepth, h, mix(0.0032, 0.0016, depthT), mix(55.0, 95.0, depthT));
         vec3 layerCol = coverAccent(uvScreen.x, clamp(h / max(baseAmp * kMirrorSpread, 0.001), 0.0, 1.0));
@@ -230,23 +247,38 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         for (int pi = -2; pi <= 2; pi++) {
             vec2 c = pCell + vec2(float(pi), float(pj));
             float seed  = hash21(c);
-            float seed2 = hash21(c + 19.3);
             if (seed < 0.32) continue;
+            float seed2 = hash21(c + 19.3);
 
             float px = clamp((c.x + seed2) / 88.0, 0.0, 1.0);
-            float pxU = scrolledSpecU(px, mainScroll + seed * 0.4, 0.042);
-            float surfH = waveAt(pxU, baseAmp) * kMirrorSpread;
-            surfH = adaptWaveHeight(surfH, vec2((px - 0.5) * aspect, symY), mainScroll + seed * 0.4, 0.85);
-            float force = surfH * (1.3 + beat * 1.1);
-
+            float pUx = (px - 0.5) * aspect;
+            float dx = uv.x - pUx;
+            float width2 = 0.00004 + seed * 0.00008;
+            // Gaussian brightness is below exp(-16) beyond this radius.
+            // Test X first, before sampling audio or bending around the disc.
+            if (dx * dx > 16.0 * width2) continue;
             float spd = 1.5 + seed * 2.2;
             float tau = fract(t * spd + seed2 * 6.28);
-            float py = surfH + force * tau - (1.6 + seed) * tau * tau * 0.5;
+            float fall = (1.6 + seed) * tau * tau * 0.5;
+            vec2 path = vinylPath(bundle, pUx, 0.0, pulse, 0.0);
+            // Bound the entire launch interval before doing FFT taps.
+            // limitPeak bounds the displacement to [-bundle, kKnee + kHeadroom].
+            // Folding Y about the axis cannot increase that interval.
+            float extent = (bundle + kKnee + kHeadroom) * 0.5;
+            float gain = 1.0 + (1.3 + beat * 1.1) * tau;
+            float center = (path.x - bundle + extent) * gain - fall;
+            float gap = abs(symY - abs(center)) - extent * gain;
+            if (gap > 0.0 && gap * gap > 16.0 * width2) continue;
+            float pxU = scrolledSpecU(px, mainScroll + seed * 0.4, 0.042);
+            float surfH = wrapVinyl(waveAt(pxU, baseAmp * kMirrorSpread), bundle, path);
+            float force = surfH * (1.3 + beat * 1.1);
+            float py = surfH + force * tau - fall;
             py = abs(py);
 
-            float pUx = (px - 0.5) * aspect;
-            float pd = length(vec2(uv.x - pUx, symY - py));
-            float bokeh = exp(-pd * pd / (0.00004 + seed * 0.00008));
+            float dy = symY - py;
+            float dist2 = dx * dx + dy * dy;
+            if (dist2 > 16.0 * width2) continue;
+            float bokeh = exp(-dist2 / width2);
 
             col += coverAccent(px, clamp(force / max(baseAmp * kMirrorSpread, 0.001), 0.0, 1.0))
                 * bokeh * force * (0.25 + vol * 0.45);

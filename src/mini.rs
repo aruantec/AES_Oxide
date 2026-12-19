@@ -54,6 +54,7 @@ pub(crate) struct MiniOut {
     /// picker/prompt (rfd dialogs and url_prompt render outside the
     /// mini view).
     pub menu: Option<MiniMenu>,
+    pub create_after: Option<String>,
     /// Committed inline album-title edit — the owner applies the same
     /// rename path as the strip's `Action::Rename`.
     pub rename: Option<(String, String)>,
@@ -72,6 +73,7 @@ pub(crate) enum MiniMenu {
     AddUrl,
     /// Playlist: "Add Playlist" — open the playlist URL prompt.
     AddPlaylist,
+    Channel,
     /// Albums list: "Create Album" — append an empty virtual album.
     CreateAlbum,
     /// Albums list: "Open Folder" — pick a folder as a music root.
@@ -400,19 +402,8 @@ pub(crate) fn view(
         );
     }
 
-    // Title — the carousel's marquee (hold, then scroll) when it
-    // overflows the lane, ellipsized otherwise. A playing item the
-    // loaded album doesn't contain (stream playing on across an
-    // album switch) misses `display_for` → file-stem fallback shows
-    // the raw URL; meta_cache resolves those by their stream key.
-    let title = playing_track
-        .map(|t| {
-            let meta = (carousel.index_of(t).is_none() && library::is_url(t))
-                .then(|| crate::meta_cache::load(&t.to_string_lossy()))
-                .flatten();
-            now_playing_title(carousel.display_for(t).0, meta)
-        })
-        .unwrap_or_default();
+    // Playback owns its labels even while browsing another album.
+    let title = playing_track.map(|t| carousel.display_for(t).0).unwrap_or_default();
     if !title.is_empty() {
         let font = FontId::proportional(0.15 * text_h);
         let galley = painter.layout_no_wrap(title.clone(), font.clone(), Color32::WHITE);
@@ -453,22 +444,7 @@ pub(crate) fn view(
     let dur_s = player
         .map(|p| p.duration().as_secs_f64())
         .filter(|d| *d > 0.0)
-        .or_else(|| {
-            playing_track.and_then(|t| {
-                carousel
-                    .item_paths()
-                    .find(|(_, p, _)| *p == t)
-                    .and_then(|(_, _, d)| d)
-                    .or_else(|| {
-                        // Same cross-album gap as the title — the
-                        // stream meta carries its resolved duration.
-                        library::is_url(t)
-                            .then(|| crate::meta_cache::load(&t.to_string_lossy()))
-                            .flatten()
-                            .and_then(|m| m.duration)
-                    })
-            })
-        })
+        .or_else(|| playing_track.and_then(|t| carousel.playing_duration(t)))
         .unwrap_or(0.0);
     painter.text(
         Pos2::new(tx, cover_rect.max.y),
@@ -863,6 +839,7 @@ pub(crate) fn view(
         let items: &[(&str, MiniMenu)] = if albums_open {
             &[
                 ("Create Album", MiniMenu::CreateAlbum),
+                ("Add YouTube Channel", MiniMenu::Channel),
                 ("Open Folder", MiniMenu::AddFolder),
             ]
         } else {
@@ -1903,6 +1880,10 @@ pub(crate) fn view(
                         out.menu = Some(MiniMenu::CreateAlbum);
                         ui.close();
                     }
+                    if ui.button(egui::RichText::new("Add YouTube Channel").font(font.clone())).clicked() {
+                        out.menu = Some(MiniMenu::Channel);
+                        ui.close();
+                    }
                     if ui
                         .button(egui::RichText::new("Open Folder").font(font))
                         .clicked()
@@ -2228,7 +2209,13 @@ pub(crate) fn view(
                                     )
                                     .clicked()
                                 {
+                                    out.create_after = Some(dir.clone());
                                     out.menu = Some(MiniMenu::CreateAlbum);
+                                    ui.close();
+                                }
+                                if ui.button(egui::RichText::new("Add YouTube Channel").font(font.clone())).clicked() {
+                                    out.create_after = Some(dir.clone());
+                                    out.menu = Some(MiniMenu::Channel);
                                     ui.close();
                                 }
                                 ui.separator();
@@ -2350,6 +2337,7 @@ pub(crate) fn view(
                                 let r = ui.put(
                                     edit_rect,
                                     egui::TextEdit::singleline(etext)
+                                        .id(ui.scope_id().with(("mini-album-title", &*edir)))
                                         .font(tfont.clone())
                                         .text_color(Color32::WHITE)
                                         .align(egui::Align2::LEFT_CENTER),
@@ -2833,18 +2821,6 @@ fn strip_track_no(t: &str) -> &str {
     }
 }
 
-/// QuadraticEaseInOut — the ExtensionArea drawer's 0.62s easing.
-/// The now-playing bar's title — the carousel's display text, or the
-/// stream meta's resolved title when the playing item isn't in the
-/// loaded album (play-then-switch left a raw "watch?v=…" stem up top).
-fn now_playing_title(
-    display: String,
-    meta: Option<crate::meta_cache::CachedMeta>,
-) -> String {
-    meta.filter(|m| !m.title.trim().is_empty())
-        .map(|m| m.title)
-        .unwrap_or(display)
-}
 
 /// Session-temp payload for the mini cover crossfade — the outgoing
 /// art (None = the note glyph was showing) and when the swap armed.
@@ -2979,30 +2955,24 @@ mod tests {
         assert_eq!(dirs(&c), vec!["b", "c", "a"]);
     }
 
-    /// A stream still playing after an album switch isn't in the
-    /// loaded carousel — its title must come from the resolved meta,
-    /// not the URL's file stem (the "watch?v=…" header regression).
     #[test]
-    fn now_playing_title_prefers_stream_meta() {
-        let meta = crate::meta_cache::CachedMeta {
-            title: "Lost in 1989 — Synthwave Mix".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            now_playing_title("watch?v=Qa76lUQkoDw".to_string(), Some(meta)),
-            "Lost in 1989 — Synthwave Mix"
-        );
-        // No meta / blank meta title → the display fallback stands.
-        assert_eq!(now_playing_title("fallback".to_string(), None), "fallback");
-        let blank = crate::meta_cache::CachedMeta {
-            title: "  ".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            now_playing_title("fallback".to_string(), Some(blank)),
-            "fallback"
-        );
+    fn now_playing_title_survives_browsing_another_album() {
+        let mut c = crate::carousel::Carousel::new();
+        let item = "https://www.youtube.com/watch?v=xs-OGuFaDMI&list=RDxs-OGuFaDMI";
+        let path = std::path::Path::new(item);
+        let source = library::Album::virtual_album("apl://one", "Streams".into(), &[]);
+        let other = library::Album::virtual_album("apl://two", "Other".into(), &[]);
+        c.open(&source, &[item.to_string()], &[]);
+        c.remember_playing(path);
+        c.apply_info(path, &library::TrackInfo {
+            title: "Lost in 1989".into(), artist: "Echoes of 80s".into(), album: "Streams".into(),
+            number: None, duration: Some(123.), cover_url: None,
+        });
+        c.open(&other, &[], &[]);
+        assert_eq!(c.display_for(path), ("Lost in 1989".into(), "Echoes of 80s".into(), "Streams".into()));
+        assert_eq!(c.playing_duration(path), Some(123.));
     }
+
 
     /// While a fresh track's cover is staged for audible playback the
     /// mini slot must keep showing the outgoing art — resolving the

@@ -188,9 +188,8 @@ impl SpectrumBar {
         &self.shader_snapshot
     }
 
-    /// Draw the bars bottom-aligned in `rect` with `colors` as the
-    /// horizontal gradient (evenly-spaced stops). Pure paint — the
-    /// control is `IsHitTestVisible=False`.
+    /// Mirror the analyzer from the bottom corners into a low continuous
+    /// strip. The outer part of each bank retains the full frequency range.
     pub fn paint(
         &self,
         painter: &egui::Painter,
@@ -198,52 +197,66 @@ impl SpectrumBar {
         cfg: &settings::Spectrum,
         colors: &[Color32],
         alpha: f32,
+        s: f32,
     ) {
-        if alpha <= 0.001 || colors.is_empty() {
-            return;
-        }
         let count = self.displayed.len();
-        if count == 0 {
+        if alpha <= 0.001 || colors.is_empty() || count == 0 || rect.width() < 6. || rect.height() < 4. {
             return;
         }
+        let painter = painter.with_clip_rect(rect);
         let denom = self.global_max * 1.1 + 1e-9;
-        // Duplicate the entire frequency range on each side so bass never
-        // disappears into the caption. Pool bins when pixel space is scarce.
-        let width = rect.width() * 0.225;
-        if width < 3. || rect.height() < 4. { return; }
-        let bars = count.min((width / 3.) as usize);
-        let pitch = width / bars as f32;
+        let rail = crate::carousel::oxide::audio_rail_bounds(rect, s);
+        let bridge = (rect.bottom() - rail.bottom() - 3. * s).clamp(0., rect.height());
+        let half = rect.width() * 0.5;
+        let bars = ((count as f32 * 1.8).round() as usize).min((half / 3.) as usize);
+        let pitch = half / bars as f32;
         let fill = cfg.bar_width / (cfg.bar_width + cfg.bar_spacing).max(1.);
         let w = (pitch * fill).clamp(1., pitch - 1.);
         let step = (rect.height() / 23.).max(3.);
-        let baseline = rect.bottom() - rect.height() * 0.11;
+        let block = step * 0.68;
+        // Align the first and last blocks flush with the frame. Keep
+        // exactly one normal gap between the mirrored halves.
+        let pitch = (rect.width() - w) / (2 * bars - 1) as f32;
+        let shoulder = (rail.left() - rect.left() - pitch - 8. * s).max(1.);
         for i in 0..bars {
-            let range = i * count / bars..(i + 1) * count / bars;
-            let sample = |bins: &[f32]| bins[range.clone()].iter().copied().fold(0., f32::max);
-            let u = i as f32 / bars as f32;
-            let envelope = (1. - u * u) * rect.height() * 0.89;
-            let level = (sample(&self.displayed) / denom).min(1.) * envelope;
-            let peak = (sample(&self.peaks) / denom).min(1.) * envelope;
-            let color = gradient_color(colors, range.start, count);
-            for x in [rect.left() + (i as f32 + 0.5) * pitch, rect.right() - (i as f32 + 0.5) * pitch] {
-                let glow = Rect::from_center_size(Pos2::new(x, baseline - level * 0.5),
-                    egui::vec2(pitch * 1.8, level + step));
-                painter.rect_filled(glow, w, color.gamma_multiply(0.055 * alpha));
-                for j in 0..(level / step).ceil().max(1.) as usize {
-                    let y = j as f32 * step;
-                    let a = if level < 1. { 0.17 } else { 0.69 + 0.31 * y / level };
-                    painter.rect_filled(Rect::from_center_size(Pos2::new(x, baseline - y),
-                        egui::vec2(w, step * 0.68)), 0.6, color.gamma_multiply(a * alpha));
+            let offset = pitch * i as f32;
+            let u = (offset / shoulder).min(1.);
+            let taper = (1. - u * u).max(0.).powi(2);
+            let limit = bridge + (rect.height() - bridge) * taper;
+            if limit < block { continue; }
+            // Continue sampling through the center, with no abrupt change
+            // in the signal or palette at the end of the taper.
+            let fraction = if offset < shoulder {
+                offset / shoulder
+            } else {
+                (half - offset) / (half - shoulder).max(1.)
+            };
+            let at = fraction.clamp(0., 1.) * (count - 1) as f32;
+            let lo = at as usize;
+            let hi = (lo + 1).min(count - 1);
+            let sample = |bins: &[f32]| {
+                let v = egui::lerp(bins[lo]..=bins[hi], at.fract());
+                (v / denom).clamp(0., 1.) * limit
+            };
+            let level = sample(&self.displayed);
+            let peak = sample(&self.peaks);
+            let color = gradient_color(colors, at.round() as usize, count);
+            let rows = ((limit - block) / step).floor() as usize + 1;
+            let lit = ((level / step).ceil() as usize).clamp(1, rows);
+            let held = ((peak / step).floor() as usize).min(rows - 1);
+            for x in [rect.left() + offset, rect.right() - offset - w] {
+                let segment = |j: usize| Rect::from_min_size(
+                    Pos2::new(x, rect.bottom() - block - j as f32 * step), egui::vec2(w, block));
+                if level > 1. {
+                    let light = segment(0).union(segment(lit - 1)).expand(w * 0.4);
+                    painter.rect_filled(light, w, color.gamma_multiply(0.06 * alpha));
                 }
-                if peak > step {
-                    painter.rect_filled(Rect::from_center_size(Pos2::new(x, baseline - (peak / step).floor() * step),
-                        egui::vec2(w, step * 0.64)), 0.6, color.gamma_multiply(alpha));
+                for j in 0..lit {
+                    let a = if level < 1. { 0.17 } else { 0.69 + 0.31 * j as f32 / lit as f32 };
+                    painter.rect_filled(segment(j), block * 0.42, color.gamma_multiply(a * alpha));
                 }
-                for j in 1..=3 {
-                    if level > step * j as f32 {
-                        painter.rect_filled(Rect::from_center_size(Pos2::new(x, baseline + step * j as f32 * 0.65),
-                            egui::vec2(w, step * 0.53)), 0., color.gamma_multiply(alpha * 0.16 / j as f32));
-                    }
+                if held > lit {
+                    painter.rect_filled(segment(held), block * 0.42, color.gamma_multiply(alpha));
                 }
             }
         }
@@ -606,4 +619,38 @@ fn shift_hue(c: Color32, delta: f32) -> Color32 {
         ((gf + m) * 255.0).clamp(0.0, 255.0) as u8,
         ((bf + m) * 255.0).clamp(0.0, 255.0) as u8,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_scale_peaks_connect_below_the_index_at_every_width() {
+        let ctx = egui::Context::default();
+        let mut spectrum = SpectrumBar::new();
+        let cfg = settings::Spectrum::default();
+        spectrum.update(None, 0.016, &cfg);
+        spectrum.displayed.fill(1.);
+        spectrum.peaks.fill(1.);
+        for (width, s, h) in [(1500., 0.8, 136.), (720., 1., 170.), (2500., 1.4, 400.)] {
+            let rect = Rect::from_min_size(egui::pos2(16., 3.), egui::vec2(width, h));
+            let rail = crate::carousel::oxide::audio_rail_bounds(rect, s);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                spectrum.paint(ui.painter(), rect, &cfg, &[Color32::GREEN], 1., s);
+            });
+            out.textures_delta.clear();
+            let mut base = Vec::new();
+            for shape in &out.shapes {
+                if let egui::Shape::Rect(r) = &shape.shape {
+                    assert!(!rail.intersects(r.rect), "spectrum overlaps the index at {width}");
+                    if (r.rect.bottom() - rect.bottom()).abs() < 0.01 { base.push(r.rect); }
+                }
+            }
+            base.sort_by(|a, b| a.left().total_cmp(&b.left()));
+            assert!((base.first().unwrap().left() - rect.left()).abs() < 0.01);
+            assert!((base.last().unwrap().right() - rect.right()).abs() < 0.01);
+            assert!(base.windows(2).all(|pair| pair[1].left() - pair[0].right() < pair[0].width()));
+        }
+    }
 }

@@ -65,31 +65,20 @@ serde_norway = "0.9.42"
 # frontends use; XInput + generic HID, native hot-plug events.
 gilrs = "0.11"
 
-# Embedded PSX core (sibling checkout of github.com/aruantec/AES_PSX)
-# — the Emulation view's built-in PSX handler. Default features keep
-# the cranelift dynarec on.
+# Embedded cores. Cargo.lock pins the revisions used by both release jobs.
 aruanpsx = { git = "https://github.com/aruantec/AES_PSX", branch = "main" }
-
-# Embedded CPS-1/2/3 arcade core (sibling checkout of
-# github.com/aruantec/AES_CPS-X) — the Emulation view's built-in FBN
-# handler. Local builds use the working checkout via the `paths`
-# override in ~/.cargo/config.toml, like aruanpsx.
 aruancpsx = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
-# Embedded NES core (AruanNEX); local builds use the working checkout
-# via the same ~/.cargo/config.toml `paths` override as the cores above.
 aruannex-snap = { git = "https://github.com/aruantec/AES_NEX", branch = "main" }
 aruannex = { git = "https://github.com/aruantec/AES_NEX", branch = "main" }
-# Built-in replacement BIOS images (AruanBX: AES-PSX); local builds use
-# the working checkout via the same ~/.cargo/config.toml `paths` override.
-aruanbx = { git = "https://github.com/aruantec/AruanBX", branch = "main" }
-aruanbox = { path = "../AruanDOS" }
-aruanps2 = { path = "../AruanPS2" }
-aruanpsp = { path = "../AruanPSP" }
-aruanarcade = { path = "../AruanArcade" }
-roxmltree = "0.21"
-# Embedded Mega Drive / Genesis core (AruanGEN); local builds use the
-# working checkout via the same ~/.cargo/config.toml `paths` override.
+aruanbx = { git = "https://github.com/aruantec/AES_BX", branch = "main" }
+aruanbox = { git = "https://github.com/aruantec/AES_DOS", branch = "main" }
+aruanps2 = { git = "https://github.com/aruantec/AES_PS2", branch = "main" }
+aruanpsp = { git = "https://github.com/aruantec/AES_PSP", branch = "main" }
+aruangcx = { git = "https://github.com/aruantec/AES_GCX", branch = "main" }
+aruanarcade = { git = "https://github.com/aruantec/AES_Arcade", branch = "main" }
+aruanmodelx = { git = "https://github.com/aruantec/AES_ModelX", branch = "main", features = ["model1", "model3", "sound"] }
 aruangen = { git = "https://github.com/aruantec/AES_GEN", branch = "main" }
+roxmltree = "0.21"
 
 # POSIX kill()/SIGSTOP/SIGCONT for session stop+pause on unix.
 [target.'cfg(unix)'.dependencies]
@@ -154,6 +143,9 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Devices_HumanInterfaceDevice",
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
@@ -175,4 +167,6 @@ flate2 = "1.1.10"
 lto = "thin"
 strip = "symbols"
 
-
+# Keep the hot GameCube dispatcher and geometry functions together.
+[profile.release.package.aruangcx]
+codegen-units = 1

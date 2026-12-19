@@ -1,6 +1,8 @@
 //! Controller mapping is between physical input and the existing per-core adapters.
 //! Keep raw input separate so an unbound control can still select itself in the editor.
 mod controller;
+#[cfg(windows)]
+mod native;
 mod overlay;
 
 use super::{Session, psx};
@@ -60,6 +62,10 @@ struct Sample {
 
 #[derive(Default)]
 pub(super) struct Router {
+    #[cfg(windows)]
+    native: native::Inputs,
+    #[cfg(windows)]
+    source: crate::settings::PadSource,
     pub buttons: u16,
     pub directions: u16,
     pub sticks: [[f32; 2]; 2],
@@ -88,6 +94,11 @@ fn remap(map: &PadMap, mut bits: u16) -> u16 {
 
 impl Router {
     pub(super) fn configure(&mut self, bank: Option<&PadProfiles>, editing: bool) {
+        #[cfg(windows)]
+        {
+            self.source = bank.and_then(|b| b.profiles.get(b.active))
+                .map(|p| p.source).unwrap_or_default();
+        }
         self.maps = bank
             .and_then(|b| b.profiles.get(b.active))
             .map(|p| p.pads)
@@ -202,6 +213,7 @@ impl Session {
             Self::Psx(s) => &mut s.gamepad,
             Self::Ps2(s) => &mut s.gamepad,
             Self::Psp(s) => &mut s.gamepad,
+            Self::Gcn(s) => &mut s.gamepad,
             Self::Cps(s) => &mut s.gamepad,
             Self::Dos(s) => &mut s.gamepad,
             Self::Nes(s) => &mut s.gamepad,
@@ -250,6 +262,10 @@ impl Session {
             Self::Ps2(_) => {
                 t[1] = "L3";
                 t[2] = "R3";
+            }
+            Self::Gcn(_) => {
+                t[0] = "";
+                t[8..].copy_from_slice(&["L", "R", "Half R", "Z", "Y", "X", "A", "B"]);
             }
             Self::Psp(_) => t[8..12].copy_from_slice(&["", "", "L", "R"]),
             Self::Dos(_) => { t[0] = "Esc"; t[3] = "Enter"; t[8..].copy_from_slice(&["", "", "", "", "Shift", "Ctrl", "Space", "Alt"]); }
@@ -318,9 +334,11 @@ mod tests {
         bank.playstation = true;
         bank.profiles[1].pads[1].buttons[14] = 13;
         bank.profiles[1].pads[1].swap_sticks = true;
+        bank.profiles[1].source = crate::settings::PadSource::DirectInput;
         let loaded: Emulation = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
         let mut router = Router::default();
         assert!(loaded.gamepads["ps2"].playstation);
+        assert!(loaded.gamepads["ps2"].profiles[1].source == crate::settings::PadSource::DirectInput);
         router.configure(loaded.gamepads.get("ps2"), false);
         let a = Sample {
             held: b::CROSS,
