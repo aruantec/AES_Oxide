@@ -3,7 +3,7 @@ use super::{
     n3ds::{ScaleCtl, catching_up},
     psx, wgc, xenia,
 };
-use crate::settings::RenderOpts;
+use crate::settings::{GcnIpl, RenderOpts};
 use aruangcx::{Deinterlace, GameCube, Pad, PresentOpts};
 use eframe::egui;
 #[cfg(windows)]
@@ -25,13 +25,46 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn ipl_region(code: u8) -> Option<&'static str> {
-    match code {
-        b'E' => Some("USA"),
-        b'J' => Some("JAP"),
-        b'P' | b'D' | b'F' | b'I' | b'S' | b'Y' | b'U' | b'X' => Some("EUR"),
-        _ => None,
+// This path also goes straight to the platform's file manager.
+fn bios_folder(root: &Path) -> PathBuf {
+    root.join("Emulators").join("GCN").join("AruanGCX").join("bios")
+}
+
+const IPL_BYTES: u64 = 2 << 20;
+const REGIONS: [GcnIpl; 3] = [GcnIpl::Eur, GcnIpl::Jap, GcnIpl::Usa];
+
+impl GcnIpl {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (disc region)",
+            Self::Eur => "EUR",
+            Self::Jap => "JAP",
+            Self::Usa => "USA",
+        }
     }
+
+    fn resolve(self, code: u8) -> Option<Self> {
+        if self != Self::Auto { return Some(self); }
+        match code {
+            b'E' => Some(Self::Usa),
+            b'J' => Some(Self::Jap),
+            b'P' | b'D' | b'F' | b'I' | b'S' | b'Y' | b'U' | b'X' => Some(Self::Eur),
+            _ => None,
+        }
+    }
+
+    fn path(self, root: &Path) -> PathBuf {
+        bios_folder(root).join(self.label()).join("IPL.bin")
+    }
+}
+
+fn installed(root: &Path, region: GcnIpl) -> bool {
+    region.path(root).metadata().is_ok_and(|m| m.is_file() && m.len() == IPL_BYTES)
+}
+
+pub(super) fn installed_ipls() -> impl Iterator<Item = GcnIpl> {
+    let root = bios_root();
+    REGIONS.into_iter().filter(move |r| root.as_ref().is_some_and(|p| installed(p, *r)))
 }
 
 fn bios_root() -> Option<PathBuf> {
@@ -41,24 +74,19 @@ fn bios_root() -> Option<PathBuf> {
     crate::settings::data_root()
 }
 
-fn regional_startup(core: &GameCube, root: &Path) -> Result<Option<GameCube>, String> {
-    let Some(region) = ipl_region(core.ram()[3]) else { return Ok(None) };
-    let path = root.join("Emulators/GCN/AruanGCX/bios").join(region).join("IPL.bin");
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{region} IPL could not be opened ({e})")),
-    };
+fn regional_startup(core: &GameCube, root: &Path, region: GcnIpl) -> Result<GameCube, String> {
     use std::io::Read;
+    let file = std::fs::File::open(region.path(root))
+        .map_err(|e| format!("Cannot open {}/IPL.bin ({e})", region.label()))?;
     let mut image = Vec::new();
-    file.take((2 << 20) + 1).read_to_end(&mut image).map_err(|e| e.to_string())?;
-    core.ipl_startup(image).map(Some)
+    file.take(IPL_BYTES + 1).read_to_end(&mut image).map_err(|e| e.to_string())?;
+    core.ipl_startup(image)
 }
 
 fn create_bios_folders(root: &Path) -> std::io::Result<PathBuf> {
-    let dir = root.join("Emulators/GCN/AruanGCX/bios");
-    for region in ["EUR", "JAP", "USA"] {
-        std::fs::create_dir_all(dir.join(region))?;
+    let dir = bios_folder(root);
+    for region in REGIONS {
+        std::fs::create_dir_all(dir.join(region.label()))?;
     }
     Ok(dir)
 }
@@ -71,7 +99,7 @@ pub(super) fn bios_dir() -> std::io::Result<PathBuf> {
 
 #[derive(Default)]
 struct Shared {
-    use_ipl: bool,
+    ipl: Option<GcnIpl>,
     #[cfg(all(test, windows))]
     replay: Mutex<Option<replay::Replay>>,
     #[cfg(all(test, windows))]
@@ -130,8 +158,8 @@ impl Session {
     pub fn take_texture(&self) -> Option<Arc<wgpu::Texture>> {
         self.shared.texture.lock().unwrap().take()
     }
-    pub fn start(game: &Path, ui: Option<wgpu::Device>, use_ipl: bool) -> Result<Self, String> {
-        let shared = Arc::new(Shared { use_ipl, ..Shared::default() });
+    pub fn start(game: &Path, ui: Option<wgpu::Device>, ipl: Option<GcnIpl>) -> Result<Self, String> {
+        let shared = Arc::new(Shared { ipl, ..Shared::default() });
         let state = shared.clone();
         let path = game.to_owned();
         let worker = std::thread::Builder::new()
@@ -400,16 +428,19 @@ fn run(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>) -> Result<
     core.set_dynarec(true);
     let mut pending = None;
     let mut visible = false;
-    if s.use_ipl && !game.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dol"))
+    let mut boot_label = "";
+    if let Some(choice) = s.ipl
+        && !game.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dol"))
+        && let Some(region) = choice.resolve(core.ram()[3])
         && let Some(root) = bios_root()
     {
-        match regional_startup(&core, &root) {
-            Ok(Some(mut boot)) => {
+        boot_label = region.label();
+        match regional_startup(&core, &root, region) {
+            Ok(mut boot) => {
                 boot.set_dynarec(true);
                 pending = Some(std::mem::replace(&mut core, boot));
             }
             Err(e) => *s.notice.lock().unwrap() = Some(format!("GameCube direct boot — {e}")),
-            Ok(None) => {}
         }
     }
     #[cfg(all(test, windows))]
@@ -548,7 +579,14 @@ fn run(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>) -> Result<
             let timeout = core.frame_count() >= if visible { 900 } else { 180 };
             if result.is_err() || core.ipl_handoff() || timeout {
                 if result.is_err() || timeout {
-                    *s.notice.lock().unwrap() = Some("GameCube IPL could not finish. Starting the game directly.".into());
+                    let why = match &result {
+                        Err(e) if e.starts_with("Invalid instruction address ") => "the CPU reached an invalid address",
+                        Err(_) => "execution stopped",
+                        Ok(()) => "startup timed out",
+                    };
+                    *s.notice.lock().unwrap() = Some(format!(
+                        "{boot_label}/IPL.bin loaded but {why}. Starting the game directly."
+                    ));
                 }
                 core.finish_ipl(pending.take().unwrap());
                 audio.lock().unwrap().clear();
@@ -638,16 +676,32 @@ mod tests {
         let root = std::env::temp_dir().join(format!("aes-gcn-regions-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let dir = create_bios_folders(&root).unwrap();
-        assert_eq!(ipl_region(b'E'), Some("USA"));
-        assert_eq!(ipl_region(b'P'), Some("EUR"));
-        assert_eq!(ipl_region(b'J'), Some("JAP"));
-        assert_eq!(ipl_region(0), None);
+        assert_eq!(GcnIpl::Auto.resolve(b'E'), Some(GcnIpl::Usa));
+        assert_eq!(GcnIpl::Auto.resolve(b'P'), Some(GcnIpl::Eur));
+        assert_eq!(GcnIpl::Auto.resolve(b'J'), Some(GcnIpl::Jap));
+        assert_eq!(GcnIpl::Auto.resolve(0), None);
+        assert_eq!(GcnIpl::Jap.resolve(b'P'), Some(GcnIpl::Jap));
+        assert_eq!(GcnIpl::Usa.resolve(0), Some(GcnIpl::Usa));
+        let eur = root.join("Emulators/GCN/AruanGCX/bios/EUR/IPL.bin");
+        std::fs::File::create(&eur).unwrap().set_len(IPL_BYTES).unwrap();
+        assert!(installed(&root, GcnIpl::Eur));
+        assert!(!installed(&root, GcnIpl::Jap));
         let file = dir.join("USA/IPL.bin");
         std::fs::write(&file, b"synthetic").unwrap();
+        assert!(!installed(&root, GcnIpl::Usa));
         assert_eq!(create_bios_folders(&root).unwrap(), dir);
         assert_eq!(std::fs::read(file).unwrap(), b"synthetic");
         assert!(dir.join("EUR").is_dir() && dir.join("JAP").is_dir());
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Explorer receives the literal OS string. Path equality on
+        // Windows would hide mixed separators in the command argument.
+        let expected = root.join("Emulators").join("GCN").join("AruanGCX").join("bios");
+        assert_eq!(dir.as_os_str(), expected.as_os_str());
+        for region in REGIONS {
+            let path = region.path(&root);
+            assert_eq!(path.as_os_str(), dir.join(region.label()).join("IPL.bin").as_os_str());
+        }
     }
 
     #[test]
@@ -815,6 +869,9 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
+        }
+        if let Some(message) = s.take_state_msg() {
+            eprintln!("GameCube startup: {message}");
         }
         s.stop();
         wait_for(|| s.finished());

@@ -351,7 +351,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -371,7 +371,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 [[package]]
 name = "aruan-m68k"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22b85215b9a6216e7024893fc8c0c31ac01a3769"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#16152ea2a7f0d2ca6ca4a7cabfef6338113a214c"
 dependencies = [
  "aruan-snap",
 ]
@@ -379,7 +379,7 @@ dependencies = [
 [[package]]
 name = "aruan-sh2"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22b85215b9a6216e7024893fc8c0c31ac01a3769"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#16152ea2a7f0d2ca6ca4a7cabfef6338113a214c"
 dependencies = [
  "aruan-snap",
 ]
@@ -387,12 +387,12 @@ dependencies = [
 [[package]]
 name = "aruan-snap"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22b85215b9a6216e7024893fc8c0c31ac01a3769"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#16152ea2a7f0d2ca6ca4a7cabfef6338113a214c"
 
 [[package]]
 name = "aruan-sound"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22b85215b9a6216e7024893fc8c0c31ac01a3769"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#16152ea2a7f0d2ca6ca4a7cabfef6338113a214c"
 dependencies = [
  "aruan-snap",
 ]
@@ -400,7 +400,7 @@ dependencies = [
 [[package]]
 name = "aruan-z80"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22b85215b9a6216e7024893fc8c0c31ac01a3769"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#16152ea2a7f0d2ca6ca4a7cabfef6338113a214c"
 dependencies = [
  "aruan-snap",
 ]
@@ -408,7 +408,7 @@ dependencies = [
 [[package]]
 name = "aruanarcade"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_Arcade?branch=main#c2892af79874ce620103eb5d9013096a66dd38ff"
+source = "git+https://github.com/aruantec/AES_Arcade?branch=main#1801b39effe575429350df43730762e97639f2a3"
 dependencies = [
  "aruan-snap",
  "aruancpsx",
@@ -424,11 +424,10 @@ dependencies = [
 [[package]]
 name = "aruanbox"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_DOS?branch=main#b8dd11237526a7badcb36ec4b370cde8ff47f7bf"
+source = "git+https://github.com/aruantec/AES_DOS?branch=main#22465d92155eb94667da6e2a43f2a13b51217a28"
 dependencies = [
  "bincode",
  "crc32fast",
- "font8x8",
  "serde",
  "zip",
 ]
@@ -436,12 +435,12 @@ dependencies = [
 [[package]]
 name = "aruanbx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_BX?branch=main#4cfaddc582f2827caac938a706a3eba6c904b992"
+source = "git+https://github.com/aruantec/AES_BX?branch=main#480851bffa5de9f11d23d538aa95f13883505938"
 
 [[package]]
 name = "aruancpsx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22b85215b9a6216e7024893fc8c0c31ac01a3769"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#16152ea2a7f0d2ca6ca4a7cabfef6338113a214c"
 dependencies = [
  "aruan-m68k",
  "aruan-sh2",
@@ -455,7 +454,7 @@ dependencies = [
 [[package]]
 name = "aruangcx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GCX?branch=main#524fa0bd0fa375c1f3d2f9326c6bbbad676b845f"
+source = "git+https://github.com/aruantec/AES_GCX?branch=main#bd75ea938c0b5cb6c17fa820b344db46f7519af5"
 dependencies = [
  "bincode",
  "bytemuck",
@@ -471,7 +470,7 @@ dependencies = [
 [[package]]
 name = "aruangen"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#5602e3cacd1bb8705fd0d2c2c5759773eb345c04"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#fcc2a52e28918e898ef654cf552f60a36aaa4104"
 dependencies = [
  "aruan-m68k",
  "aruan-sh2",
@@ -490,7 +489,7 @@ dependencies = [
 [[package]]
 name = "aruangen-arm7"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#5602e3cacd1bb8705fd0d2c2c5759773eb345c04"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#fcc2a52e28918e898ef654cf552f60a36aaa4104"
 dependencies = [
  "aruan-snap",
 ]
@@ -498,7 +497,7 @@ dependencies = [
 [[package]]
 name = "aruangen-sh2"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#5602e3cacd1bb8705fd0d2c2c5759773eb345c04"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#fcc2a52e28918e898ef654cf552f60a36aaa4104"
 dependencies = [
  "aruan-snap",
 ]
@@ -506,7 +505,7 @@ dependencies = [
 [[package]]
 name = "aruangen-sh4"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GEN?branch=main#5602e3cacd1bb8705fd0d2c2c5759773eb345c04"
+source = "git+https://github.com/aruantec/AES_GEN?branch=main#fcc2a52e28918e898ef654cf552f60a36aaa4104"
 dependencies = [
  "aruan-snap",
 ]
@@ -514,7 +513,7 @@ dependencies = [
 [[package]]
 name = "aruanmodel-sound"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_ModelX?branch=main#2c0d94976d46938656efc4b7b7c110326351611a"
+source = "git+https://github.com/aruantec/AES_ModelX?branch=main#3cb4a358d4dff79bcc1e8df29fe78396d89bcf6a"
 dependencies = [
  "aruan-m68k",
  "aruan-snap",
@@ -525,7 +524,7 @@ dependencies = [
 [[package]]
 name = "aruanmodel3"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_ModelX?branch=main#2c0d94976d46938656efc4b7b7c110326351611a"
+source = "git+https://github.com/aruantec/AES_ModelX?branch=main#3cb4a358d4dff79bcc1e8df29fe78396d89bcf6a"
 dependencies = [
  "aruan-m68k",
  "aruan-snap",
@@ -535,7 +534,7 @@ dependencies = [
 [[package]]
 name = "aruanmodelx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_ModelX?branch=main#2c0d94976d46938656efc4b7b7c110326351611a"
+source = "git+https://github.com/aruantec/AES_ModelX?branch=main#3cb4a358d4dff79bcc1e8df29fe78396d89bcf6a"
 dependencies = [
  "aruanarcade",
  "aruanmodel-sound",
@@ -550,7 +549,7 @@ dependencies = [
 [[package]]
 name = "aruannex"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#a99a30ea2f2c07fe7eca42286380b25b8adce2b7"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
 dependencies = [
  "aruannex-6502",
  "aruannex-65816",
@@ -567,7 +566,7 @@ dependencies = [
 [[package]]
 name = "aruannex-6502"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#a99a30ea2f2c07fe7eca42286380b25b8adce2b7"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
 dependencies = [
  "aruannex-snap",
 ]
@@ -575,7 +574,7 @@ dependencies = [
 [[package]]
 name = "aruannex-65816"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#a99a30ea2f2c07fe7eca42286380b25b8adce2b7"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
 dependencies = [
  "aruannex-snap",
 ]
@@ -583,7 +582,7 @@ dependencies = [
 [[package]]
 name = "aruannex-arm11"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#a99a30ea2f2c07fe7eca42286380b25b8adce2b7"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
 dependencies = [
  "aruannex-snap",
 ]
@@ -591,7 +590,7 @@ dependencies = [
 [[package]]
 name = "aruannex-arm7"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#a99a30ea2f2c07fe7eca42286380b25b8adce2b7"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
 dependencies = [
  "aruannex-snap",
 ]
@@ -599,12 +598,12 @@ dependencies = [
 [[package]]
 name = "aruannex-snap"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#a99a30ea2f2c07fe7eca42286380b25b8adce2b7"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
 
 [[package]]
 name = "aruannex-spc700"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#a99a30ea2f2c07fe7eca42286380b25b8adce2b7"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
 dependencies = [
  "aruannex-snap",
 ]
@@ -612,7 +611,7 @@ dependencies = [
 [[package]]
 name = "aruannex-vr4300"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#a99a30ea2f2c07fe7eca42286380b25b8adce2b7"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
 dependencies = [
  "aruannex-snap",
 ]
@@ -620,7 +619,7 @@ dependencies = [
 [[package]]
 name = "aruanps2"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#36d067ce8fe227be8c01a669534a5882b43bcbb3"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#36dbc2712e75a576007499e617408feb98ebe3ba"
 dependencies = [
  "aruan-snap",
  "aruanps2-ee",
@@ -633,7 +632,7 @@ dependencies = [
 [[package]]
 name = "aruanps2-ee"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#36d067ce8fe227be8c01a669534a5882b43bcbb3"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#36dbc2712e75a576007499e617408feb98ebe3ba"
 dependencies = [
  "aruan-snap",
  "aruanps2-vu",
@@ -642,7 +641,7 @@ dependencies = [
 [[package]]
 name = "aruanps2-iop"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#36d067ce8fe227be8c01a669534a5882b43bcbb3"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#36dbc2712e75a576007499e617408feb98ebe3ba"
 dependencies = [
  "aruan-snap",
 ]
@@ -650,7 +649,7 @@ dependencies = [
 [[package]]
 name = "aruanps2-vu"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#36d067ce8fe227be8c01a669534a5882b43bcbb3"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#36dbc2712e75a576007499e617408feb98ebe3ba"
 dependencies = [
  "aruan-snap",
 ]
@@ -658,7 +657,7 @@ dependencies = [
 [[package]]
 name = "aruanpsp"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PSP?branch=main#96a24127f44bdf4d6831a81b5a857d75c14f7ac0"
+source = "git+https://github.com/aruantec/AES_PSP?branch=main#72d60218add98f7d176b2da36ecea460f67b87d9"
 dependencies = [
  "ab_glyph",
  "aes",
@@ -666,20 +665,20 @@ dependencies = [
  "bytemuck",
  "crc32fast",
  "dynasmrt",
- "font8x8",
  "libatrac",
+ "libloading",
  "miniz_oxide 0.8.9",
- "openh264",
  "pollster 0.4.0",
  "serde",
  "serde_bytes",
  "wgpu",
+ "windows",
 ]
 
 [[package]]
 name = "aruanpsx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PSX?branch=main#d12ee6fc54429f8c00e4207b9b1f74915ce50385"
+source = "git+https://github.com/aruantec/AES_PSX?branch=main#e7a185061e3d296b39f524657be622778d9fa187"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -2218,7 +2217,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2350,12 +2349,6 @@ checksum = "835ae9d781464a79026cde387f9cbc650c9a4909d7cf7e658b127e3c35d2f35d"
 dependencies = [
  "bytemuck",
 ]
-
-[[package]]
-name = "font8x8"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
 
 [[package]]
 name = "fontique"
@@ -3642,15 +3635,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nasm-rs"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "706bf8a5e8c8ddb99128c3291d31bd21f4bcde17f0f4c20ec678d85c74faa149"
-dependencies = [
- "log",
-]
-
-[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4174,27 +4158,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "openh264"
-version = "0.9.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a30840cd2b2cd6ae39af2544f66adf55357f68e0e4938a096fe0e9f8f412b59"
-dependencies = [
- "openh264-sys2",
- "wide",
-]
-
-[[package]]
-name = "openh264-sys2"
-version = "0.9.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8de206369120cab1be98e587adad1389e2ec00b63c62cdb3c13238000c1290a"
-dependencies = [
- "cc",
- "nasm-rs",
- "walkdir",
-]
-
-[[package]]
 name = "option-ext"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4236,7 +4199,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4893,7 +4856,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5391,7 +5354,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6181,7 +6144,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.5",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7293,21 +7256,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "wide"
-version = "1.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbd369bff78f02972ae98b7c4f78e737b626266f55d779fb1e40e91babb72a09"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -90,10 +90,22 @@ const ITEM_COMMIT_SECS: f32 = 0.45;
 const ITEM_SWAP_TAU: f32 = 0.085;
 /// Edge auto-scroll zone (px) while a card is held.
 const DRAG_EDGE_ZONE: f32 = 90.0;
-/// Auto-scroll speed at the zone edge (grid px/s / carousel items/s)
-/// — scaled by item count so long albums still cross quickly.
+/// Base auto-scroll speed for grids, in points per second.
 const DRAG_EDGE_GRID_SPEED: f32 = 700.0;
-const DRAG_EDGE_CAR_SPEED: f32 = 8.0;
+
+/// Keep fine positioning in the inner half of the edge zone. Blend to
+/// the original fast scroll near the rim, with a little room for the
+/// window border so the pointer needn't land on the last pixel.
+fn carousel_edge_speed(x: f32, area: Rect, zone: f32, count: usize) -> f32 {
+    let edge_distance = (x - area.left()).min(area.right() - x);
+    let depth = (1. - edge_distance / zone).clamp(0., 1.);
+    let count = count as f32;
+    let fine = depth * depth * 6. * (1. + (count / 200.).min(0.65));
+    let fast = 8. * (1. + (count / 50.).min(2.));
+    let t = ((depth - 0.5) / 0.42).clamp(0., 1.);
+    let speed = fine + (fast - fine) * t * t * (3. - 2. * t);
+    if x < area.center().x { -speed } else { speed }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -300,6 +312,38 @@ impl LiftedCover {
     }
 }
 
+/// The perspective curve is steep near the center. Animate the projected
+/// displacement in points separately from the slot used for tilt and size.
+#[derive(Default)]
+struct CoverSlide {
+    // All vectors store (slot displacement, horizontal travel in points).
+    travel: Vec2,
+    middle: Vec2,
+    lead: Vec2,
+    home: Vec2,
+}
+
+impl CoverSlide {
+    fn approach(&mut self, goal: Vec2, dt: f32) {
+        // Three cascaded low-pass filters, integrated together for this dt.
+        // Changes of direction preserve both velocity and acceleration.
+        // With this rate the slide takes ~290 ms to cover 90% of a step.
+        let t = 18.5 * dt;
+        let decay = (-t).exp();
+        let a = self.lead - goal;
+        let b = self.middle - goal;
+        let c = self.travel - goal;
+        self.lead = goal + a * decay;
+        self.middle = goal + (b + a * t) * decay;
+        self.travel = goal + (c + (b + a * (0.5 * t)) * t) * decay;
+    }
+
+    fn pose(&self, landing: f32) -> Vec2 {
+        // Finish the last few points exactly at the end of the drop.
+        self.travel + (self.home - self.travel) * landing
+    }
+}
+
 /// In-flight item reorder: the card floated off its slot and follows
 /// the pointer while neighbors slide aside. Committing applies the
 /// actual `items` move — `display_slot` is exactly the post-move
@@ -308,8 +352,7 @@ impl LiftedCover {
 /// current selection when the held card is selected, else just the
 /// held card (ListboxItemDragBehavior's _draggedIndices).
 struct ItemDrag {
-    /// Index into `items` (reorder only runs unfiltered, so visible
-    /// index == items index throughout).
+    /// Index in the visible order (a collapsed disc set occupies one slot).
     index: usize,
     /// Sorted dragged block — moves as one contiguous run.
     indices: Vec<usize>,
@@ -321,9 +364,10 @@ struct ItemDrag {
     /// Slot the primary card would land in now; the block lands
     /// contiguously around it.
     drop_target: usize,
-    /// Per-item displacement blend 0..1 toward the shifted slot —
-    /// eases the gap open instead of teleporting neighbors.
+    /// Grid swap and carousel motion use different coordinate systems.
     swap: HashMap<usize, f32>,
+    slides: HashMap<usize, CoverSlide>,
+    edge_speed: f32,
     /// 0→1 glue ease — selected cards collapse from their scattered
     /// slots into a contiguous block (Lacrima's AnimateGlue).
     glue: f32,
@@ -2054,33 +2098,96 @@ impl Carousel {
     /// Block start for a drag: the primary's target slot minus its
     /// rank in the dragged set (Lacrima's blockToIndex clamp).
     fn block_start(d: &ItemDrag, count: usize) -> usize {
-        let pr = d.indices.iter().position(|&i| i == d.index).unwrap_or(0);
+        let pr = d.indices.binary_search(&d.index).unwrap_or(0);
         d.drop_target
             .min(count.saturating_sub(1))
             .saturating_sub(pr)
             .min(count.saturating_sub(d.indices.len()))
     }
 
-    /// An item's displaced index-position while a drag hovers —
-    /// `display_slot` blended by the animated swap factor so neighbors
-    /// glide aside instead of teleporting.
-    fn disp_index(&self, vi: usize) -> f32 {
-        match &self.item_drag {
-            Some(d) if d.indices.binary_search(&vi).is_err() => {
-                let n = self.items.len();
-                let disp = Self::display_slot(vi, &d.indices, Self::block_start(d, n)) as f32;
-                // During the drop glide neighbors are fully at their
-                // displaced slots — the asymptotic swap chase would
-                // otherwise snap its last few percent at permute.
-                let t = if d.commit.is_some() {
-                    1.0
-                } else {
-                    d.swap.get(&vi).copied().unwrap_or(0.0)
-                };
-                vi as f32 + (disp - vi as f32) * t
-            }
-            _ => vi as f32,
+    fn disp_index(&self, vi: usize, n: usize, landing: f32) -> f32 {
+        let Some(d) = &self.item_drag else { return vi as f32 };
+        if let Some(slide) = d.slides.get(&vi) {
+            return vi as f32 + slide.pose(landing).x;
         }
+        Self::display_slot(vi, &d.indices, Self::block_start(d, n)) as f32
+    }
+
+    /// Pick from the unshifted shelf, using the carried cover's aspect
+    /// at each destination. Moving the neighbors must never move the hit
+    /// boundaries. Limit work to the projected arc, even for large albums.
+    #[allow(clippy::too_many_arguments)]
+    fn carousel_gap(
+        &self, d: &mut ItemDrag, vis: &[usize], area: Rect, row: &mut AlbumRow,
+        ctx: &egui::Context, cfg: &settings::Carousel, s: f32, dt: f32,
+    ) {
+        let origin = area.center() + Vec2::Y * cfg.vertical_offset * s;
+        let Ok(primary) = d.indices.binary_search(&d.index) else { return };
+        let tex = Self::item_tex(row, ctx, &self.items[vis[d.index]]);
+        let (w, h) = Self::item_size(&tex, cfg, s);
+        let Some(&from) = d.covers.get(primary) else { return };
+        let held = self.item_corners(from.tx, from.tz, from.rot, from.scale,
+            d.center - from.offset(), w, h);
+        let held = Rect::from_points(&held);
+        let n = vis.len();
+        let allowed = |v: f32| (v as usize).clamp(primary, n - d.indices.len() + primary);
+        let first = allowed((self.current - VISIBLE_RANGE).ceil());
+        let last = allowed((self.current + VISIBLE_RANGE).floor());
+        let aim = d.center.x.clamp(area.left(), area.right());
+        let mut best = d.drop_target;
+        let mut distance = f32::INFINITY;
+        for slot in first..=last {
+            let x = origin.x + self.slot_x(slot, w, h, cfg, s);
+            // A small dead band prevents flicker at the midpoint.
+            let score = (aim - x).abs() - if slot == d.drop_target { 5. * s } else { 0. };
+            if score < distance {
+                best = slot;
+                distance = score;
+            }
+        }
+        d.drop_target = best;
+        let bs = Self::block_start(d, n);
+        // Only the carried face needs clearance. Reserving both its old
+        // and new projections made the entire fan lurch at each midpoint.
+        let pad = 14. * s;
+        let left = held.left() - pad;
+        let right = held.right() + pad;
+        let mut push = [0.0_f32; 2];
+        let mut neighbors = Vec::with_capacity(16);
+        let range = VISIBLE_RANGE + 1. + d.indices.len() as f32;
+        let start = ((self.current - range) as usize).min(n);
+        let end = ((self.current + range).ceil() as usize).min(n);
+        d.slides.retain(|&vi, _| (start..end).contains(&vi));
+        for vi in start..end {
+            if d.indices.binary_search(&vi).is_ok() { continue; }
+            let dest = Self::display_slot(vi, &d.indices, bs);
+            let tex = Self::item_tex(row, ctx, &self.items[vis[vi]]);
+            let (tx, tz, rot, sc, w, h) = self.item_geo(dest as f32, &tex, cfg, s);
+            let face = Rect::from_points(&self.item_corners(tx, tz, rot, sc, origin, w, h));
+            let (side, clearance, depth) = if dest < bs {
+                (0, face.right() - left, bs - dest - 1)
+            } else {
+                (1, right - face.left(), dest - (bs + d.indices.len()))
+            };
+            push[side] = push[side].max(clearance);
+            let x = tx * PROJECTION_DIST / (PROJECTION_DIST - tz);
+            let home = self.slot_x(vi, w, h, cfg, s);
+            neighbors.push((vi, dest, side, depth, clearance, x - home));
+        }
+        // Taper the extra spacing into the stack while keeping each
+        // projected edge outside the gap once the motion has settled.
+        for (vi, dest, side, depth, clearance, travel) in neighbors {
+            let space = clearance.max(push[side] * 0.70_f32.powi(depth as i32));
+            let slide = d.slides.entry(vi).or_default();
+            slide.home = Vec2::new(dest as f32 - vi as f32, travel);
+            let extra = if side == 0 { -space } else { space };
+            slide.approach(slide.home + Vec2::Y * extra, dt);
+        }
+    }
+
+    fn slot_x(&self, vi: usize, w: f32, h: f32, cfg: &settings::Carousel, s: f32) -> f32 {
+        let (tx, tz, _, _) = self.item_transform(vi as f32, w, h, BASE_W * s * cfg.scale, cfg, s);
+        tx * PROJECTION_DIST / (PROJECTION_DIST - tz)
     }
 
     /// Screen center of the (undisplaced) slot `vi` — a grid card's
@@ -2089,6 +2196,7 @@ impl Carousel {
     fn slot_center(
         &self,
         vi: usize,
+        item_index: usize,
         mode: Mode,
         geo: Option<&GridGeo>,
         grid_area: Rect,
@@ -2099,7 +2207,7 @@ impl Carousel {
     ) -> Option<Pos2> {
         match mode {
             Mode::Carousel => {
-                let item = self.items.get(vi)?;
+                let item = self.items.get(item_index)?;
                 let tex = Self::item_tex(row, ctx, item);
                 let (tx, tz, rot, sc, _w, _h) = self.item_geo(vi as f32, &tex, cfg, s);
                 let center = Pos2::new(
@@ -2172,6 +2280,7 @@ impl Carousel {
         &mut self,
         ctx: &egui::Context,
         grid_area: Rect,
+        vis: &[usize],
         row: &mut AlbumRow,
         geo: Option<&GridGeo>,
         mode: Mode,
@@ -2183,7 +2292,7 @@ impl Carousel {
     ) {
         // Drag positions are VISIBLE positions (collapsed disc sets
         // are one card) — never item indices.
-        let vis = self.visible("");
+        if self.item_drag.is_none() && self.press.is_none() { return; }
         let n = vis.len();
         if self
             .item_drag
@@ -2197,13 +2306,15 @@ impl Carousel {
         // Drop glide: ease the card home, then permute the model —
         // the whole dragged block moves as one contiguous run,
         // selection following it (Lacrima's TryReorderItems).
-        let landed = match self.item_drag.as_mut().and_then(|d| d.commit.as_mut()) {
-            Some(c) => {
-                c.progress += dt / ITEM_COMMIT_SECS;
-                c.progress >= 1.0
+        let landed = if let Some(d) = &mut self.item_drag && let Some(c) = &mut d.commit {
+            // Keep the slide in flight on release. Changing its goal closes
+            // the extra spacing without a sudden stop or kick.
+            for slide in d.slides.values_mut() {
+                slide.approach(slide.home, dt);
             }
-            None => false,
-        };
+            c.progress += dt / ITEM_COMMIT_SECS;
+            c.progress >= 1.0
+        } else { false };
         if landed {
             let d = self.item_drag.take().unwrap();
             let mut indices = d.indices.clone();
@@ -2243,7 +2354,7 @@ impl Carousel {
             let Some(vi) = pr.item.filter(|&vi| vi < n) else {
                 return;
             };
-            let Some(c) = self.slot_center(vi, mode, geo, grid_area, row, ctx, cfg, s) else {
+            let Some(c) = self.slot_center(vi, vis[vi], mode, geo, grid_area, row, ctx, cfg, s) else {
                 return;
             };
             let grab = pointer.unwrap_or(pr.start) - c;
@@ -2276,7 +2387,7 @@ impl Carousel {
                 grab,
                 center: c,
                 drop_target: vi,
-                swap: HashMap::new(),
+                swap: HashMap::new(), slides: HashMap::new(), edge_speed: 0.,
                 glue: 0.0,
                 lift: 0.0,
                 commit: None,
@@ -2286,12 +2397,82 @@ impl Carousel {
             return;
         }
 
+        if let Some(p) = pointer.filter(|_| interactive && down) {
+            // Ramp edge speed with both pointer depth and time in the zone.
+            let zone = DRAG_EDGE_ZONE * s;
+            match mode {
+                Mode::Carousel => {
+                    let speed = carousel_edge_speed(p.x, grid_area, zone, n);
+                    let d = self.item_drag.as_mut().unwrap();
+                    if speed * d.edge_speed < 0. {
+                        d.edge_speed = 0.;
+                    }
+                    // Integrate the ramp over the frame. Sampling just its
+                    // final speed gives a large first jump at low refresh rates.
+                    let tau = if speed.abs() < d.edge_speed.abs() { 0.02 } else { 0.085 };
+                    let change = (speed - d.edge_speed) * (1. - (-dt / tau).exp());
+                    let distance = speed * dt - change * tau;
+                    d.edge_speed += change;
+                    if distance.abs() > 0.00001 {
+                        // Start at the painted position even if a wheel
+                        // scroll was still settling when the card lifted.
+                        let next = self.current + distance;
+                        self.current = next.clamp(0., (n - 1) as f32);
+                        if self.current != next { d.edge_speed = 0.; }
+                        self.target = self.current;
+                        self.velocity = 0.0;
+                        self.wheel_settle_at = None;
+                    }
+                }
+                _ => {
+                    if let Some(g) = geo {
+                        let (a, lo, hi) = if g.horizontal {
+                            (p.x, grid_area.min.x, grid_area.max.x)
+                        } else {
+                            (p.y, grid_area.min.y, grid_area.max.y)
+                        };
+                        let f = if a < lo + zone {
+                            -(((lo + zone - a) / zone).min(1.0).powi(2))
+                        } else if a > hi - zone {
+                            ((a - (hi - zone)) / zone).min(1.0).powi(2)
+                        } else {
+                            0.0
+                        };
+                        if f != 0.0 {
+                            // Gentler boost for card grids — px speed
+                            // scales less aggressively than the carousel's
+                            // index speed.
+                            let gboost = 1.0 + (n as f32 / 60.0).min(1.5);
+                            self.grid_target = (self.grid_target
+                                + f * DRAG_EDGE_GRID_SPEED * gboost * dt)
+                                .clamp(0.0, g.max_scroll);
+                            self.grid_current = self.grid_target;
+                            self.grid_vel = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hit-test after scrolling, including the final pointer event on
+        // release. The preview and commit use the same insertion index.
+        if mode == Mode::Carousel && interactive && let Some(p) = pointer {
+            let mut d = self.item_drag.take().unwrap();
+            d.center = p - d.grab;
+            self.carousel_gap(&mut d, vis, grid_area, row, ctx, cfg, s, dt);
+            self.item_drag = Some(d);
+        }
+
         // Released (or view went inactive) — glide to the target slot.
         if !interactive || !down {
             // Pin the list's scroll springs for the glide — if the
             // carousel is still drifting (edge auto-scroll tail,
             // wheel settle), the slots move under the gliding card
             // and it has to slide again after landing.
+            if mode == Mode::Carousel {
+                // Keep the shelf at the pose used for the last preview.
+                self.target = self.current.clamp(0., (n - 1) as f32);
+            }
             self.current = self.target;
             self.velocity = 0.0;
             self.grid_current = self.grid_target;
@@ -2311,10 +2492,11 @@ impl Carousel {
                     let d = self.item_drag.as_ref().unwrap();
                     self.drag_member_offset(d, k, geo, s)
                 };
-                let c = self.item_drag.as_ref().unwrap().center;
+                let drag = self.item_drag.as_ref().unwrap();
+                let c = drag.center;
                 starts.push(c + off);
                 targets.push(
-                    self.slot_center(bs + k, mode, geo, grid_area, row, ctx, cfg, s)
+                    self.slot_center(bs + k, vis[drag.indices[k]], mode, geo, grid_area, row, ctx, cfg, s)
                         .unwrap_or(c + off),
                 );
             }
@@ -2330,35 +2512,24 @@ impl Carousel {
 
         {
             let d = self.item_drag.as_mut().unwrap();
-            // Smoothed follow — the card trails the pointer instead
-            // of hard-gluing, so the pickup glides out of its slot
-            // and fast flicks stay fluid rather than teleporting.
+            // The held face follows the grab point. Only the shelf eases.
             d.center = p - d.grab;
             d.lift = (d.lift + dt / 0.14).min(1.0);
         }
         let center = self.item_drag.as_ref().unwrap().center;
 
-        // Nearest slot center decides the drop target. Carousel slots
-        // cluster near the middle — x-distance is the natural metric
-        // on the arc; grid slots compare in 2D.
-        let mut best = 0usize;
-        let mut best_d = f32::MAX;
-        for vi in 0..n {
-            let Some(c) = self.slot_center(vi, mode, geo, grid_area, row, ctx, cfg, s) else {
-                continue;
-            };
-            let dd = match mode {
-                Mode::Carousel => (c.x - center.x).abs(),
-                _ => (c - center).length_sq(),
-            };
-            if dd < best_d {
-                best_d = dd;
-                best = vi;
+        if let Some(g) = geo.filter(|_| mode != Mode::Carousel) {
+            let mut best = 0;
+            let mut best_d = f32::INFINITY;
+            for vi in 0..n {
+                let Some(card) = g.card_rect(vi, self.grid_current) else { continue };
+                let dd = (card.center() - center).length_sq();
+                if dd < best_d { best_d = dd; best = vi; }
             }
+            self.item_drag.as_mut().unwrap().drop_target = best;
         }
         {
             let d = self.item_drag.as_mut().unwrap();
-            d.drop_target = best;
             // Selected cards glue into a contiguous block (Lacrima's
             // AnimateGlue ~150ms ease-out).
             let g_want = (d.indices.len() > 1) as u8 as f32;
@@ -2366,7 +2537,10 @@ impl Carousel {
             if g_want == 0.0 && d.glue < 0.01 {
                 d.glue = 0.0;
             }
-            // Neighbors ease toward their displaced slots.
+        }
+        if mode != Mode::Carousel {
+            let d = self.item_drag.as_mut().unwrap();
+            let step = 1.0 - (-dt / ITEM_SWAP_TAU).exp();
             let bs = Self::block_start(d, n);
             for vi in 0..n {
                 if d.indices.binary_search(&vi).is_ok() {
@@ -2375,8 +2549,8 @@ impl Carousel {
                 let disp = Self::display_slot(vi, &d.indices, bs);
                 let want = if disp == vi { 0.0 } else { 1.0 };
                 let cur = d.swap.get(&vi).copied().unwrap_or(0.0);
-                let next = cur + (want - cur) * (1.0 - (-dt / ITEM_SWAP_TAU).exp());
-                if want == 0.0 && next < 0.01 {
+                let next = cur + (want - cur) * step;
+                if want == 0.0 && next.abs() < 0.01 {
                     d.swap.remove(&vi);
                 } else {
                     d.swap.insert(vi, next);
@@ -2384,61 +2558,6 @@ impl Carousel {
             }
         }
 
-        // Edge auto-scroll while a card is held — quadratic ramp, same
-        // feel as the album row's drag scroll. Speed scales with item
-        // count (up to 3x) so a 200-item album doesn't crawl.
-        let zone = DRAG_EDGE_ZONE * s;
-        let boost = 1.0 + (n as f32 / 50.0).min(2.0);
-        match mode {
-            Mode::Carousel => {
-                let a = p.x;
-                let (lo, hi) = (grid_area.min.x, grid_area.max.x);
-                let f = if a < lo + zone {
-                    -(((lo + zone - a) / zone).min(1.0).powi(2))
-                } else if a > hi - zone {
-                    ((a - (hi - zone)) / zone).min(1.0).powi(2)
-                } else {
-                    0.0
-                };
-                if f != 0.0 {
-                    // Drive current with the same delta — 1:1 scroll
-                    // at the edge speed instead of a laggy spring
-                    // chase (which the settle would pin anyway).
-                    let d_idx = f * DRAG_EDGE_CAR_SPEED * boost * dt;
-                    self.target = (self.target + d_idx).clamp(0.0, (n - 1) as f32);
-                    self.current = (self.current + d_idx).clamp(-0.5, (n - 1) as f32 + 0.5);
-                    self.velocity = 0.0;
-                    self.wheel_settle_at = None;
-                }
-            }
-            _ => {
-                if let Some(g) = geo {
-                    let (a, lo, hi) = if g.horizontal {
-                        (p.x, grid_area.min.x, grid_area.max.x)
-                    } else {
-                        (p.y, grid_area.min.y, grid_area.max.y)
-                    };
-                    let f = if a < lo + zone {
-                        -(((lo + zone - a) / zone).min(1.0).powi(2))
-                    } else if a > hi - zone {
-                        ((a - (hi - zone)) / zone).min(1.0).powi(2)
-                    } else {
-                        0.0
-                    };
-                    if f != 0.0 {
-                        // Gentler boost for card grids — px speed
-                        // scales less aggressively than the carousel's
-                        // index speed.
-                        let gboost = 1.0 + (n as f32 / 60.0).min(1.5);
-                        self.grid_target = (self.grid_target
-                            + f * DRAG_EDGE_GRID_SPEED * gboost * dt)
-                            .clamp(0.0, g.max_scroll);
-                        self.grid_current = self.grid_target;
-                        self.grid_vel = 0.0;
-                    }
-                }
-            }
-        }
         ctx.request_repaint();
     }
 
@@ -3009,6 +3128,7 @@ impl Carousel {
         self.update_item_drag(
             &ctx,
             grid_area,
+            &visible,
             row,
             geo.as_ref(),
             mode,
@@ -3751,7 +3871,10 @@ impl Carousel {
         // The lifted face follows the pointer, but its reflection belongs
         // to the shelf. Keep painting that slot through pickup and landing.
         let landing = self.item_drag.as_ref().and_then(|d| d.commit.as_ref())
-            .map_or(0., |c| ease_out_cubic(c.progress));
+            .map_or(0., |c| {
+                let t = c.progress.clamp(0., 1.);
+                t * t * (3. - 2. * t)
+            });
         let shelf_slot = |i: usize| {
             if let Some(d) = &self.item_drag
                 && let Ok(k) = d.indices.binary_search(&i)
@@ -3759,9 +3882,14 @@ impl Carousel {
                 let target = (Self::block_start(d, visible.len()) + k) as f32;
                 return i as f32 + (target - i as f32) * landing;
             }
-            self.disp_index(i)
+            self.disp_index(i, visible.len(), landing)
         };
-        let mut order: Vec<usize> = (0..visible.len())
+        // Only a carried cover can move farther than the block length.
+        // Include those remote reflections explicitly during the drop.
+        let reach = VISIBLE_RANGE + self.item_drag.as_ref().map_or(0, |d| d.indices.len()) as f32;
+        let nearby = ((self.current - reach) as usize)..((self.current + reach).ceil() as usize).min(visible.len());
+        let carried = self.item_drag.iter().flat_map(|d| d.indices.iter().copied());
+        let mut order: Vec<usize> = nearby.clone().chain(carried.filter(|i| !nearby.contains(i)))
             .filter(|&i| (shelf_slot(i) - self.current).abs() < VISIBLE_RANGE)
             .collect();
         order.sort_by(|&a, &b| {
@@ -3782,6 +3910,13 @@ impl Carousel {
             let tex = Self::item_tex(row, &ctx, item);
             let ei = shelf_slot(vi);
             let (tx, tz, rot, sc, w, h) = self.item_geo(ei, &tex, cfg, s);
+            let mut center = center;
+            if let Some(d) = &self.item_drag && let Some(slide) = d.slides.get(&vi) {
+                let x = self.slot_x(vi, w, h, cfg, s) + slide.pose(landing).y;
+                // Cancel the nonlinear center motion from the animated
+                // perspective, keeping the reflection attached to the face.
+                center.x += x - tx * PROJECTION_DIST / (PROJECTION_DIST - tz);
+            }
             let lifted = self.item_drag.as_ref().and_then(|d| {
                 d.indices.binary_search(&vi).ok().map(|k| (d, k))
             });
@@ -3882,11 +4017,7 @@ impl Carousel {
         // changes its perspective to match the destination slot.
         if let Some(d) = &self.item_drag {
             let pr = d.indices.iter().position(|&i| i == d.index).unwrap_or(0);
-            let e = d
-                .commit
-                .as_ref()
-                .map(|c| ease_out_cubic(c.progress.min(1.0)));
-            let settle = e.unwrap_or(0.);
+            let settle = landing;
             let lift = ease_out_cubic(d.lift);
             for k in (0..d.indices.len())
                 .filter(|&k| k != pr)
@@ -5362,6 +5493,222 @@ mod tests {
     }
 
     #[test]
+    fn slide_opens_progressively_without_a_fast_middle_frame() {
+        let goal = Vec2::new(1., 540.);
+        for hz in [30, 60, 120, 240] {
+            let dt = 1. / hz as f32;
+            let mut slide = CoverSlide::default();
+            let mut peak = 0.0_f32;
+            let mut at_100 = 0.;
+            let mut at_300 = 0.;
+            for tick in 1..=hz / 2 {
+                let prev = slide.travel.y;
+                slide.approach(goal, dt);
+                let speed = (slide.travel.y - prev) / (dt * goal.y);
+                assert!(speed >= 0.);
+                peak = peak.max(speed);
+                if tick == hz / 10 { at_100 = slide.travel.y / goal.y; }
+                if tick == hz * 3 / 10 { at_300 = slide.travel.y / goal.y; }
+            }
+            eprintln!("{hz} Hz: at 100ms {at_100:.3}, at 300ms {at_300:.3}, peak {peak:.2}/s");
+            assert!((0.2..0.35).contains(&at_100), "too abrupt at 100ms");
+            assert!((0.85..0.95).contains(&at_300), "ease out toward the open gap");
+            assert!(peak < 5.25);
+            assert!((goal - slide.travel).length() < 4.);
+        }
+    }
+
+    #[test]
+    fn slide_preserves_velocity_on_reversal_and_settles_at_different_refresh_rates() {
+        let goal = Vec2::new(-1., -540.);
+        let mut previous = None::<Vec2>;
+        for hz in [30, 60, 120, 240] {
+            let dt = 1. / hz as f32;
+            let mut slide = CoverSlide::default();
+            for _ in 0..hz / 10 { slide.approach(goal, dt); }
+            if let Some(other) = previous {
+                assert!((slide.travel - other).length() < 0.01);
+            }
+            previous = Some(slide.travel);
+            let before = slide.travel;
+            slide.approach(Vec2::ZERO, 0.001);
+            assert!(slide.travel.y < before.y, "reversal snapped the cover back");
+            for _ in 0..hz / 2 {
+                slide.approach(Vec2::ZERO, dt);
+                assert!(slide.travel.y <= 0.);
+            }
+            assert!(slide.travel.length() < 3., "must settle to within 3 points by 500 ms");
+            for _ in 0..hz / 2 { slide.approach(Vec2::ZERO, dt); }
+            assert!(slide.travel.length() < 0.01);
+        }
+    }
+
+    #[test]
+    fn fast_scrolling_only_kicks_in_near_the_outer_edge() {
+        let area = Rect::from_min_size(Pos2::new(30., 0.), Vec2::new(1200., 800.));
+        for scale in [1., 2.] {
+            let zone = DRAG_EDGE_ZONE * scale;
+            let speed = |fraction: f32| carousel_edge_speed(area.right() - fraction * zone, area, zone, 100);
+            assert_eq!(speed(1.), 0.);
+            assert_eq!(speed(0.5), 2.25);
+            assert!(speed(0.25) > speed(0.5) && speed(0.25) < speed(0.));
+            assert_eq!(speed(0.), 24.);
+            assert_eq!(carousel_edge_speed(area.left(), area, zone, 1000), -24.);
+            assert_eq!(carousel_edge_speed(area.left(), area, zone, 25), -12.);
+        }
+    }
+
+    #[test]
+    fn dragging_to_either_edge_can_cross_a_large_album_and_drop_at_the_end() {
+        let ctx = egui::Context::default();
+        let mut row = AlbumRow::new();
+        let cfg = settings::Carousel { vertical_offset: 0., ..Default::default() };
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 800.));
+        let grab = rect.center();
+        for (start, end, x) in [(99, 0, rect.left() + 2.), (0, 99, rect.right() - 2.)] {
+            let mut c = Carousel::new();
+            for i in 0..100 {
+                c.items.push(Carousel::rom_item(format!("{i}.mp3").into(), &|_| None, &None, "Album"));
+            }
+            let visible = c.visible("");
+            c.current = start as f32;
+            c.target = c.current;
+            let now = Instant::now();
+            c.press = Some(Press {
+                start: grab, last: grab, last_move: now, at: now - std::time::Duration::from_secs(1),
+                anchor: c.current, vel: 0., moved: false, item: Some(start),
+            });
+            let mut frame = |c: &mut Carousel, pointer, down: Option<bool>, dt| {
+                let mut events = vec![egui::Event::PointerMoved(pointer)];
+                if let Some(pressed) = down {
+                    events.push(egui::Event::PointerButton {
+                        pos: pointer, button: egui::PointerButton::Primary, pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(rect), events, ..Default::default()
+                }, |_| {
+                    c.update_item_drag(&ctx, rect, &visible, &mut row, None, Mode::Carousel, &cfg,
+                        dt, true, true, 1.);
+                }).textures_delta.clear();
+            };
+            frame(&mut c, grab, Some(true), 0.016);
+            let edge = Pos2::new(x, grab.y);
+            for _ in 0..20 { frame(&mut c, edge, None, 0.05); }
+            let travel = (c.current - start as f32).abs();
+            eprintln!("Edge {start} to {end}: {travel:.2} slots in the first second");
+            assert!((21.5..23.).contains(&travel));
+            for _ in 0..66 { frame(&mut c, edge, None, 0.05); }
+            assert_eq!(c.current, end as f32);
+            assert_eq!(c.item_drag.as_ref().unwrap().drop_target, end);
+            frame(&mut c, edge, Some(false), 0.016);
+            frame(&mut c, edge, None, ITEM_COMMIT_SECS);
+            assert_eq!(c.items[end].path, PathBuf::from(format!("{start}.mp3")));
+        }
+    }
+
+    #[test]
+    fn reorder_preview_clears_the_held_cover_and_tracks_the_scrolled_row() {
+        let ctx = egui::Context::default();
+        let mut row = AlbumRow::new();
+        let mut c = Carousel::new();
+        c.audio_view = true;
+        let cfg = settings::Carousel { vertical_offset: 0., use_full_cover_size: false, ..Default::default() };
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 800.));
+        let grab = rect.center();
+        for i in 0..100 {
+            c.items.push(Carousel::rom_item(format!("{i}.mp3").into(), &|_| None, &None, "Album"));
+        }
+        let visible = c.visible("");
+        let now = Instant::now();
+        c.press = Some(Press {
+            start: grab, last: grab, last_move: now, at: now - std::time::Duration::from_secs(1),
+            anchor: 0., vel: 0., moved: false, item: Some(0),
+        });
+        let mut indicators = 0;
+        let mut frame = |c: &mut Carousel, pointer, down: Option<bool>, dt| {
+            let mut events = vec![egui::Event::PointerMoved(pointer)];
+            if let Some(pressed) = down {
+                events.push(egui::Event::PointerButton {
+                    pos: pointer, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(rect), events, ..Default::default()
+            }, |ui| {
+                c.update_item_drag(&ctx, rect, &visible, &mut row, None, Mode::Carousel, &cfg,
+                    dt, true, true, 1.);
+                c.paint_carousel(ui, rect, rect, &visible, &mut row, None, None, &cfg, 1., 1.);
+            });
+            out.textures_delta.clear();
+            indicators += out.shapes.iter().filter(|s| match &s.shape {
+                Shape::LineSegment { points: [a, b], .. } => a.x == b.x && (a.y - b.y).abs() > 100.,
+                Shape::Path(p) => p.closed && p.points.len() == 3,
+                _ => false,
+            }).count();
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Mesh(m) if m.vertices.len() > 4 && m.texture_id != egui::TextureId::default()
+                    && m.vertices.iter().all(|v| v.color.a() > 0) => Some(m.calc_bounds()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        frame(&mut c, grab, Some(true), 0.016);
+        let side = grab + Vec2::new(336., 0.);
+        // A fast move across a slot boundary must not move its neighbor
+        // a third of the entire distance in the first 16 ms.
+        let before = frame(&mut c, grab, None, 0.016);
+        let first = frame(&mut c, side, None, 0.016);
+        let nearest = |faces: &[Rect]| faces[faces.len() - 2].center().x;
+        let first_step = (nearest(&first) - nearest(&before)).abs();
+        eprintln!("Carousel first step: {first_step:.2} points at 16 ms");
+        let mut last = nearest(&first);
+        let mut peak = first_step;
+        for _ in 0..28 {
+            let x = nearest(&frame(&mut c, side, None, 0.016));
+            peak = peak.max((last - x).abs());
+            last = x;
+        }
+        eprintln!("Carousel peak step: {peak:.2} points at 16 ms");
+        assert!(first_step < 10., "neighbor jumped {first_step} points on the first frame");
+        assert!(peak < 62., "neighbor jumped {peak} points during the slide");
+        let cards = frame(&mut c, side, None, 0.016);
+        assert_eq!(c.item_drag.as_ref().unwrap().drop_target, 1);
+        assert!(cards.len() >= 3, "{cards:?}");
+        let (held, others) = cards.split_last().unwrap();
+        assert!(others.iter().all(|r| r.right() < held.left() - 6. || r.left() > held.right() + 6.),
+            "held {held:?} overlaps shelf {others:?}");
+        // A slight wobble near the midpoint must not alternate sides.
+        for dx in [163., 166., 167., 165.] {
+            frame(&mut c, grab + Vec2::X * dx, None, 0.016);
+            assert_eq!(c.item_drag.as_ref().unwrap().drop_target, 1);
+        }
+        // Reverse across the original slot, then cross the entire shelf.
+        frame(&mut c, grab, None, 0.016);
+        assert_eq!(c.item_drag.as_ref().unwrap().drop_target, 0);
+        let edge = Pos2::new(rect.right(), grab.y);
+        for tick in 0..8 {
+            frame(&mut c, edge, None, 0.05);
+            if tick == 0 { assert!(c.current < 0.4, "edge scroll jumped {} slots", c.current); }
+            let d = c.item_drag.as_ref().unwrap();
+            let x = |v: usize| {
+                let (tx, tz, _, _) = c.item_transform(v as f32, 480., 400., 480., &cfg, 1.);
+                grab.x + tx * PROJECTION_DIST / (PROJECTION_DIST - tz)
+            };
+            let nearest = (0..100).min_by(|&a, &b| (x(a)-edge.x).abs().total_cmp(&(x(b)-edge.x).abs())).unwrap();
+            assert!((x(d.drop_target)-edge.x).abs() <= (x(nearest)-edge.x).abs() + 10.);
+        }
+        // A last move and the release can arrive together.
+        let expected = c.current.round() as usize;
+        frame(&mut c, grab, Some(false), 0.016);
+        assert_eq!(c.item_drag.as_ref().unwrap().drop_target, expected);
+        frame(&mut c, grab, None, ITEM_COMMIT_SECS);
+        assert_eq!(c.sel, expected);
+        assert_eq!(indicators, 0, "the gap alone indicates the destination");
+    }
+
+    #[test]
     fn playing_cover_keeps_rounded_rim_and_grab_point_during_lift() {
         let ctx = egui::Context::default();
         let mut row = AlbumRow::new();
@@ -5390,7 +5737,7 @@ mod tests {
                 screen_rect: Some(rect), events, ..Default::default()
             }, |ui| {
                 if !first {
-                    c.update_item_drag(&ctx, rect, &mut row, None, Mode::Carousel, &cfg,
+                    c.update_item_drag(&ctx, rect, &[0], &mut row, None, Mode::Carousel, &cfg,
                         0.016, true, true, 1.);
                 }
                 c.paint_carousel(ui, rect, rect, &[0], &mut row, Some(0), None, &cfg, 1., 1.);
@@ -5457,7 +5804,7 @@ mod tests {
         frame(&mut c, false);
         c.item_drag = Some(ItemDrag {
             covers: Vec::new(), index: 0, indices: vec![0], grab: Vec2::ZERO, center: area.center(),
-            drop_target: 1, swap: HashMap::new(), glue: 1., lift: 1., commit: None,
+            drop_target: 1, swap: HashMap::new(), slides: HashMap::new(), edge_speed: 0., glue: 1., lift: 1., commit: None,
         });
         assert!(!frame(&mut c, true));
         assert!(c.item_drag.is_none() && c.cancel.suppress_click());

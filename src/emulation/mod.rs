@@ -1589,7 +1589,16 @@ impl EmuView {
             })
             .collect();
         Self {
-            row: album_row::AlbumRow::new(),
+            row: {
+                // The section strip speaks the ROM carousel's space menu
+                // (Add Roms / Scan Folder / Clear Section / Clear Section
+                // Cache): right-clicking a section tile opens that
+                // section, then the entries act on it exactly like
+                // right-clicking the opened section's empty space.
+                let mut row = album_row::AlbumRow::new();
+                row.rom_menu = true;
+                row
+            },
             sections,
             list_open: true,
             game_albums: false,
@@ -2326,7 +2335,7 @@ impl EmuView {
             // gate is RetroArch's: the built-in start-up needs none).
             let sega_saturn = md && self.loaded_key.as_deref() == Some(SATURN_SECTION);
             let sat_bios = cfg.saturn_real_bios;
-            let gc_bios = cfg.gcn_real_bios;
+            let gc_bios = cfg.gcn_real_bios.then_some(cfg.gcn_ipl_region);
             let pinned = self
                 .loaded_key
                 .as_deref()
@@ -2345,12 +2354,13 @@ impl EmuView {
                 .map(|cs| cs.wgpu_parts().0.clone());
             let layout_3ds = cfg.three_ds_layout;
             let model2_filter = self.render.model2_filter;
+            let model3_upscale = self.render.model3_upscale;
             let (tx, rx) = mpsc::channel();
             let g = game.to_path_buf();
             std::thread::spawn(move || {
                 let s = if dos {
                     dos::Session::start(&g).map(Session::Dos)
-                } else if arcade && let Some(result) = cps::Session::try_modelx(&g, model2_filter) {
+                } else if arcade && let Some(result) = cps::Session::try_modelx(&g, model2_filter, model3_upscale) {
                     result.map(Session::Cps)
                 } else if arcade {
                     use aruanarcade::ArcadeSet;
@@ -2761,6 +2771,7 @@ pub fn view(
                 // stays 1x (the hw path can't present otherwise).
                 if let Session::Ps2(ps) = &s {
                     ps.set_upscale(emu.render.ps2_upscale);
+                    ps.set_filters(emu.render.ps2_smooth_textures, emu.render.ps2_aa);
                 }
                 if let Session::Psx(px) = &s {
                     px.set_hw_scale(
@@ -3355,6 +3366,21 @@ pub fn view(
             }
             if arcade_section {
                 if let Some(Session::Cps(game)) = emu.session.as_ref()
+                    && let Some(scale) = game.model3_scale.as_ref()
+                {
+                    ui.menu_button("Internal Resolution", |ui| {
+                        let auto = format!("Auto ({}x)", scale.active.load(Ordering::Relaxed));
+                        for (value, label) in dc_upscale_choices(&auto) {
+                            if ui.selectable_label(scale.request.load(Ordering::Relaxed) == value, label).clicked() {
+                                emu.render.model3_upscale = value;
+                                scale.request.store(value, Ordering::Relaxed);
+                                emu.render_dirty = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                if let Some(Session::Cps(game)) = emu.session.as_ref()
                     && let Some(filter) = game.modelx_filter.as_ref()
                 {
                     ui.menu_button("Model 2 Texture Filter", |ui| {
@@ -3383,9 +3409,19 @@ pub fn view(
                 });
             }
             if let Some(Session::Ps2(ps)) = emu.session.as_ref() {
+                ui.add_enabled_ui(ps.gpu_active(), |ui| {
+                    let textures = ui.checkbox(&mut emu.render.ps2_smooth_textures, "Smooth 3D Textures")
+                        .on_hover_text("Use bilinear filtering on magnified 3D textures at 2x and above.");
+                    let aa = ui.checkbox(&mut emu.render.ps2_aa, "Anti-aliasing")
+                        .on_hover_text("Smooth high-contrast edges in the final picture.");
+                    if textures.changed() || aa.changed() {
+                        ps.set_filters(emu.render.ps2_smooth_textures, emu.render.ps2_aa);
+                        emu.render_dirty = true;
+                    }
+                });
                 ui.menu_button("Internal Resolution", |ui| {
                     let auto = format!("Auto (now {}x)", ps.active_upscale());
-                    for (scale, label) in dc_upscale_choices(&auto) {
+                    for (scale, label) in ps2_upscale_choices(&auto) {
                         if ui.add_enabled(scale <= 1 || ps.gpu_active(),
                             egui::Button::selectable(emu.render.ps2_upscale == scale, label)).clicked()
                         {
@@ -4404,26 +4440,7 @@ pub fn view(
             );
             ui.set_clip_rect(previous);
             painter.hline(content.x_range(), menu_top, crate::shelf_separator(s, alpha * list_t));
-            match action {
-                // Like the music album row: a single click only selects
-                // the tile — opening a section requires a double-click.
-                // The payload is the tile's `emu:` dir — resolved back
-                // to a position here (the row may render a filtered
-                // subset, so indices don't survive the round trip).
-                album_row::Action::Opened(dir) => {
-                    if let Some(i) = emu
-                        .sections
-                        .iter()
-                        .position(|s| s.dir.to_string_lossy() == dir)
-                    {
-                        // Load the section's persisted games into the card
-                        // view on first activation — the key travels on the
-                        // tile's `emu:` dir so reordering can't miskey it.
-                        emu.activate_section(i, cfg);
-                    }
-                }
-                _ => {}
-            }
+            apply_strip_action(emu, cfg, action);
             // A landed section reorder persists (Lacrima's AlbumOrder) —
             // the strip restores this order next launch. The loaded-
             // section marker follows its key across the permutation so
@@ -7007,8 +7024,12 @@ fn draw_session(
         }
         if let Some((kind, progress)) = session.cps().and_then(|cs| cs.modelx.as_ref()) {
             let frame = progress.load(Ordering::Relaxed);
-            if frame != u32::MAX && !session.is_paused() {
-                let message = if frame < 360 {
+            // While the worker still reads the set, the preparation card speaks.
+            let loading = session.cps().is_some_and(|c| c.preparing().is_some());
+            if frame != u32::MAX && !session.is_paused() && !loading {
+                let message = if frame == cps::MODEL3_FAULT {
+                    "Model 3 · CPU fault after unsupported device access · Esc to return".to_owned()
+                } else if frame < 360 {
                     format!("Starting {}…", kind.name())
                 } else {
                     format!("{} · Waiting for video · Experimental support · Esc to return", kind.name())
@@ -7522,6 +7543,31 @@ fn draw_items(
         // Confirmed deletes come back through `pending_delete` —
         // main.rs runs them through the shared dialog.
         carousel::Action::Delete(paths) => emu.pending_delete = Some(paths),
+        // Section-level entries — the same handler the section strip's
+        // context menu runs after its right-click opened the section.
+        other @ (carousel::Action::Clear
+        | carousel::Action::ClearCache
+        | carousel::Action::AddRoms
+        | carousel::Action::ScanFolder) => {
+            section_action(emu, cfg, other);
+        }
+        _ => {}
+    }
+}
+
+/// Add Roms / Scan Folder / Clear Section / Clear Section Cache — the
+/// section-level entries shared by the ROM carousel's space menu
+/// (`draw_items`) and the section strip's context menu. Both act on
+/// `emu.loaded_key`: the strip's right-click opens the pointed section
+/// first, so these behave exactly like opening the section and
+/// right-clicking its empty space.
+fn section_action(
+    emu: &mut EmuView,
+    cfg: &mut settings::Emulation,
+    action: carousel::Action,
+) {
+    let key = emu.loaded_key.clone().unwrap_or_default();
+    match action {
         carousel::Action::Clear => emu.clear_games(cfg),
         carousel::Action::ClearCache => emu.clear_section_cache(),
         carousel::Action::AddRoms => {
@@ -7559,6 +7605,45 @@ fn draw_items(
                 emu.scan_rx = Some(rx);
                 emu.notice = Some("Scanning folder…".into());
             }
+        }
+        _ => {}
+    }
+}
+
+/// Apply the section strip's action. The strip shares `AlbumRow` with
+/// the music album row, so `Opened` covers both a double-click and the
+/// right-click that opens a section for its context menu; the section
+/// menu entries then run the ROM carousel's own section-level handler,
+/// exactly like opening the section and right-clicking its empty space.
+fn apply_strip_action(emu: &mut EmuView, cfg: &mut settings::Emulation, action: album_row::Action) {
+    match action {
+        // Opening a section (double-click or right-click). The payload
+        // is the tile's `emu:` dir — resolved back to a position here
+        // (the row may render a filtered subset, so indices don't
+        // survive the round trip).
+        album_row::Action::Opened(dir) => {
+            if let Some(i) = emu
+                .sections
+                .iter()
+                .position(|s| s.dir.to_string_lossy() == dir)
+            {
+                // Load the section's persisted games into the card view
+                // on first activation — the key travels on the tile's
+                // `emu:` dir so reordering can't miskey it.
+                emu.activate_section(i, cfg);
+            }
+        }
+        album_row::Action::AddRoms => {
+            section_action(emu, cfg, carousel::Action::AddRoms);
+        }
+        album_row::Action::ScanFolder => {
+            section_action(emu, cfg, carousel::Action::ScanFolder);
+        }
+        album_row::Action::ClearSection => {
+            section_action(emu, cfg, carousel::Action::Clear);
+        }
+        album_row::Action::ClearSectionCache => {
+            section_action(emu, cfg, carousel::Action::ClearCache);
         }
         _ => {}
     }
@@ -8015,16 +8100,22 @@ pub fn settings_tab(
                     if ehandler == ARUANGCX_HANDLER {
                         let mut bui = cui.new_child(UiBuilder::new().max_rect(ebox).layout(Layout::left_to_right(Align::Center)));
                         bui.set_opacity(t);
-                        let options = [("Direct boot", false), ("Regional IPL when available (experimental)", true)];
-                        let label = options[usize::from(cfg.gcn_real_bios)].0;
+                        use crate::settings::GcnIpl;
+                        let current = cfg.gcn_real_bios.then_some(cfg.gcn_ipl_region);
+                        let label = current.map_or("Direct boot", GcnIpl::label);
                         settings_combo(&mut bui, ebox, s, "gcn-ipl-select", label, |ui| {
-                            for (name, enabled) in options {
-                                if ui.selectable_value(&mut cfg.gcn_real_bios, enabled, RichText::new(name).font(font14.clone())).changed() {
+                            let choices = [None, Some(GcnIpl::Auto)].into_iter()
+                                .chain(gcn::installed_ipls().map(Some));
+                            for choice in choices {
+                                let name = choice.map_or("Direct boot", GcnIpl::label);
+                                if ui.selectable_label(current == choice, RichText::new(name).font(font14.clone())).clicked() {
+                                    cfg.gcn_real_bios = choice.is_some();
+                                    if let Some(region) = choice { cfg.gcn_ipl_region = region; }
                                     emu.settings_dirty = true;
                                     ui.close();
                                 }
                             }
-                        }).on_hover_text("For disc startup, put your 2 MiB IPL.bin in USA, EUR or JAP inside the BIOS folder. Missing or unsupported firmware falls back to direct boot.");
+                        }).on_hover_text("Auto matches the disc region. Select an installed 2 MiB IPL.bin to override it. Experimental startup falls back to direct boot if the firmware cannot run.");
                     } else if mars_bios || dc_bios || sat_bios {
                         // The Dreamcast row shares its box: BIOS on the
                         // left, the system language on the right.
@@ -8315,14 +8406,18 @@ pub fn settings_tab(
                                 psx::bios_dir()
                             };
                             if let Some(dir) = dir {
-                                let _ = std::fs::create_dir_all(&dir);
-                                let _ = if cfg!(windows) {
-                                    std::process::Command::new("explorer").arg(&dir).spawn()
-                                } else if cfg!(target_os = "macos") {
-                                    std::process::Command::new("open").arg(&dir).spawn()
-                                } else {
-                                    std::process::Command::new("xdg-open").arg(&dir).spawn()
-                                };
+                                let manager = if cfg!(windows) { "explorer.exe" }
+                                    else if cfg!(target_os = "macos") { "open" }
+                                    else { "xdg-open" };
+                                // Use the native absolute path for Explorer, including
+                                // handlers whose data directories contain forward slashes.
+                                let opened = std::path::absolute(&dir).and_then(|path| {
+                                    std::fs::create_dir_all(&path)?;
+                                    std::process::Command::new(manager).arg(path).spawn()
+                                });
+                                if let Err(e) = opened {
+                                    emu.notice = Some(format!("Could not open {} ({e})", dir.display()));
+                                }
                             }
                         }
                         bx -= 12.0 * s;
@@ -8960,6 +9055,13 @@ pub(crate) struct PanelRows {
 /// Auto, then 1x-4x.
 fn dc_upscale_choices(auto_label: &str) -> [(u8, &str); 5] {
     [(0, auto_label), (1, "1x — Native"), (2, "2x"), (3, "3x"), (4, "4x")]
+}
+
+fn ps2_upscale_choices(auto_label: &str) -> [(u8, &str); 9] {
+    [
+        (0, auto_label), (1, "1x — Native"), (2, "2x"), (3, "3x"), (4, "4x"),
+        (5, "5x"), (6, "6x"), (7, "7x"), (8, "8x"),
+    ]
 }
 
 fn render_panel_rows(
@@ -10258,6 +10360,55 @@ mod tests {
         assert_eq!(run(vec![btn(false)]), (true, false));
     }
 
+    /// Regression: right-clicking an emulation section tile shows the
+    /// section context menu and acts on the section it opened. The strip
+    /// wires `rom_menu` (section entries instead of the audio album menu)
+    /// and `apply_strip_action` runs the same section-level handler as the
+    /// ROM carousel's space menu, against the section the right-click
+    /// opened — exactly like opening the section and right-clicking its
+    /// empty space.
+    #[test]
+    fn section_strip_menu_opens_and_acts_on_the_pointed_section() {
+        let mut cfg = settings::Emulation::default();
+        cfg.games.insert(DOS_SECTION.into(), vec![]);
+        cfg.games.insert(GBA_SECTION.into(), vec!["d:/roms/advance.gba".into()]);
+        let mut emu = EmuView::new();
+        assert!(
+            emu.row.rom_menu,
+            "the section strip must show the section menu, not the audio album menu"
+        );
+        emu.seed_games(&cfg);
+        // Another section is loaded, as if the user had just opened it.
+        let gba = emu
+            .sections
+            .iter()
+            .position(|s| section_key(s) == GBA_SECTION)
+            .unwrap();
+        emu.active = Some(gba);
+        emu.loaded_key = Some(GBA_SECTION.into());
+        emu.items = vec![PathBuf::from("d:/roms/advance.gba")];
+        // Right-clicking the DOS tile (the strip emits `Opened`) opens
+        // that section like a double-click does.
+        apply_strip_action(&mut emu, &mut cfg, album_row::Action::Opened("emu:DOS".into()));
+        assert_eq!(emu.loaded_key.as_deref(), Some(DOS_SECTION));
+        let active = emu.active.expect("a section is active");
+        assert_eq!(section_key(&emu.sections[active]), DOS_SECTION);
+        // "Clear Section" from the same menu acts on the opened section,
+        // not on whichever section was loaded before.
+        emu.items = vec![PathBuf::from("d:/roms/DOOM.EXE")];
+        apply_strip_action(&mut emu, &mut cfg, album_row::Action::ClearSection);
+        assert!(
+            emu.items.is_empty(),
+            "Clear Section must empty the opened section's list"
+        );
+        assert!(cfg.games.get(DOS_SECTION).is_some_and(Vec::is_empty));
+        assert_eq!(
+            cfg.games.get(GBA_SECTION).map(Vec::len),
+            Some(1),
+            "the previously loaded section is untouched"
+        );
+    }
+
     /// GBA defaults to AruanNEX too (the section picks the GBA core, which
     /// needs no BIOS dump); unpinned, a file it refuses falls back to
     /// RetroArch.
@@ -10494,6 +10645,14 @@ mod tests {
 
     /// The Rendering panel's Internal Resolution row offers Auto and 1x-4x
     /// (the same values the capture menu writes into `dc_upscale`).
+    #[test]
+    fn ps2_upscale_choices_cover_auto_through_eight() {
+        let c = ps2_upscale_choices("Auto (now 3x)");
+        assert_eq!(c[0], (0, "Auto (now 3x)"));
+        assert_eq!(c.map(|(k, _)| k), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(c[8].1, "8x");
+    }
+
     #[test]
     fn dc_upscale_choices_cover_auto_and_fixed_scales() {
         let c = dc_upscale_choices("Auto");

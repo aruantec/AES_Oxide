@@ -5577,7 +5577,14 @@ impl AesRustApp {
                             );
                         }
                     }
-                    album_row::Action::Selected(_) | album_row::Action::None => {}
+                    // Section-strip-only payloads — the music row never
+                    // raises them (rom_menu is off there).
+                    album_row::Action::Selected(_)
+                    | album_row::Action::None
+                    | album_row::Action::AddRoms
+                    | album_row::Action::ScanFolder
+                    | album_row::Action::ClearSection
+                    | album_row::Action::ClearSectionCache => {}
                 }
                 // Track-end detection, the resolve handoff and the
                 // start itself live in `tick_playback` (App::logic) —

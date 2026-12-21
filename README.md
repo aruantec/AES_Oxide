@@ -13,6 +13,15 @@ AES Oxide brings console games, arcade games and music into one desktop library.
 system, launch a game from its box art and pick up where you left off with a save state.
 Switch to the music player to play an album or watch a visualizer react to the sound.
 
+## Licensing
+
+The AES Oxide frontend uses the [MIT License](LICENSE). The embedded
+emulator cores have their own licenses. For builds that include
+[PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)
+cores, commercial use of those cores requires separate permission unless
+the license permits that use. See the [distribution notices](THIRD_PARTY_NOTICES.md)
+and the core revisions in [Cargo.lock](Cargo.lock) for the applicable terms.
+
 ## Supported systems
 
 The following Rust cores run inside AES.

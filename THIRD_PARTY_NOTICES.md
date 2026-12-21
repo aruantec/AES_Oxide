@@ -1,5 +1,48 @@
 # Third-party notices
 
+## AES Oxide and embedded cores
+
+The AES Oxide frontend is licensed under MIT. Each embedded core keeps
+the license of the revision used to build the application.
+
+AruanPS2, AruanGCX, AruanPSX, AruanPSP, AruanNEX, AruanBX, AruanDOS,
+AruanCPSX, AruanGEN, AruanModelX and AruanArcade are maintained by aruantec.
+For revisions licensed under PolyForm Noncommercial 1.0.0, the terms are
+available at <https://polyformproject.org/licenses/noncommercial/1.0.0>.
+These terms apply to the original core code. Earlier releases and
+third-party components retain their own terms.
+
+Copyright (c) 2026 aruantec
+
+### MIT terms for the frontend and MIT-licensed core revisions
+
+The following terms apply to the AES Oxide frontend and to earlier core
+revisions released under MIT by aruantec.
+
+MIT License
+
+Copyright (c) 2026 Joel Fung
+
+Copyright (c) 2026 aruantec (MIT-licensed core revisions)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ## CPS-2 program encryption constants (`src/cps2crypt.rs`)
 
 The substitution boxes and bit-selection tables of the CPS-2 program
@@ -36,7 +79,8 @@ POSSIBILITY OF SUCH DAMAGE.
 ## Sega 315-5881 chip tables (BSD-3-Clause)
 
 The substitution values, wiring permutations and key schedule constants in
-`src/dc/m2_tables.rs` are derived from MAME's chip data at
+`src/dc/m2_tables.rs` (AruanGEN) and `model3/src/security_tables.rs`
+(AruanModelX, the same data) are derived from MAME's chip data at
 https://github.com/mamedev/mame/blob/master/src/mame/sega/315-5881_crypt.cpp
 The Rust engine is an independent implementation.
 
@@ -100,6 +144,9 @@ POSSIBILITY OF SUCH DAMAGE.
 
 ## AruanPSP audio and video decoders
 
+The system video backend uses Windows Media Foundation or system GStreamer
+plugins on Linux. It bundles no AVC decoder. Movie sound uses libatrac.
+
 ```text
 AruanPSP audio and video decoder notices
 
@@ -128,6 +175,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+```
+
+### Legacy PSP builds only
+
+The following notices apply to builds that still link the earlier Git revision of AruanPSP with its bundled AVC codec.
+
+```text
 OpenH264
 https://github.com/cisco/openh264
 

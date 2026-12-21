@@ -400,12 +400,13 @@ mod tests {
             let logo = TitleLogo::new(false);
             let run = |events: Vec<Event>| {
                 let mut drag = false;
-                let output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                     let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 70.));
                     let parent = ui.interact(bar, ui.scope_id().with("title_bar"), Sense::click_and_drag());
                     drag = parent.drag_started_by(PointerButton::Primary);
                     logo.site_link(ui, bar, 1., back, compact, TitleColors::default());
                 });
+                output.textures_delta.clear();
                 let urls: Vec<_> = output.platform_output.commands.iter().filter_map(|c| match c {
                     egui::OutputCommand::OpenUrl(url) => Some(url.url.as_str()),
                     _ => None,
@@ -540,7 +541,7 @@ mod tests {
                     events: vec![egui::Event::PointerMoved(Pos2::new(if compact { 450. } else { 40. }, 35.))],
                     ..Default::default()
                 };
-                let out = ctx.run_ui(input, |ui| {
+                let mut out = ctx.run_ui(input, |ui| {
                     let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 70.));
                     let colors = TitleColors::default();
                     logo.site_link(ui, rect, 1., 0., compact, colors);
@@ -550,6 +551,7 @@ mod tests {
                         logo.oxide(ui.painter(), rect, 1., 0., animate, colors);
                     }
                 });
+                out.textures_delta.clear();
                 let hover = out.platform_output.cursor_icon == egui::CursorIcon::PointingHand;
                 let texts = out.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Text(_))).count();
                 (hover, texts)

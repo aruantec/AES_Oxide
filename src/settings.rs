@@ -453,6 +453,18 @@ impl Default for Audio {
     }
 }
 
+/// Optional GameCube IPL preference when firmware startup is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum GcnIpl {
+    Usa,
+    Eur,
+    Jap,
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
 /// Emulation tab settings (Lacrima's SettingsOverlay Emulation tab).
 /// The per-console handler configuration is view-model state in the
 /// prototype — only the plain options persist here.
@@ -528,6 +540,7 @@ pub struct Emulation {
     pub saturn_real_bios: bool,
     /// Attempt the disc region's optional GameCube startup ROM.
     pub gcn_real_bios: bool,
+    pub gcn_ipl_region: GcnIpl,
     /// The Dreamcast's system language (what games read from the
     /// console's settings): 0 = Default (English with the built-in
     /// start-up, the BIOS's own setting with the real BIOS), 1-6 =
@@ -769,12 +782,18 @@ pub struct RenderOpts {
     pub arcade_smooth: bool,
     /// Model 2 polygon sampling. 0 nearest, 1 bilinear, 2 bilinear with four samples.
     pub model2_filter: u8,
+    /// Model 3 internal resolution. 0 adapts to frame time, 1..=4 are fixed.
+    pub model3_upscale: u8,
     /// Saturn internal resolution (embedded AruanGEN, GPU renderer): 0 =
     /// Auto (the default), 1..=4 fixed (the Rendering panel and the Saturn
     /// "Internal Resolution" context menu).
     pub saturn_upscale: u8,
-    /// PS2 GS scale, 0 for automatic or 1 through 4 for fixed.
+    /// PS2 GS scale, 0 for automatic or 1 through 8 for fixed.
     pub ps2_upscale: u8,
+    /// Optional smoothing of uploaded 3D textures at higher internal scales.
+    pub ps2_smooth_textures: bool,
+    /// Contrast-sensitive smoothing on the final PS2 picture.
+    pub ps2_aa: bool,
     /// PSP GPU resolution, 0 for automatic or 1 through 4 for fixed.
     pub psp_upscale: u8,
     /// Bilinear filtering for PSP sprites and pretransformed 2D textures.
@@ -828,8 +847,11 @@ impl Default for RenderOpts {
             dc_smooth: false,
             arcade_smooth: false,
             model2_filter: 2,
+            model3_upscale: 0,
             saturn_upscale: 0,
             ps2_upscale: 0,
+            ps2_smooth_textures: false,
+            ps2_aa: false,
             psp_upscale: 0,
             psp_smooth_2d: false,
             gcn_upscale: 0,
@@ -877,6 +899,7 @@ impl Default for Emulation {
             dc_real_bios: false,
             saturn_real_bios: false,
             gcn_real_bios: true,
+            gcn_ipl_region: GcnIpl::Auto,
             dc_language: 0,
             ps2_language: 0,
             selected_snes_core: String::new(),
@@ -1200,6 +1223,20 @@ mod tests {
     }
 
     #[test]
+    fn gamecube_boot_preference_keeps_legacy_direct_boot() {
+        let mut e: Emulation = serde_json::from_str(r#"{"GcnRealBios":false}"#).unwrap();
+        assert!(!e.gcn_real_bios);
+        assert_eq!(e.gcn_ipl_region, GcnIpl::Auto);
+        e.gcn_real_bios = true;
+        for region in [GcnIpl::Usa, GcnIpl::Eur, GcnIpl::Jap, GcnIpl::Auto] {
+            e.gcn_ipl_region = region;
+            let stored: Emulation = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+            assert!(stored.gcn_real_bios);
+            assert_eq!(stored.gcn_ipl_region, region);
+        }
+    }
+
+    #[test]
     fn saturn_upscale_defaults_to_auto() {
         assert_eq!(RenderOpts::default().saturn_upscale, 0);
         let old: RenderOpts = serde_json::from_str(r#"{"DcUpscale": 3}"#).unwrap();
@@ -1213,8 +1250,19 @@ mod tests {
         assert!(e.gcn_real_bios);
     }
 
-    /// Dreamcast internal resolution: Auto by default and for files
-    /// written before the option existed; persisted on its own key.
+    #[test]
+    fn ps2_filters_persist_independently_of_scale() {
+        let mut opts: RenderOpts = serde_json::from_str("{}").unwrap();
+        assert!(!opts.ps2_aa && !opts.ps2_smooth_textures);
+        for (aa, smooth) in [(true, false), (false, true), (true, true)] {
+            opts.ps2_aa = aa;
+            opts.ps2_smooth_textures = smooth;
+            let saved = serde_json::to_string(&opts).unwrap();
+            let read: RenderOpts = serde_json::from_str(&saved).unwrap();
+            assert_eq!((read.ps2_aa, read.ps2_smooth_textures, read.ps2_upscale), (aa, smooth, 0));
+        }
+    }
+
     #[test]
     fn saturn_filter_is_independent_and_persists() {
         let mut r: RenderOpts = serde_json::from_str("{}").unwrap();

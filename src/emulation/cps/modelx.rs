@@ -19,19 +19,19 @@ fn motorcycle(program: [&str; 2]) -> bool {
 }
 
 impl Session {
-    pub(in crate::emulation) fn try_modelx(path: &Path, mode: u8) -> Option<Result<Self, String>> {
+    pub(in crate::emulation) fn try_modelx(path: &Path, mode: u8, scale: u8) -> Option<Result<Self, String>> {
         if !path.extension()?.eq_ignore_ascii_case("zip") {
             return None;
         }
         let mut set = Set::open(path).ok()?;
         let kind = set.board?;
         Some(
-            Self::launch_model(path, &mut set, kind, mode)
+            Self::launch_model(path, &mut set, kind, mode, scale)
                 .map_err(|e| format!("AruanModelX · {} — {e}", kind.name())),
         )
     }
 
-    fn launch_model(path: &Path, set: &mut Set, kind: Board, mode: u8) -> Result<Self, String> {
+    fn launch_model(path: &Path, set: &mut Set, kind: Board, mode: u8, scale: u8) -> Result<Self, String> {
         let rev = 0; // The loader orders the parent set first.
         match kind {
             Board::Model1 => {
@@ -52,32 +52,55 @@ impl Session {
                 Ok(session)
             }
             Board::Model3 => {
-                let roms = model3::roms(set, rev, true)?;
-                let mut id = crc32fast::Hasher::new();
-                for data in roms
-                    .program
-                    .iter()
-                    .chain(roms.extra.iter().map(|(_, data)| data))
-                {
-                    id.update(&(data.len() as u32).to_le_bytes());
-                    id.update(data);
+                // Cheap check now, so a set without a program still fails
+                // at launch; the large read happens in the worker.
+                if set.programs().get(rev).is_none() {
+                    return Err("Missing program revision".into());
                 }
-                let mut main = model3::Model3::new(roms)?;
-                main.set_tracing(false);
-                let id = id.finalize();
-                let storage = CabinetStorage::open(&mut main, id);
-                let board = Third {
-                    main,
-                    id,
-                    storage,
-                    stereo: Vec::new(),
-                };
-                Self::model_worker(path, kind, board)
+                Self::model3_worker(path, rev, scale)
             }
         }
     }
 
-    fn model_worker<B: NativeBoard + Send + 'static>(
+    /// Model 3 sets hold up to ~170 MB of ROMs. Open the game screen at once
+    /// and read the set and build the board in the worker, under the
+    /// preparation card, instead of before the session exists.
+    fn model3_worker(path: &Path, rev: usize, scale: u8) -> Result<Self, String> {
+        let kind = Board::Model3;
+        let resolution = Arc::new(Resolution {
+            request: AtomicU8::new(scale.min(model3::Model3::MAX_SCALE)),
+            active: AtomicU8::new(1),
+        });
+        let waiting = Arc::new(AtomicU32::new(0));
+        let (game, res, wait) = (path.to_path_buf(), resolution.clone(), waiting.clone());
+        let mut session = Self::start_worker(path, true, move |w| {
+            let board = match load_third(&game, rev, res, &w) {
+                Ok(Some(board)) => board,
+                Ok(None) => return,
+                Err(e) => {
+                    w.set_preparing(None, PREPARING_THIRD);
+                    w.status.lock().unwrap_or_else(|e| e.into_inner()).status =
+                        crate::emulation::xenia::Status::Failed(format!("AruanModelX · {} — {e}", kind.name()));
+                    return;
+                }
+            };
+            let runner = Boot {
+                kind,
+                waiting: wait,
+                #[cfg(test)]
+                probe: checks::Capture::new(&game),
+                board,
+            };
+            run_native_panel(runner, w, unpack, |g| g.board.dimensions())
+        })?;
+        session.modelx = Some((kind, waiting));
+        if model3::Model3::MAX_SCALE > 1 {
+            session.model3_scale = Some(resolution);
+        }
+        Ok(session)
+    }
+
+    fn model_worker<B: ModelVideo + Send + 'static>(
         path: &Path,
         kind: Board,
         board: B,
@@ -91,10 +114,51 @@ impl Session {
             board,
         };
         let mut session =
-            Self::start_worker(path, true, move |w| run_native_panel(runner, w, unpack))?;
+            Self::start_worker(path, true, move |w| run_native_panel(runner, w, unpack, |g| g.board.dimensions()))?;
         session.modelx = Some((kind, waiting));
         Ok(session)
     }
+}
+
+/// Preparation card text while the Model 3 worker reads the set.
+pub(in crate::emulation) const PREPARING_ROMS: &str = "Reading the Model 3 ROMs";
+/// Preparation card text while the Model 3 board is built.
+pub(in crate::emulation) const PREPARING_THIRD: &str = "Building the Model 3 board";
+
+/// Read a Model 3 set and build its board, publishing the stage on the
+/// preparation card. `Ok(None)` when the session was closed meanwhile.
+fn load_third(path: &Path, rev: usize, resolution: Arc<Resolution>, w: &super::Worker) -> Result<Option<Third>, String> {
+    let stopped = || w.stop.load(Ordering::Relaxed);
+    w.set_preparing(Some(0.05), PREPARING_ROMS);
+    let mut set = Set::open(path)?;
+    let roms = model3::roms(&mut set, rev, true)?;
+    if stopped() {
+        w.set_preparing(None, PREPARING_ROMS);
+        return Ok(None);
+    }
+    w.set_preparing(Some(0.6), PREPARING_THIRD);
+    let mut id = crc32fast::Hasher::new();
+    for data in roms.program.iter().chain(roms.extra.iter().map(|(_, data)| data)) {
+        id.update(&(data.len() as u32).to_le_bytes());
+        id.update(data);
+    }
+    let id = id.finalize();
+    w.set_preparing(Some(0.75), PREPARING_THIRD);
+    let mut main = model3::Model3::new(roms)?;
+    main.set_tracing(false);
+    let storage = CabinetStorage::open(&mut main, id);
+    w.set_preparing(None, PREPARING_THIRD);
+    if stopped() {
+        return Ok(None);
+    }
+    Ok(Some(Third {
+        resolution,
+        timing: FrameTiming::default(),
+        main,
+        id,
+        storage,
+        stereo: Vec::new(),
+    }))
 }
 
 /// Surface the current board while reset runs. A uniform raster alone
@@ -106,7 +170,21 @@ struct Boot<B> {
     #[cfg(test)]
     probe: Option<checks::Capture>,
 }
-impl<B: NativeBoard> NativeBoard for Boot<B> {
+trait ModelVideo: NativeBoard {
+    fn dimensions(&self) -> (usize, usize) { Self::SIZE }
+    fn fault(&self) -> bool { false }
+}
+impl ModelVideo for First {}
+impl ModelVideo for Cabinet {}
+impl ModelVideo for Third {
+    fn dimensions(&self) -> (usize, usize) {
+        let (_, width, height) = self.main.framebuffer();
+        (width, height)
+    }
+    fn fault(&self) -> bool { self.main.expansion_fault() }
+}
+
+impl<B: ModelVideo> NativeBoard for Boot<B> {
     const SIZE: (usize, usize) = B::SIZE;
     const AUDIO_HZ: u32 = B::AUDIO_HZ;
     const REFRESH_HZ: f64 = B::REFRESH_HZ;
@@ -114,12 +192,15 @@ impl<B: NativeBoard> NativeBoard for Boot<B> {
         self.board.framebuffer()
     }
     fn run_frame(&mut self, bits: u16, axis: u8) -> Result<&[(i16, i16)], String> {
-        if self.waiting.load(Ordering::Relaxed) != u32::MAX {
+        if self.board.fault() {
+            self.waiting.store(super::MODEL3_FAULT, Ordering::Relaxed);
+        } else if self.waiting.load(Ordering::Relaxed) != u32::MAX {
             let frame = self.board.framebuffer();
             if frame.iter().any(|&pixel| pixel != frame[0]) {
                 self.waiting.store(u32::MAX, Ordering::Relaxed);
             } else {
-                self.waiting.fetch_add(1, Ordering::Relaxed);
+                self.waiting.try_update(Ordering::Relaxed, Ordering::Relaxed,
+                    |v| Some(if v == super::MODEL3_FAULT { 0 } else { v + 1 })).ok();
             }
         }
         #[cfg(test)]
@@ -269,7 +350,58 @@ impl CabinetStorage {
     }
 }
 
+// Pinned releases predating live resolution changes expose only native video.
+// Rust prefers inherent methods when building against the newer core.
+#[allow(dead_code)]
+trait NativeOnly {
+    const MAX_SCALE: u8 = 1;
+    fn set_resolution_scale(&mut self, _: u8) {}
+    fn expansion_fault(&self) -> bool { false }
+}
+impl NativeOnly for model3::Model3 {}
+
+pub(in crate::emulation) struct Resolution {
+    pub(in crate::emulation) request: AtomicU8,
+    pub(in crate::emulation) active: AtomicU8,
+}
+
+#[derive(Default)]
+struct FrameTiming {
+    samples: u32,
+    micros: u64,
+    cooldown: u32,
+}
+
+impl FrameTiming {
+    fn next(&mut self, active: u8, request: u8) -> u8 {
+        if request != 0 {
+            *self = Self::default();
+            return request;
+        }
+        // Leave time for the host to upload and present. React quickly to
+        // overload, but require sustained headroom after a downshift.
+        self.cooldown = self.cooldown.saturating_sub(1);
+        let next = if self.samples >= 12 && self.micros > 15_000 * u64::from(self.samples) {
+            self.cooldown = 240;
+            active.saturating_sub(1).max(1)
+        } else if self.samples >= 120 {
+            if self.cooldown == 0 && self.micros < 9_000 * u64::from(self.samples) {
+                (active + 1).min(model3::Model3::MAX_SCALE)
+            } else {
+                active
+            }
+        } else {
+            return active;
+        };
+        self.samples = 0;
+        self.micros = 0;
+        next
+    }
+}
+
 struct Third {
+    resolution: Arc<Resolution>,
+    timing: FrameTiming,
     main: model3::Model3,
     id: u32,
     storage: Option<CabinetStorage>,
@@ -293,6 +425,14 @@ impl NativeBoard for Third {
         self.main.framebuffer().0
     }
     fn run_frame(&mut self, bits: u16, axis: u8) -> Result<&[(i16, i16)], String> {
+        let request = self.resolution.request.load(Ordering::Relaxed);
+        let active = self.resolution.active.load(Ordering::Relaxed);
+        let scale = self.timing.next(active, request);
+        if scale != active {
+            self.main.set_resolution_scale(scale);
+            self.resolution.active.store(scale, Ordering::Relaxed);
+        }
+        let start = std::time::Instant::now();
         self.main.set_inputs(
             0,
             model3::Inputs {
@@ -310,6 +450,8 @@ impl NativeBoard for Third {
             },
         );
         self.main.run_frame()?;
+        self.timing.samples += 1;
+        self.timing.micros += start.elapsed().as_micros() as u64;
         self.stereo.clear();
         self.stereo
             .extend(self.main.take_audio().chunks_exact(2).map(|p| (p[0], p[1])));
@@ -499,6 +641,17 @@ fn parts(bytes: &[u8]) -> Result<(&[u8], &[u8]), String> {
 mod checks;
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_resolution_backs_off_and_respects_fixed_selection() {
+        let mut t = super::FrameTiming { samples: 12, micros: 240_000, cooldown: 0 };
+        assert_eq!(t.next(3, 0), 2);
+        t.samples = 120;
+        t.micros = 600_000;
+        assert_eq!(t.next(2, 0), 2);
+        assert_eq!(t.next(2, 4), 4);
+        assert_eq!(t.cooldown, 0);
+    }
+
     use super::*;
     #[test]
     #[ignore = "requires MODELX_ROM and MODELX_DUMP from an embedded F9 capture"]
@@ -585,7 +738,7 @@ mod tests {
                 {
                     continue;
                 }
-                let session = Session::try_modelx(&p, 1)
+                let session = Session::try_modelx(&p, 1, 1)
                     .unwrap_or_else(|| panic!("Unhandled {}", p.display()))
                     .unwrap();
                 assert_eq!(session.modelx.as_ref().unwrap().0, board);
@@ -607,6 +760,41 @@ mod tests {
             }
             assert!(count > 0);
         }
+    }
+    #[test]
+    #[ignore = "requires the local Model 3 ZIP collection"]
+    fn model3_opens_the_game_screen_before_reading_the_set() {
+        let root = std::path::PathBuf::from(std::env::var_os("MODELX_ROOT").unwrap()).join("Model3");
+        let p = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")))
+            .unwrap();
+        let start = std::time::Instant::now();
+        let session = Session::try_modelx(&p, 1, 1).unwrap().unwrap();
+        // The session (and so the game screen) exists before the ROMs are read.
+        let returned = start.elapsed();
+        let mut labels = Vec::new();
+        loop {
+            if session.preparing().is_some() && labels.last() != Some(&session.preparing_label()) {
+                labels.push(session.preparing_label());
+            }
+            if session.frames().lock().unwrap().seq >= 1 {
+                break;
+            }
+            if let crate::emulation::xenia::Status::Failed(e) = session.status() {
+                panic!("{} {e}", p.display());
+            }
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let first_frame = start.elapsed();
+        session.stop();
+        println!("{:?}: session after {returned:?}, first frame after {first_frame:?}, card {labels:?}", p.file_name().unwrap());
+        assert!(returned < first_frame / 2, "launch waited for the set: {returned:?} of {first_frame:?}");
+        assert_eq!(labels.first(), Some(&PREPARING_ROMS), "no preparation card while reading");
+        assert!(session.preparing().is_none());
     }
     #[test]
     fn only_verified_program_pair_selects_motorcycle_wiring() {

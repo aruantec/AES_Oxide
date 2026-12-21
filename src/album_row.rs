@@ -102,6 +102,19 @@ pub enum Action {
     Rename(String, String),
     AddFolder,
     Rescan,
+    /// Emulation section strip ("Add Roms"): the ROM carousel's space
+    /// menu entry — file picker → `EmuView::add_games` on the section
+    /// the right-click opened.
+    AddRoms,
+    /// Emulation section strip ("Scan Folder"): recursive ROM scan, same
+    /// as the ROM carousel's space menu.
+    ScanFolder,
+    /// Emulation section strip ("Clear Section"): empty the loaded
+    /// section's game list (files untouched).
+    ClearSection,
+    /// Emulation section strip ("Clear Section Cache"): delete the
+    /// section's title/cover sidecars and re-resolve.
+    ClearSectionCache,
 }
 
 enum CoverTex {
@@ -342,6 +355,13 @@ pub struct AlbumRow {
     /// (or worse, the real list at shown-space indices).
     pub filtered: bool,
     pub read_only: bool,
+    /// Emulation section strip mode: the context menu is the ROM
+    /// carousel's space menu (Add Roms / Scan Folder / Clear Section /
+    /// Clear Section Cache) instead of the audio album menu, and
+    /// right-clicking a tile opens that section first — so the entries
+    /// act on it exactly like opening the section and right-clicking
+    /// its empty space.
+    pub rom_menu: bool,
     /// Settings toggle: tiles keep their bottom title bar painted.
     /// Off hides the bar + count badge behind a per-tile hover
     /// reveal (see `title_fade`) so the strip shows bare covers.
@@ -459,6 +479,7 @@ impl AlbumRow {
             last_dirs: Vec::new(),
             filtered: false,
             read_only: false,
+            rom_menu: false,
             show_titles: true,
             title_fade: HashMap::new(),
             focus_flash: 0.0,
@@ -1439,9 +1460,19 @@ impl AlbumRow {
                 if !self.sel_dirs.contains(&dir) {
                     self.sel_dirs.clear();
                     self.sel_dirs.insert(dir.clone());
-                    self.sel_anchor = dir;
+                    self.sel_anchor = dir.clone();
                     self.selected = i as i32;
                     self.sel_touched = true;
+                }
+                // The emulation section strip treats a right-click like
+                // opening the section: the section context menu (Add
+                // Roms / Scan Folder / …) then acts on that section,
+                // exactly as if the user had opened it and right-clicked
+                // its empty space.
+                if self.rom_menu {
+                    self.selected = i as i32;
+                    self.sel_touched = true;
+                    action = Action::Opened(dir);
                 }
             }
         }
@@ -1599,7 +1630,7 @@ impl AlbumRow {
                 Color32::from_rgba_unmultiplied(0x78, 0x78, 0x78, (0x88 as f32 * alpha) as u8),
             );
             if interactive {
-                if !self.read_only { resp.context_menu(|ui| self.context_menu(ui, &mut action, albums)); }
+                if self.shows_menu() { resp.context_menu(|ui| self.context_menu(ui, &mut action, albums)); }
             }
             return action;
         }
@@ -1827,9 +1858,17 @@ impl AlbumRow {
         }
 
         if interactive {
-            if !self.read_only { resp.context_menu(|ui| self.context_menu(ui, &mut action, albums)); }
+            if self.shows_menu() { resp.context_menu(|ui| self.context_menu(ui, &mut action, albums)); }
         }
         action
+    }
+
+    /// Whether the strip's context menu applies right now. Read-only
+    /// rows never show one; the emulation section strip only opens it
+    /// on a right-clicked section tile (the menu acts on that section,
+    /// not on the strip itself).
+    fn shows_menu(&self) -> bool {
+        !self.read_only && (!self.rom_menu || self.menu_album.is_some())
     }
 
     /// Keep the selection sane after an album was removed from the
@@ -2038,6 +2077,36 @@ impl AlbumRow {
     }
 
     fn context_menu(&mut self, ui: &mut egui::Ui, action: &mut Action, albums: &[Album]) {
+        if self.rom_menu {
+            // Emulation section strip: the ROM carousel's space menu
+            // (Lacrima's EmulationView context menu — Add Roms /
+            // Scan Folder, then the section-wide clear entries). The
+            // right-click already opened the pointed section, so these
+            // are the same actions as right-clicking the opened
+            // section's empty space.
+            if ui.button("Add Roms").clicked() {
+                *action = Action::AddRoms;
+                self.menu_album = None;
+                ui.close();
+            }
+            if ui.button("Scan Folder").clicked() {
+                *action = Action::ScanFolder;
+                self.menu_album = None;
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Clear Section").clicked() {
+                *action = Action::ClearSection;
+                self.menu_album = None;
+                ui.close();
+            }
+            if ui.button("Clear Section Cache").clicked() {
+                *action = Action::ClearSectionCache;
+                self.menu_album = None;
+                ui.close();
+            }
+            return;
+        }
         if ui.button("Add music folder").clicked() {
             *action = Action::AddFolder;
             ui.close();
@@ -2480,6 +2549,218 @@ mod tests {
         for x in [tile.center().x, tile.right() + SPACING / 2.] {
             assert_eq!(row.insertion_anchor(rect, &m, &albums, x).as_deref(), Some("three"));
         }
+    }
+
+    /// Runs one frame of a ROM-menu section strip; returns the action
+    /// the row emitted and the frame's painted shapes.
+    fn strip_frame(
+        ctx: &egui::Context,
+        row: &mut AlbumRow,
+        albums: &mut Vec<Album>,
+        rect: Rect,
+        events: Vec<egui::Event>,
+    ) -> (Action, Vec<egui::epaint::ClippedShape>) {
+        let mut action = Action::None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                action = row.ui(ui, rect, albums, 1., true, 1., false, false);
+            },
+        );
+        out.textures_delta.clear();
+        (action, out.shapes)
+    }
+
+    /// Menu entry text → its on-screen centre, from a painted frame.
+    fn menu_entry(shapes: &[egui::epaint::ClippedShape], label: &str) -> Pos2 {
+        shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing context menu entry {label:?}"))
+    }
+
+    /// Regression: the emulation section strip shares `AlbumRow` with the
+    /// music album row, so right-clicking a section tile used to show the
+    /// AUDIO album menu ("Add music folder" / "Create Album" — actions the
+    /// emulation view ignores). It must open the pointed section (like a
+    /// double-click) and show the ROM carousel's space menu instead.
+    #[test]
+    fn section_tile_right_click_opens_it_with_the_rom_menu() {
+        let ctx = egui::Context::default();
+        let mut row = AlbumRow::new();
+        row.rom_menu = true;
+        let mut albums = vec![
+            Album::virtual_album("emu:3DS", "3DS".into(), &[]),
+            Album::virtual_album("emu:N64", "N64".into(), &[]),
+        ];
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 260.));
+        strip_frame(&ctx, &mut row, &mut albums, rect, vec![]);
+        let m = row.metrics(rect, albums.len());
+        let at = row.tile_rect(rect, &m, 1).center();
+        let sec = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (action, _) = strip_frame(
+            &ctx,
+            &mut row,
+            &mut albums,
+            rect,
+            vec![egui::Event::PointerMoved(at), sec(true), sec(false)],
+        );
+        assert!(
+            matches!(action, Action::Opened(ref d) if d == "emu:N64"),
+            "right-clicking a section tile must open that section"
+        );
+        assert_eq!(row.selected, 1, "the pointed section is the selected tile");
+        let (_, shapes) = strip_frame(&ctx, &mut row, &mut albums, rect, vec![]);
+        let texts: Vec<String> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        for label in [
+            "Add Roms",
+            "Scan Folder",
+            "Clear Section",
+            "Clear Section Cache",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == label),
+                "section menu entry {label:?} missing: {texts:?}"
+            );
+        }
+        assert!(
+            !texts.iter().any(|t| t == "Add music folder" || t == "Create Album"),
+            "the audio album menu leaked into the section strip: {texts:?}"
+        );
+    }
+
+    /// The section strip's menu entries return the section-level actions
+    /// the emulation view dispatches to the ROM carousel's own handler.
+    #[test]
+    fn section_menu_clicks_return_the_section_actions() {
+        let ctx = egui::Context::default();
+        let mut row = AlbumRow::new();
+        row.rom_menu = true;
+        let mut albums = vec![Album::virtual_album("emu:3DS", "3DS".into(), &[])];
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 260.));
+        strip_frame(&ctx, &mut row, &mut albums, rect, vec![]);
+        for label in [
+            "Add Roms",
+            "Scan Folder",
+            "Clear Section",
+            "Clear Section Cache",
+        ] {
+            let m = row.metrics(rect, 1);
+            let at = row.tile_rect(rect, &m, 0).center();
+            let sec = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let (opened, _) = strip_frame(
+                &ctx,
+                &mut row,
+                &mut albums,
+                rect,
+                vec![egui::Event::PointerMoved(at), sec(true), sec(false)],
+            );
+            assert!(
+                matches!(opened, Action::Opened(ref d) if d == "emu:3DS"),
+                "right-click must open the section before {label:?}"
+            );
+            let (_, shapes) = strip_frame(&ctx, &mut row, &mut albums, rect, vec![]);
+            let pos = menu_entry(&shapes, label);
+            let btn = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            strip_frame(
+                &ctx,
+                &mut row,
+                &mut albums,
+                rect,
+                vec![egui::Event::PointerMoved(pos), btn(true)],
+            );
+            let (action, _) = strip_frame(&ctx, &mut row, &mut albums, rect, vec![btn(false)]);
+            let hit = match label {
+                "Add Roms" => matches!(action, Action::AddRoms),
+                "Scan Folder" => matches!(action, Action::ScanFolder),
+                "Clear Section" => matches!(action, Action::ClearSection),
+                "Clear Section Cache" => matches!(action, Action::ClearSectionCache),
+                _ => unreachable!(),
+            };
+            assert!(hit, "clicking {label:?} did not emit its section action");
+            // Let the closed popup drop out of the interaction snapshot
+            // before the next right-click (egui hit-tests on last frame's
+            // widget rects; the menu sat over the tile we just clicked).
+            strip_frame(&ctx, &mut row, &mut albums, rect, vec![]);
+        }
+    }
+
+    /// The music album row keeps its audio menu — the section menu is
+    /// opt-in via `rom_menu`, not a blanket replacement, and a music
+    /// right-click still only selects the tile (no `Opened`).
+    #[test]
+    fn album_strip_keeps_the_audio_context_menu() {
+        let ctx = egui::Context::default();
+        let mut row = AlbumRow::new();
+        let mut albums = vec![Album::virtual_album("d:/music", "Music".into(), &[])];
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 260.));
+        strip_frame(&ctx, &mut row, &mut albums, rect, vec![]);
+        let m = row.metrics(rect, albums.len());
+        let at = row.tile_rect(rect, &m, 0).center();
+        let sec = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (action, _) = strip_frame(
+            &ctx,
+            &mut row,
+            &mut albums,
+            rect,
+            vec![egui::Event::PointerMoved(at), sec(true), sec(false)],
+        );
+        assert!(
+            matches!(action, Action::None),
+            "a music right-click opens the menu; it does not open the album"
+        );
+        let (_, shapes) = strip_frame(&ctx, &mut row, &mut albums, rect, vec![]);
+        let texts: Vec<String> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Add music folder"),
+            "the audio album menu is gone: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Add Roms"),
+            "the section menu leaked into the album strip: {texts:?}"
+        );
     }
 
     #[test]

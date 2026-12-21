@@ -51,8 +51,39 @@ fn x_sample(state: XINPUT_STATE) -> Sample {
 }
 
 #[derive(Default)]
+struct XSlot {
+    previous: Option<(Instant, Sample)>,
+    missed: bool,
+}
+
+impl XSlot {
+    fn poll(&mut self, scan: bool, read: impl FnOnce() -> Option<Sample>) -> Option<Sample> {
+        if !scan && self.previous.is_none() {
+            return None;
+        }
+        // A single missed poll should not take a live pad out of the
+        // active set until the next discovery scan. Never filter a real
+        // neutral report, or replay a sample after a pause.
+        if let Some(sample) = read() {
+            self.previous = Some((Instant::now(), sample));
+            self.missed = false;
+            return Some(sample);
+        }
+        if !self.missed
+            && let Some((t, sample)) = self.previous
+            && t.elapsed() < Duration::from_millis(50)
+        {
+            self.missed = true;
+            return Some(sample);
+        }
+        self.previous = None;
+        None
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Inputs {
-    slots: [bool; 4],
+    slots: [XSlot; 4],
     last: Option<Instant>,
     direct: bool,
     auto_xinput: bool,
@@ -72,12 +103,10 @@ impl Inputs {
             self.last = Some(Instant::now());
         }
         std::array::from_fn(|i| {
-            if !scan && !self.slots[i] {
-                return None;
-            }
-            let mut state = XINPUT_STATE::default();
-            self.slots[i] = unsafe { XInputGetState(i as u32, &mut state) } == 0;
-            self.slots[i].then(|| x_sample(state))
+            self.slots[i].poll(scan, || {
+                let mut state = XINPUT_STATE::default();
+                (unsafe { XInputGetState(i as u32, &mut state) } == 0).then(|| x_sample(state))
+            })
         })
     }
 }
@@ -312,6 +341,20 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn xi_transient_failure_does_not_drop_the_stick_for_a_scan_period() {
+        let mut slot = XSlot::default();
+        let held = Sample { sticks: [[0., 1.], [0., 0.]], ..Default::default() };
+        slot.poll(true, || Some(held));
+        assert_eq!(slot.poll(false, || None).unwrap().sticks, held.sticks);
+        let release = slot.poll(false, || Some(Sample::default())).unwrap();
+        assert_eq!(release.sticks[0], [0.; 2]);
+        assert!(slot.poll(false, || None).is_some());
+        assert!(slot.poll(false, || None).is_none());
+        assert!(slot.poll(false, || panic!("disconnected slot polled early")).is_none());
+        assert!(slot.poll(true, || Some(held)).is_some());
+    }
+
     #[test]
     fn xi_steers_while_accelerating() {
         let mut s = XINPUT_STATE::default();

@@ -11,6 +11,7 @@
 //! with no pinned FBN default the launch falls back to RetroArch.
 
 mod modelx;
+pub(super) const MODEL3_FAULT: u32 = u32::MAX - 1;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -207,6 +208,7 @@ pub struct Session {
     pub(super) modelx: Option<(aruanmodelx::Board, Arc<AtomicU32>)>,
     pub(super) motorcycle: bool,
     pub(super) modelx_filter: Option<Arc<AtomicU8>>,
+    pub(super) model3_scale: Option<Arc<modelx::Resolution>>,
     pub game: PathBuf,
     status: Arc<Mutex<Shared>>,
     frames: Arc<Mutex<wgc::FrameSlot>>,
@@ -375,6 +377,7 @@ impl Session {
             modelx: None,
             motorcycle: false,
             modelx_filter: None,
+            model3_scale: None,
             game: game.to_path_buf(),
             status,
             frames,
@@ -543,6 +546,7 @@ impl Session {
             modelx: None,
             motorcycle: false,
             modelx_filter: None,
+            model3_scale: None,
             game,
             status: Arc::new(Mutex::new(Shared {
                 status: xenia::Status::Capturing,
@@ -845,11 +849,15 @@ fn run_native<B: aruanarcade::NativeBoard>(machine: B, w: Worker) {
     run_native_panel(machine, w, |packet| {
         let inputs = panel_inputs(packet as u16);
         (inputs.p1, inputs.system)
-    });
+    }, |_| B::SIZE);
 }
 
-fn run_native_panel<B: aruanarcade::NativeBoard>(mut machine: B, w: Worker, panel: fn(u32) -> (u16, u8)) {
-    let (width, height) = B::SIZE;
+fn run_native_panel<B: aruanarcade::NativeBoard>(
+    mut machine: B,
+    w: Worker,
+    panel: fn(u32) -> (u16, u8),
+    dimensions: fn(&B) -> (usize, usize),
+) {
     let audio: AudioQueue = Arc::new(Mutex::new(VecDeque::with_capacity(8192)));
     let _stream = psx::start_audio(audio.clone(), B::AUDIO_HZ as f64);
     let mut pacer = psx::Pacer::new();
@@ -857,6 +865,7 @@ fn run_native_panel<B: aruanarcade::NativeBoard>(mut machine: B, w: Worker, pane
     let mut scratch = Vec::new();
     let mut rotation = Rotated::default();
     let mut present = |game: &B| {
+        let (width, height) = dimensions(game);
         w.publish_pixels(game.framebuffer(), width, height, &mut scratch, &mut rotation);
         w.gpu.arrived.fetch_add(1, Ordering::Relaxed);
     };
@@ -865,6 +874,7 @@ fn run_native_panel<B: aruanarcade::NativeBoard>(mut machine: B, w: Worker, pane
     status(xenia::Status::Capturing);
     let mut vertical = w.vertical();
     while !w.stop.load(Ordering::Relaxed) {
+        let (width, height) = dimensions(&machine);
         match saves.take(&w.state_req, &w.state_msg) {
             Some(StateReq::Save(slot)) => {
                 let pixels = machine.framebuffer().to_vec();

@@ -24,6 +24,8 @@ struct Shared {
     hardware: AtomicBool,
     scale: AtomicU32,
     active_scale: AtomicU32,
+    smooth_textures: AtomicBool,
+    aa: AtomicBool,
     input: AtomicU64,
     paused: AtomicBool,
     stop: AtomicBool,
@@ -31,27 +33,61 @@ struct Shared {
     error: Mutex<Option<String>>,
 }
 
+const MAX_SCALE: u32 = 8;
+
+// Give alternating expensive and light fields time to catch up. A
+// long interruption starts a new clock so input never races to catch up.
+fn field_deadline(previous: Instant, interval: Duration, now: Instant) -> Instant {
+    let next = previous + interval;
+    if now.saturating_duration_since(next) > interval * 4 { now } else { next }
+}
+
 // Reduce resolution only for persistent GPU stalls. CPU-heavy fields
 // alone cannot justify throwing away image detail.
-#[derive(Default)]
 struct AutoScale {
     level: u32,
+    limit: u32,
     samples: u32,
     stalls: u32,
     spare: u32,
 }
 
+impl Default for AutoScale {
+    fn default() -> Self {
+        Self { level: 4, limit: MAX_SCALE, samples: 0, stalls: 0, spare: 0 }
+    }
+}
+
 impl AutoScale {
+    fn observe_scale(&mut self, actual: u32) {
+        // The adapter may not be able to bind all requested sample planes.
+        // Remember that ceiling so we do not repeatedly reallocate them.
+        if actual < self.level {
+            self.limit = actual.max(1);
+            self.level = self.limit;
+        }
+    }
+
     fn record(&mut self, elapsed: u64, wait: u64, budget: u64) {
         self.samples += 1;
         self.stalls += u32::from(elapsed > budget && wait > budget / 5);
         self.spare += u32::from(elapsed < budget * 4 / 5 && wait < budget / 20);
-        if self.samples == 120 && self.stalls >= 80 {
-            *self = Self { level: self.level.saturating_sub(1).max(1), ..Self::default() };
+        // Check for overload in each 120-field window, including the
+        // second and third windows of a potential resolution increase.
+        if self.samples % 120 != 0 { return; }
+        if self.stalls >= 80 {
+            self.level = self.level.saturating_sub(1).max(1);
         } else if self.samples == 360 {
-            let level = if self.spare >= 330 { (self.level + 1).min(4) } else { self.level };
-            *self = Self { level, ..Self::default() };
+            if self.spare >= 330 {
+                self.level = (self.level + 1).min(self.limit);
+            }
+        } else {
+            self.stalls = 0;
+            return;
         }
+        self.samples = 0;
+        self.stalls = 0;
+        self.spare = 0;
     }
 }
 
@@ -223,8 +259,18 @@ fn flush(core: &mut Ps2, saves: &Path) -> Result<(), String> {
 
 fn input(bits: u16, [lx, ly]: [f32; 2], [rx, ry]: [f32; 2]) -> u64 {
     let axis = |v: f32| ((v.clamp(-1., 1.) + 1.) * 127.5).round() as u8;
+    // A circular gate reaches only 71% per axis on a diagonal. Expand
+    // the outer half of travel towards the square DualShock range.
+    // Use one gain for both axes to preserve direction through turns.
+    let radius = lx.hypot(ly).min(1.0);
+    let extent = lx.abs().max(ly.abs());
+    let gain = if radius > 0.5 && radius > extent {
+        1.0 + (radius / extent - 1.0) * (2.0 * radius - 1.0)
+    } else {
+        1.0
+    };
     let [lo, hi] = bits.to_le_bytes();
-    u64::from_le_bytes([lo, hi, axis(lx), axis(-ly), axis(rx), axis(-ry), 0, 0])
+    u64::from_le_bytes([lo, hi, axis(lx * gain), axis(-ly * gain), axis(rx), axis(-ry), 0, 0])
 }
 
 impl Session {
@@ -289,7 +335,11 @@ impl Session {
         self.shared.active_scale.load(Relaxed).max(1)
     }
     pub fn set_upscale(&self, scale: u8) {
-        self.shared.scale.store(u32::from(scale.min(4)), Relaxed);
+        self.shared.scale.store(u32::from(scale).min(MAX_SCALE), Relaxed);
+    }
+    pub fn set_filters(&self, textures: bool, aa: bool) {
+        self.shared.smooth_textures.store(textures, Relaxed);
+        self.shared.aa.store(aa, Relaxed);
     }
     pub fn gpu_active(&self) -> bool {
         self.shared.hardware.load(Relaxed)
@@ -545,6 +595,9 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
     }
     core.set_detailed_profile(false);
     core.set_lazy_present(true);
+    // VU1 programs run on their own thread with the single-thread results;
+    // a game that races the VIF sends VU1 back to this thread by itself.
+    core.set_vu1_thread(true);
     let mut auto = AutoScale::default();
     core.set_renderer_gpu(true);
     let mut previous = std::sync::Weak::<Vec<u32>>::new();
@@ -608,9 +661,13 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
         }
         let [lo, hi, lx, ly, rx, ry, _, _] = s.input.load(Relaxed).to_le_bytes();
         core.set_pad(0, u16::from_le_bytes([lo, hi]), lx, ly, rx, ry);
-        let selected = s.scale.load(Relaxed).min(4);
+        use aruanps2::machine::Post;
+        let mut options = core.present_opts();
+        options.post = if s.aa.load(Relaxed) { Post::Aa } else { Post::None };
+        core.set_present_opts(options);
+        core.set_smooth_textures(s.smooth_textures.load(Relaxed));
+        let selected = s.scale.load(Relaxed).min(MAX_SCALE);
         let scale = if core.firmware_logo_active() { 1 } else if selected == 0 {
-            if auto.level == 0 { auto.level = 4; }
             auto.level
         } else {
             auto = AutoScale::default();
@@ -620,9 +677,11 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
             core.set_scale(scale);
         }
         core.run_frame();
-        s.active_scale.store(core.active_scale(), Relaxed);
+        let actual = core.active_scale();
+        s.active_scale.store(actual, Relaxed);
         let profile = core.take_profile();
-        if selected == 0 && core.gpu_active() && !core.firmware_logo_active() {
+        if selected == 0 && scale == auto.level && core.gpu_active() && !core.firmware_logo_active() {
+            auto.observe_scale(actual);
             auto.record(profile.total, profile.gpu_wait, (1e9 / core.refresh_rate()) as u64);
         }
         let samples = core.take_audio();
@@ -669,12 +728,10 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
             last_flush = Instant::now();
         }
         let interval = Duration::from_secs_f64(1. / core.refresh_rate());
-        deadline += interval;
         let now = Instant::now();
+        deadline = field_deadline(deadline, interval, now);
         if deadline > now {
             std::thread::sleep(deadline - now);
-        } else if now - deadline > interval {
-            deadline = now;
         }
     }
     let _ = writer.finish();
@@ -869,6 +926,17 @@ mod tests {
     }
 
     #[test]
+    fn ps2_pacing_recovers_from_short_spikes_but_resets_after_a_pause() {
+        let t = Instant::now();
+        let dt = Duration::from_millis(16);
+        let late = field_deadline(t, dt, t + dt * 3);
+        assert_eq!(late, t + dt);
+        assert_eq!(field_deadline(late, dt, t + dt * 3), t + dt * 2);
+        let resumed = t + Duration::from_secs(2);
+        assert_eq!(field_deadline(late, dt, resumed), resumed);
+    }
+
+    #[test]
     fn ps2_auto_scale_requires_sustained_gpu_pressure_and_slow_recovery() {
         let mut a = AutoScale { level: 4, ..Default::default() };
         for _ in 0..360 { a.record(80, 0, 16); }
@@ -879,6 +947,54 @@ mod tests {
         assert_eq!(a.level, 3);
         a.record(100, 0, 160);
         assert_eq!(a.level, 4);
+    }
+
+    #[test]
+    fn ps2_auto_scale_climbs_one_step_at_a_time_and_stops_at_eight() {
+        let mut a = AutoScale::default();
+        assert_eq!(a.level, 4);
+        for expected in [5, 6, 7, 8, 8] {
+            let start = a.level;
+            for _ in 0..359 { a.record(100, 0, 160); }
+            assert_eq!(a.level, start);
+            a.record(100, 0, 160);
+            assert_eq!(a.level, expected);
+        }
+    }
+
+    #[test]
+    fn ps2_auto_scale_responds_to_pressure_after_a_fast_start() {
+        let mut a = AutoScale { level: 8, ..Default::default() };
+        for _ in 0..120 { a.record(100, 0, 160); }
+        for _ in 0..120 { a.record(200, 80, 160); }
+        assert_eq!(a.level, 7);
+    }
+
+    #[test]
+    fn ps2_auto_scale_respects_a_lower_adapter_limit() {
+        let mut a = AutoScale { level: 6, ..Default::default() };
+        a.observe_scale(5);
+        for _ in 0..360 { a.record(100, 0, 160); }
+        assert_eq!(a.level, 5);
+        for _ in 0..120 { a.record(200, 80, 160); }
+        assert_eq!(a.level, 4);
+        for _ in 0..720 { a.record(100, 0, 160); }
+        assert_eq!(a.level, 5);
+    }
+
+    #[test]
+    fn ps2_left_stick_reaches_corners_without_dpad_or_center_gain() {
+        let diag = std::f32::consts::FRAC_1_SQRT_2;
+        for (x, y, expected) in [(diag,diag,[255,0]), (-diag,diag,[0,0]),
+                                  (-diag,-diag,[0,255]), (diag,-diag,[255,255])] {
+            let bytes = input(0, [x, y], [0.; 2]).to_le_bytes();
+            assert_eq!(bytes[..2], [0; 2]);
+            assert_eq!(bytes[2..4], expected);
+        }
+        let bytes = input(0, [0.3, -0.4], [0.3, -0.4]).to_le_bytes();
+        assert_eq!(bytes[2..4], bytes[4..6]);
+        assert_eq!(input(0, [0.8, 0.6], [0.; 2]).to_le_bytes()[2..4], [255,32]);
+        assert_eq!(input(0, [1., 0.4], [0.; 2]).to_le_bytes()[2..4], [255,77]);
     }
 
     #[test]

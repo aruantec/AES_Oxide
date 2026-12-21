@@ -71,7 +71,7 @@ impl Capture {
             .fold(0, |bits, &(_, _, held)| bits | held);
         Some(unpack(packet(bits, 0.0)))
     }
-    pub(super) fn video<B: NativeBoard>(&mut self, board: &B) {
+    pub(super) fn video<B: ModelVideo>(&mut self, board: &B) {
         let pixels = board.framebuffer();
         let show = self.first.is_none() && pixels.iter().any(|&p| p != pixels[0]);
         if show {
@@ -97,7 +97,8 @@ impl Capture {
         .unwrap();
         self.window = [0; 2];
         self.last_audio = self.audible;
-        let (w, h) = B::SIZE;
+        let (w, h) = board.dimensions();
+        assert_eq!(pixels.len(), w * h);
         let png = crate::emulation::psx::encode_png(pixels, w, h).unwrap();
         std::fs::write(self.path.join(format!("{:04}.png", self.frame)), png).unwrap();
         std::fs::write(
@@ -144,7 +145,7 @@ fn modelx_embedded_collection() {
                 continue;
             }
             let start = Instant::now();
-            let session = Session::try_modelx(&p, 1)
+            let session = Session::try_modelx(&p, 1, 1)
                 .expect("routing")
                 .expect("launch");
             session.set_turbo(true);
@@ -152,8 +153,15 @@ fn modelx_embedded_collection() {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(if dir == "Model2" { 1080 } else { 480 });
+            let switch = std::env::var("MODELX_SCALE_FROM").ok().and_then(|v| v.parse::<u64>().ok());
+            let mut changed = false;
             let result = loop {
                 let frame = session.frames().lock().unwrap().seq;
+                if !changed && switch.is_some_and(|at| frame as u64 >= at) {
+                    let resolution = session.model3_scale.as_ref().expect("Model 3 resolution");
+                    resolution.request.store(4, Ordering::Relaxed);
+                    changed = true;
+                }
                 if frame > stop {
                     break "budget".into();
                 }
@@ -174,6 +182,9 @@ fn modelx_embedded_collection() {
                 session.pad.store(packet(bits, 0.), Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(1));
             };
+            if let Some((_, progress)) = &session.modelx {
+                println!("Board progress {}", progress.load(Ordering::Relaxed));
+            }
             session.stop();
             drop(session);
             let path = dest.join(key.as_ref());

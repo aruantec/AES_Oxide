@@ -254,13 +254,23 @@ pub(crate) fn sheen(p: &egui::Painter, r: Rect, radius: f32, top: Color32, botto
     p.add(Shape::mesh(m));
 }
 
+/// Hover intent: the flyout opens only after the pointer has rested on the
+/// index rail this long (seconds). A quick sweep across the rail used to
+/// flash the panel open and closed, re-laying out every row per frame.
+const OPEN_DELAY: f64 = 0.14;
+
 #[derive(Default)]
 pub(super) struct Legend {
     pub(super) panel: Option<Rect>,
     anchor: Option<usize>,
     first: usize,
-    pivot: Option<f32>,
+    /// Continuous position along the rail. Keep it fixed while the pointer
+    /// crosses the gap to the rows, even between two item centres.
+    fraction: f32,
     scroll: f32,
+    /// egui time the pointer entered the rail, cleared when it leaves —
+    /// starts the `OPEN_DELAY` hover-intent clock.
+    entered: Option<f64>,
 }
 
 fn index(x: f32, rect: Rect, n: usize) -> usize {
@@ -427,22 +437,37 @@ impl Carousel {
             return;
         }
         let ctx = ui.ctx().clone();
+        let now = ctx.input(|i| i.time);
         let pos = ctx.input(|i| i.pointer.latest_pos());
         let p = ui.painter().with_clip_rect(area);
         let response = ui.interact(hit, ui.scope_id().with("rom-index"), Sense::click_and_drag());
         let down = active && response.is_pointer_button_down_on();
-        let hot = active && (response.hovered() || down || response.clicked());
+        let clicking = down || response.clicked();
+        let hot = active && (response.hovered() || clicking);
+        let state = &mut self.legend;
         let stay = active
             && pos.is_some_and(|pt| {
-                self.legend.panel.is_some_and(|r| r.expand(3. * s).contains(pt))
+                state.panel.is_some_and(|r| r.expand(3. * s).contains(pt))
                     && crate::input_gate::pointer_free(&ctx, ui.layer_id(), pt)
             });
-        let state = &mut self.legend;
+        let open = state.anchor.is_some();
         if hot {
-            state.anchor = pos.map(|pt| index(if upright { pt.y } else { pt.x }, track, n));
-            state.scroll = 0.;
-        } else if !stay {
-            *state = Legend::default();
+            let entered = *state.entered.get_or_insert(now);
+            if clicking || open || now - entered >= OPEN_DELAY {
+                let pt = pos.unwrap_or(hit.center());
+                let x = if upright { pt.y } else { pt.x };
+                state.fraction = ((x - track.left()) / track.width().max(1.)).clamp(0., 1.);
+                state.anchor = Some(index(x, track, n));
+                state.scroll = 0.;
+            } else {
+                let wait = (entered + OPEN_DELAY - now).max(0.001);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            }
+        } else {
+            state.entered = None;
+            if !stay {
+                *state = Legend::default();
+            }
         }
         let focus = state.anchor.map(|i| i.min(n - 1));
         let cur = if self.mode == Mode::Carousel {
@@ -452,19 +477,10 @@ impl Carousel {
         };
         // Group dense collections visually, but scrub the full item range.
         let scale = IndexScale::new(n, track.width(), s);
-        let x = |i: usize| track.left() + track.width() * i as f32 / (n - 1) as f32;
-        let target = focus.map(|i| scale.position(i));
-        if let Some(to) = target {
-            let at = state.pivot.get_or_insert(to);
-            *at += (to - *at) * (1. - (-ctx.input(|i| i.stable_dt) * 44.).exp());
-            if (*at - to).abs() > 0.03 {
-                ctx.request_repaint();
-            } else {
-                *at = to;
-            }
-        }
+        // Follow every input frame. Only the row index is discrete.
+        let pivot = focus.map(|_| state.fraction * (scale.ticks - 1) as f32);
         let accent = crate::song_tint(&ctx);
-        draw_ticks(&p, track, upright, scale, cur, state.pivot, s, alpha, accent);
+        draw_ticks(&p, track, upright, scale, cur, pivot, s, alpha, accent);
         let Some(hover) = focus else { return };
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         let line = 37. * s;
@@ -488,7 +504,7 @@ impl Carousel {
         }
         let w = (473. * s).min(max_width);
         let h = count as f32 * line + 28. * s;
-        let px = x(hover);
+        let px = track.left() + state.fraction * track.width();
         let left = if upright {
             hit.left() - 36. * s - w
         } else {
@@ -571,19 +587,25 @@ impl Carousel {
                 FontId::proportional(23. * s),
                 Color32::WHITE.gamma_multiply(if lit { alpha } else { alpha * 0.74 }),
             );
-            let text = crate::ellipsize(
-                &p,
-                &self.items[visible[i]].title,
-                &font,
-                (w - col_w - 12. * s).max(1.),
+            let max_text = (w - col_w - 12. * s).max(1.);
+            let item = visible[i];
+            // One cached egui layout per visible title. Avoid binary-searching
+            // a series of new strings whenever a sweep reveals a new window.
+            let mut job = crate::emoji::rich_job(
+                &self.items[item].title,
+                egui::text::TextFormat::simple(font.clone(), Color32::PLACEHOLDER),
             );
-            crate::emoji::rich_text(
-                &p,
-                Pos2::new(left + col_w, cy),
-                &text,
-                &font,
-                Color32::WHITE.gamma_multiply(if lit { alpha } else { 0.94 * alpha }),
-            );
+            job.wrap = egui::text::TextWrapping {
+                max_width: max_text,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let galley = ctx.fonts_mut(|f| f.layout_job(job));
+            let origin = Pos2::new(left + col_w, cy - galley.size().y * 0.5);
+            let tint = Color32::WHITE.gamma_multiply(if lit { alpha } else { 0.94 * alpha });
+            p.galley(origin, galley.clone(), tint);
+            crate::emoji::galley_overlay(&p, origin, &galley, font.size, tint);
         }
         if let Some(i) = selected {
             self.velocity = 0.;
@@ -694,17 +716,20 @@ mod tests {
         c.add_files(&[PathBuf::from("a.mp3"), PathBuf::from("b.mp3")]);
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 700.));
         let pt = rail(area, 1., Mode::Carousel, 2).right_center() - Vec2::X;
-        for (audio, rom, project, accent) in [
+        for (k, (audio, rom, project, accent)) in [
             (true, false, false, None),
             (true, false, false, Some(Color32::GOLD)),
             (false, true, false, Some(Color32::LIGHT_GREEN)),
             (false, false, true, Some(Color32::GOLD)),
             (false, false, true, None),
-        ] {
+        ].into_iter().enumerate() {
             (c.audio_view, c.rom_mode, c.decomp_menu) = (audio, rom, project);
             crate::set_song_tint(&ctx, accent);
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(area),
+                // Past the hover intent, so the flyout is open for the
+                // stroke check below.
+                time: Some(k as f64 * 0.2),
                 events: vec![egui::Event::PointerMoved(pt)],
                 ..Default::default()
             }, |ui| c.index_ui(ui, area, &[0, 1], 1., true, 1.));
@@ -809,9 +834,12 @@ mod tests {
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 700.));
         let track = rail(area, 1., Mode::Carousel, visible.len());
         let mut shapes = Vec::new();
-        for _ in 0..2 {
+        // Frame 0 registers the widget (hover lands on the next pass), 1
+        // starts the hover-intent clock, 2 is past the delay: flyout open.
+        for t in [0.0, 0.05, 0.25] {
             let input = egui::RawInput {
                 screen_rect: Some(area),
+                time: Some(t),
                 events: vec![egui::Event::PointerMoved(track.center())],
                 ..Default::default()
             };
@@ -832,6 +860,101 @@ mod tests {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Owner report: the index flyout was clunky when moving the mouse
+    /// around fast. A pass across the rail must not flash the panel open
+    /// — it opens only after the pointer has rested on the rail.
+    #[test]
+    fn the_flyout_waits_for_the_pointer_to_rest_on_the_rail() {
+        let ctx = egui::Context::default();
+        let mut c = Carousel::new();
+        c.rom_mode = true;
+        for i in 0..12 {
+            c.items.push(Carousel::rom_item(PathBuf::from(format!("Game {i}.zip")), &|_| None, &None, "Arcade"));
+        }
+        let visible: Vec<usize> = (0..12).collect();
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 700.));
+        let track = rail(area, 1., Mode::Carousel, visible.len());
+        let frame = |c: &mut Carousel, pt: Pos2, t: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(area),
+                time: Some(t),
+                events: vec![egui::Event::PointerMoved(pt)],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| c.index_ui(ui, area, &visible, 1., true, 1.));
+            out.textures_delta.clear();
+        };
+        // A quick pass: the pointer crosses the rail and leaves before the
+        // hover-intent delay elapses.
+        for (k, x) in [0.15, 0.3, 0.45].into_iter().enumerate() {
+            let pt = Pos2::new(track.left() + track.width() * x, track.center().y);
+            frame(&mut c, pt, 1.0 + k as f64 / 60.0);
+            assert!(c.legend.panel.is_none(), "opened mid-sweep (frame {k})");
+        }
+        let above = Pos2::new(track.center().x, track.top() - 20.);
+        frame(&mut c, above, 1.0 + 3. / 60.);
+        assert!(c.legend.anchor.is_none() && c.legend.panel.is_none());
+
+        // Resting on the rail opens it once the delay has passed.
+        let rest = Pos2::new(track.left() + track.width() * 0.5, track.center().y);
+        frame(&mut c, rest, 2.0);
+        assert!(c.legend.panel.is_none(), "opened before the delay");
+        frame(&mut c, rest, 2.0 + OPEN_DELAY - 0.02);
+        assert!(c.legend.panel.is_none(), "opened before the delay");
+        frame(&mut c, rest, 2.0 + OPEN_DELAY + 0.01);
+        assert!(c.legend.panel.is_some(), "did not open after resting");
+        assert_eq!(c.legend.anchor, Some(index(rest.x, track, visible.len())));
+    }
+
+    #[test]
+    fn fast_sweeps_and_reversals_track_the_pointer_on_every_frame() {
+        for mode in [Mode::Carousel, Mode::VerticalGrid] {
+            let ctx = egui::Context::default();
+            let mut c = Carousel::new();
+            c.rom_mode = true;
+            c.mode = mode;
+            for i in 0..60 {
+                c.items.push(Carousel::rom_item(PathBuf::from(format!("Game {i}.zip")), &|_| None, &None, "Arcade"));
+            }
+            let visible: Vec<usize> = (0..60).collect();
+            let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 800.));
+            let hit = rail(area, 1., mode, visible.len());
+            let track = if vertical(mode) { transpose(hit) } else { hit };
+            let frame = |c: &mut Carousel, pt: Pos2, t: f64| {
+                let input = egui::RawInput {
+                    screen_rect: Some(area),
+                    time: Some(t),
+                    events: vec![egui::Event::PointerMoved(pt)],
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| c.index_ui(ui, area, &visible, 1., true, 1.));
+                out.textures_delta.clear();
+            };
+            frame(&mut c, hit.center(), 0.);
+            frame(&mut c, hit.center(), 0.05);
+            frame(&mut c, hit.center(), 0.21);
+            assert!(c.legend.panel.is_some());
+            // Includes two positions inside the same item, then a reversal
+            // and both ends. No extra idle frame to catch up.
+            for (step, f) in [0.41, 0.414, 0.64, 0.36, 0.99, 0.01, 0.52].into_iter().enumerate() {
+                let x = track.left() + track.width() * f;
+                let pt = Pos2::new(x, track.center().y);
+                frame(&mut c, if vertical(mode) { flip(pt) } else { pt }, 0.22 + step as f64 / 120.);
+                let item = index(x, track, visible.len());
+                assert_eq!(c.legend.anchor, Some(item), "stale item at step {step}");
+                assert_eq!(c.legend.first, window(visible.len(), item, 7));
+                let panel = c.legend.panel.unwrap();
+                if (0.3..0.7).contains(&f) {
+                    let center = if vertical(mode) { panel.center().y } else { panel.center().x };
+                    assert!((center - x).abs() < 0.01, "panel jumped to a tick at {step}");
+                }
+            }
+            let panel = c.legend.panel.unwrap();
+            frame(&mut c, panel.center(), 0.30);
+            assert_eq!(c.legend.panel, Some(panel), "panel jumped when entering it");
         }
     }
 
