@@ -1,4 +1,5 @@
 //! AruanPS2 runs in-process on its own thread. The core is linked into AES.
+use aruanbx::ps2 as startup_rom;
 use aruanps2::{Ps2, bios::{self, BiosFiles, LocalTime}, memcard::{Card, Timestamp}};
 use chrono::{Datelike, Timelike};
 
@@ -24,6 +25,7 @@ struct Shared {
     hardware: AtomicBool,
     scale: AtomicU32,
     active_scale: AtomicU32,
+    speed_percent: AtomicU32,
     smooth_textures: AtomicBool,
     aa: AtomicBool,
     input: AtomicU64,
@@ -109,7 +111,23 @@ pub fn bios_dir() -> Option<PathBuf> {
     root().map(|p| p.join("bios"))
 }
 
+// An unset selection is the embedded ROM. Keep the existing direct boot
+// identifier so explicit selections continue to take the fast path.
 const BUILTIN: &str = "<built-in>";
+const AUTO: &str = "<auto>";
+
+fn custom_boot(choice: &str) -> bool {
+    choice.is_empty() || choice.eq_ignore_ascii_case(startup_rom::FILE)
+}
+
+fn startup_machine() -> Result<Ps2, String> {
+    Ps2::boot_bios(BiosFiles {
+        path: startup_rom::FILE.into(),
+        rom: startup_rom::IMAGE.to_vec(),
+        info: bios::identify(startup_rom::IMAGE)?,
+        rom1: None, rom2: None, erom: None, nvm: None, mec: None, saves: None, rtc_seconds: 0,
+    })
+}
 
 fn dumps(dir: &Path) -> Vec<String> {
     let mut names = Vec::new();
@@ -117,7 +135,10 @@ fn dumps(dir: &Path) -> Vec<String> {
         for entry in files.flatten() {
             if entry.metadata().is_ok_and(|m| m.is_file() && m.len() == bios::BIOS_SIZE as u64)
                 && let Ok(name) = entry.file_name().into_string()
-                && std::fs::read(entry.path()).is_ok_and(|data| bios::identify(&data).is_ok())
+                && !custom_boot(&name)
+                && std::fs::read(entry.path()).is_ok_and(|data| {
+                    !startup_rom::is_startup(&data) && bios::identify(&data).is_ok()
+                })
             {
                 names.push(name);
             }
@@ -129,9 +150,12 @@ fn dumps(dir: &Path) -> Vec<String> {
 
 pub fn bios_choices() -> Vec<(String, String)> {
     let files = bios_dir().map(|d| dumps(&d)).unwrap_or_default();
-    let auto = files.first().map(String::as_str).unwrap_or("Built-in startup");
-    let mut options = vec![(format!("Auto ({auto})"), String::new()),
-                           ("Built-in startup".into(), BUILTIN.into())];
+    let auto = files.first().map(String::as_str).unwrap_or("Direct boot");
+    let mut options = vec![
+        (startup_rom::NAME.into(), String::new()),
+        ("Direct boot".into(), BUILTIN.into()),
+        (format!("Auto ({auto})"), AUTO.into()),
+    ];
     options.extend(files.into_iter().map(|f| (f.clone(), f)));
     options
 }
@@ -159,6 +183,11 @@ pub fn browse_bios() -> Result<Option<String>, String> {
         return Err(format!("Place the BIOS and its companion files in {} first.", dir.display()));
     }
     let name = path.file_name().and_then(|n| n.to_str()).ok_or("Invalid BIOS name")?;
+    if path.metadata().is_ok_and(|m| m.is_file() && m.len() == startup_rom::SIZE as u64)
+        && std::fs::read(&path).is_ok_and(|data| startup_rom::is_startup(&data))
+    {
+        return Ok(Some(String::new()));
+    }
     if !dumps(&dir).iter().any(|f| f == name) {
         return Err("Choose a valid 4 MiB PS2 BIOS image (.BIN or .ROM0).".into());
     }
@@ -181,26 +210,36 @@ pub fn system_preferences() -> bios::Preferences {
     bios::Preferences::from_locale(&locale, offset)
 }
 
+// The disc stage and explicit BIOS selections use the same ROM, clock,
+// preferences, companion files and CD/DVD drive. Only the main session
+// mounts a memory card or writes settings back to disk.
+fn firmware_machine(game: &Path, folder: &Path, name: &str, saves: &Path, prefs: bios::Preferences) -> Result<Ps2, String> {
+    let mut files = BiosFiles::load(&folder.join(name))
+        .map_err(|e| format!("Cannot load {name}: {e}. Select another PS2 BIOS or Clear."))?;
+    if startup_rom::is_startup(&files.rom) { return startup_machine(); }
+    files.saves = Some(saves.to_owned());
+    files.set_clock(clock());
+    let modern = matches!(files.info.region, bios::Region::America | bios::Region::Europe);
+    let mut machine = Ps2::load_with_bios(Some(game), files)?;
+    if modern {
+        prefs.apply(&mut machine.bus.cdvd);
+    }
+    Ok(machine)
+}
+
 fn boot(game: &Path, dir: &Path, choice: &str, language: u8) -> Result<Ps2, String> {
+    // No disc, memory card or NVRAM is needed until the EE signals completion.
+    if custom_boot(choice) { return startup_machine(); }
     let prefs = system_preferences().with_language(language);
     let folder = dir.join("bios");
     let file = match choice {
         BUILTIN => None,
-        "" => dumps(&folder).into_iter().next(),
+        AUTO => dumps(&folder).into_iter().next(),
         name if Path::new(name).file_name().and_then(|n| n.to_str()) == Some(name) => Some(name.to_string()),
         _ => return Err("Choose a BIOS from the AruanPS2 BIOS folder".into()),
     };
     let mut core = if let Some(name) = file {
-        let mut files = BiosFiles::load(&folder.join(&name))
-            .map_err(|e| format!("Cannot load {name}: {e}. Select another PS2 BIOS or Clear."))?;
-        files.saves = Some(dir.join("saves"));
-        files.set_clock(clock());
-        let modern = matches!(files.info.region, bios::Region::America | bios::Region::Europe);
-        let mut machine = Ps2::load_with_bios(Some(game), files)?;
-        if modern {
-            prefs.apply(&mut machine.bus.cdvd);
-        }
-        machine
+        firmware_machine(game, &folder, &name, &dir.join("saves"), prefs)?
     } else {
         Ps2::load_configured(game, Some(prefs))?
     };
@@ -217,19 +256,24 @@ fn boot(game: &Path, dir: &Path, choice: &str, language: u8) -> Result<Ps2, Stri
 }
 
 fn handoff(core: &mut Ps2, choice: &str, language: u8, game: &Path, dir: &Path) -> Result<bool, String> {
-    if !choice.is_empty() || !core.needs_disc_loader() { return Ok(false); }
+    if !core.real_bios() { return Ok(false); }
+    if startup_rom::is_startup(&core.bus.rom) {
+        if !startup_rom::complete(&core.bus.ram) { return Ok(false); }
+    } else if choice != AUTO || !core.needs_disc_loader() {
+        return Ok(false);
+    }
     flush(core, &dir.join("saves"))?;
     let next = boot(game, dir, BUILTIN, language)?;
     core.replace_machine(next);
     Ok(true)
 }
 
-// Auto states can belong to either side of the firmware transition.
+// Startup and Auto states can belong to either side of the firmware transition.
 // Validate the alternate machine completely before replacing the live one.
 fn restore(core: &mut Ps2, choice: &str, language: u8, game: &Path, dir: &Path, data: &[u8]) -> Result<(), String> {
     match core.load_state(data) {
-        Err(original) if choice.is_empty() => {
-            let other = if core.real_bios() { BUILTIN } else { "" };
+        Err(original) if custom_boot(choice) || choice == AUTO => {
+            let other = if core.real_bios() { BUILTIN } else { choice };
             let mut next = boot(game, dir, other, language)?;
             if next.real_bios() == core.real_bios() || next.load_state(data).is_err() {
                 return Err(original);
@@ -248,6 +292,7 @@ fn restore(core: &mut Ps2, choice: &str, language: u8, game: &Path, dir: &Path, 
 }
 
 fn flush(core: &mut Ps2, saves: &Path) -> Result<(), String> {
+    if core.real_bios() && startup_rom::is_startup(&core.bus.rom) { return Ok(()); }
     core.save_bios_settings(saves, clock())?;
     if let Some(slot) = core.iop.as_real().and_then(|iop| iop.hw.sio2.cards[0].as_mut())
         && slot.card.is_dirty()
@@ -330,6 +375,11 @@ impl Session {
     }
     pub fn render(&self) -> &Arc<wgc::RenderShared> {
         &self.shared.render
+    }
+    /// Emulated time divided by wall time, independent of presentation.
+    pub fn speed_percent(&self) -> Option<u32> {
+        let n = self.shared.speed_percent.load(Relaxed);
+        (n > 0 && !self.is_paused()).then_some(n)
     }
     pub fn active_upscale(&self) -> u32 {
         self.shared.active_scale.load(Relaxed).max(1)
@@ -532,6 +582,121 @@ fn feed_audio(audio: &psx::AudioQueue, samples: &[i16], packet: &mut Vec<(i16,i1
     }
 }
 
+// Let the user's firmware boot the mounted disc while AES plays its
+// intro. Only the disc-logo phase reaches the display. Keep the two
+// machines independent and never persist the auxiliary BIOS session.
+struct LogoField {
+    picture: Scanout,
+    samples: Vec<i16>,
+    period: Duration,
+}
+
+struct DiscLogo {
+    fields: std::sync::mpsc::Receiver<LogoField>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for DiscLogo {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+impl DiscLogo {
+    fn prepare<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Path, folder: &Path, saves: &Path, language: u8) -> Option<Self> {
+        // Match Auto's sorted selection. With only the embedded image
+        // installed there is no worker, timeout or extra boot screen.
+        let name = dumps(folder).into_iter().next()?;
+        let (game, folder, saves) = (game.to_owned(), folder.to_owned(), saves.to_owned());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopped = cancel.clone();
+        let (tx, fields) = std::sync::mpsc::sync_channel(BOOT_FIELDS);
+        std::thread::Builder::new().name("PS2 disc startup".into()).stack_size(16 << 20)
+            .spawn_scoped(scope, move || {
+                let prefs = system_preferences().with_language(language);
+                let Ok(mut bios) = firmware_machine(&game, &folder, &name, &saves, prefs) else { return; };
+                bios.set_renderer_gpu(true);
+                bios.set_lazy_present(true);
+                bios.set_scale(1);
+                let mut started = false;
+                let mut lead = std::collections::VecDeque::new();
+                // Bound menu loops, unreadable discs and unsupported firmware.
+                for _ in 0..900 {
+                    if stopped.load(Relaxed) { break; }
+                    bios.run_frame();
+                    let samples = bios.take_audio();
+                    bios.refresh_picture();
+                    if !bios.gpu_active() || bios.needs_disc_loader() { break; }
+                    if !bios.firmware_logo_active() { continue; }
+                    // As in present(), don't stretch a full-height logo when
+                    // the BIOS changes field mode on the way out.
+                    if bios.bus.gs.smode2 & 3 == 3 {
+                        if started { break; }
+                        continue;
+                    }
+                    let picture = bios.framebuffer_shared().unwrap_or_else(|| {
+                        let (p, w, h) = bios.framebuffer();
+                        (Arc::new(p.to_vec()), w, h)
+                    });
+                    let (_, w, h) = &picture;
+                    if *w == 0 || *h == 0 { continue; }
+                    let field = LogoField { picture, samples, period: Duration::from_secs_f64(1. / bios.refresh_rate()) };
+                    // Skip disc seeks on a black screen. Keep a little
+                    // pre-roll so the beginning of the chime is intact.
+                    if !started {
+                        let (p, w, h) = &field.picture;
+                        let lit = p[..w*h].iter().filter(|&&c| c & 0x00e0e0e0 != 0).take(32).count() == 32;
+                        if !lit {
+                            if lead.len() == 12 { lead.pop_front(); }
+                            lead.push_back(field);
+                            continue;
+                        }
+                        started = true;
+                        for previous in lead.drain(..) {
+                            if tx.send(previous).is_err() { return; }
+                        }
+                    }
+                    if tx.send(field).is_err() { break; }
+                }
+            }).ok()?;
+        Some(Self { fields, cancel })
+    }
+
+    fn play(self, s: &Shared, audio: &psx::AudioQueue, display: Option<&DisplayTx>) {
+        let mut deadline = Instant::now();
+        let mut packet = Vec::new();
+        let mut primed = false;
+        let mut scratch = Vec::new();
+        let mut waiting = deadline;
+        while !s.stop.load(Relaxed) && s.request.lock().unwrap().is_none() {
+            if s.paused.load(Relaxed) {
+                audio.lock().unwrap().clear();
+                primed = false;
+                std::thread::sleep(Duration::from_millis(10));
+                deadline = Instant::now();
+                waiting = deadline;
+                continue;
+            }
+            let field = match self.fields.recv_timeout(Duration::from_millis(10)) {
+                Ok(f) => f,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if waiting.elapsed() < Duration::from_secs(3) => continue,
+                Err(_) => break,
+            };
+            waiting = Instant::now();
+            let (pixels, w, h) = field.picture;
+            s.active_scale.store(1, Relaxed);
+            feed_audio(audio, &field.samples, &mut packet, &mut primed);
+            if let Some(tx) = display {
+                if tx.send(Some((pixels, w, h))).is_err() { break; }
+            } else {
+                psx::publish_frame(&s.frames, &s.render, &pixels, w, h, &mut scratch, 4. / 3.);
+            }
+            deadline = field_deadline(deadline, field.period, Instant::now());
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+}
+
 fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<(wgpu::Device,wgpu::Queue)>) -> Result<(), String> {
     // The UI can use a different backend, requiring a full copy per
     // field. Overlap it with the next CPU slice. A rendezvous gives
@@ -574,11 +739,11 @@ fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<(wgp
                     s.loaded.store(true, Relaxed);
                 }
             });
-        run_session(game, s, choice, language, worker.ok().map(|_| DisplayTx { jobs, ready }), audio)
+        run_session(scope, game, s, choice, language, worker.ok().map(|_| DisplayTx { jobs, ready }), audio)
     })
 }
 
-fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<DisplayTx>, audio: psx::AudioQueue) -> Result<(), String> {
+fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Path, s: &Shared, choice: &str, language: u8, display: Option<DisplayTx>, audio: psx::AudioQueue) -> Result<(), String> {
     let dir = root().ok_or("Cannot locate the AES data folder")?;
     let saves = dir.join("saves");
     std::fs::create_dir_all(&saves).map_err(|e| e.to_string())?;
@@ -593,6 +758,9 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
         if s.stop.load(Relaxed) { return Ok(()); }
         std::thread::sleep(Duration::from_millis(5));
     }
+    let mut disc_logo = if warming.is_some() && custom_boot(choice) {
+        DiscLogo::prepare(scope, game, &dir.join("bios"), &saves, language)
+    } else { None };
     core.set_detailed_profile(false);
     core.set_lazy_present(true);
     // VU1 programs run on their own thread with the single-thread results;
@@ -610,8 +778,12 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
     let mut last_flush = deadline;
     // Buffer only the noninteractive start of Auto. Never queue game
     // inputs or the firmware's disc logo behind the animation.
+    let mut speed_start = Instant::now();
+    let mut emulated = Duration::ZERO;
+    #[cfg(test)]
+    let mut audio_counts = (0usize, 0usize, 0usize);
     let mut startup_fields = 0;
-    let mut startup = choice.is_empty() && core.real_bios() && display.is_some();
+    let mut startup = choice == AUTO && core.real_bios() && display.is_some();
     while !s.stop.load(Relaxed) {
         if let Some(req) = writer.take(&s.request, &s.notice) {
             if startup {
@@ -624,15 +796,26 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
                     let (px, w, h) = core.native_preview();
                     writer.save(&states, n, move || (px, w, h, bytes)).err()
                 }
+                psx::StateReq::Load(n) if psx::quick_missing(&states, n) => {
+                    Some(psx::state_empty(n))
+                }
                 psx::StateReq::Load(n) => Some(match std::fs::read(psx::state_path(&states, n))
                     .map_err(|e| e.to_string())
                     .and_then(|b| restore(&mut core, choice, language, game, &dir, psx::unpack_state(&b).1)) {
                     Ok(()) => {
+                        if !core.real_bios() { disc_logo = None; }
+                        // The live worker acknowledges receipt before publishing.
+                        // Drain the pending picture before marking the history cut.
+                        if let Some(tx) = &display { let _ = tx.send(None); }
+                        {
+                            let mut slot = s.frames.lock().unwrap();
+                            slot.history_break = slot.seq;
+                        }
                         audio.lock().unwrap().clear();
                         primed = false;
                         core.refresh_picture();
                         present(&core, s, &mut scratch, display.as_ref());
-                        format!("State loaded from slot {n}")
+                        super::psx::state_loaded(n)
                     }
                     Err(e) => format!("Load state failed: {e}"),
                 }),
@@ -641,6 +824,9 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
                 *s.notice.lock().unwrap() = msg;
             }
             deadline = Instant::now();
+            speed_start = deadline;
+            emulated = Duration::ZERO;
+            s.speed_percent.store(0, Relaxed);
         }
         if s.dump.swap(false, Relaxed) {
             *s.notice.lock().unwrap() = Some(match core.write_dump(&std::env::temp_dir().join("aes_ps2_dumps")) {
@@ -657,6 +843,9 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
             primed = false;
             std::thread::sleep(Duration::from_millis(10));
             deadline = Instant::now();
+            speed_start = deadline;
+            emulated = Duration::ZERO;
+            s.speed_percent.store(0, Relaxed);
             continue;
         }
         let [lo, hi, lx, ly, rx, ry, _, _] = s.input.load(Relaxed).to_le_bytes();
@@ -667,7 +856,10 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
         core.set_present_opts(options);
         core.set_smooth_textures(s.smooth_textures.load(Relaxed));
         let selected = s.scale.load(Relaxed).min(MAX_SCALE);
-        let scale = if core.firmware_logo_active() { 1 } else if selected == 0 {
+        // Keep the startup pass at a stable GPU resolution. The game
+        // resumes the user's scale and starts with a fresh timing window.
+        let intro = core.real_bios() && startup_rom::is_startup(&core.bus.rom);
+        let scale = if intro { 2 } else if core.firmware_logo_active() { 1 } else if selected == 0 {
             auto.level
         } else {
             auto = AutoScale::default();
@@ -680,7 +872,7 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
         let actual = core.active_scale();
         s.active_scale.store(actual, Relaxed);
         let profile = core.take_profile();
-        if selected == 0 && scale == auto.level && core.gpu_active() && !core.firmware_logo_active() {
+        if !intro && selected == 0 && scale == auto.level && core.gpu_active() && !core.firmware_logo_active() {
             auto.observe_scale(actual);
             auto.record(profile.total, profile.gpu_wait, (1e9 / core.refresh_rate()) as u64);
         }
@@ -708,6 +900,12 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
             deadline = Instant::now();
         }
         feed_audio(&audio, &samples, &mut packet, &mut primed);
+        #[cfg(test)]
+        {
+            audio_counts.0 += 1;
+            audio_counts.1 += samples.len()/2;
+            audio_counts.2 += packet.len();
+        }
         // Avoid converting and uploading a multi-megapixel image twice
         // while the GS is still working on its next field.
         if let Some((frame, _, _)) = core.framebuffer_shared() {
@@ -720,6 +918,12 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
             present(&core, s, &mut scratch, display.as_ref());
         }
         if handoff(&mut core, choice, language, game, &dir)? {
+            if let Some(logo) = disc_logo.take() {
+                logo.play(s, &audio, display.as_ref());
+                primed = false;
+                speed_start = Instant::now();
+                emulated = Duration::ZERO;
+            }
             previous = std::sync::Weak::new();
             deadline = Instant::now();
         }
@@ -729,6 +933,21 @@ fn run_session(game: &Path, s: &Shared, choice: &str, language: u8, display: Opt
         }
         let interval = Duration::from_secs_f64(1. / core.refresh_rate());
         let now = Instant::now();
+        emulated += interval;
+        let elapsed = now.duration_since(speed_start);
+        if elapsed >= Duration::from_secs(1) {
+            let percent = (100. * emulated.as_secs_f64() / elapsed.as_secs_f64()).round() as u32;
+            s.speed_percent.store(percent, Relaxed);
+            #[cfg(test)]
+            {
+                eprintln!("PS2 speed={percent}% fields={} elapsed={elapsed:?} rate={:.2} audio={} source={} stretched={} underruns={}",
+                    audio_counts.0,core.refresh_rate(),_stream.is_some(),audio_counts.1,audio_counts.2,
+                    psx::AUDIO_UNDERRUNS.load(Relaxed));
+                audio_counts = (0,0,0);
+            }
+            speed_start = now;
+            emulated = Duration::ZERO;
+        }
         deadline = field_deadline(deadline, interval, now);
         if deadline > now {
             std::thread::sleep(deadline - now);
@@ -1006,6 +1225,129 @@ mod tests {
     }
 
     #[test]
+    fn ps2_custom_is_default_and_not_a_second_auto_bios() {
+        let dir = root().unwrap().join("startup-test");
+        let folder = dir.join("bios");
+        std::fs::create_dir_all(&folder).unwrap();
+        let copy = folder.join("copy.bin");
+        std::fs::write(&copy, startup_rom::IMAGE).unwrap();
+        assert!(dumps(&folder).is_empty());
+        std::thread::scope(|scope| {
+            assert!(DiscLogo::prepare(scope, Path::new("absent.iso"), &folder, &dir.join("saves"), 0).is_none());
+        });
+        let choices = bios_choices();
+        assert_eq!(choices[0], (startup_rom::NAME.into(), String::new()));
+        assert!(choices.iter().any(|(_, id)| id == AUTO));
+        assert!(choices.iter().any(|(_, id)| id == BUILTIN));
+        let game = Path::new("not-mounted.iso");
+        let mut core = boot(game, &dir, "", 0).unwrap();
+        assert!(core.real_bios() && startup_rom::is_startup(&core.bus.rom));
+        assert!(!handoff(&mut core, "", 0, game, &dir).unwrap());
+        flush(&mut core, &dir.join("saves")).unwrap();
+        assert!(!dir.join("saves").exists());
+        std::fs::remove_file(copy).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires PS2_GAME, scratch PS2_TEST_DIR and a hardware GPU"]
+    fn ps2_custom_boot_gpu() {
+        let game = PathBuf::from(std::env::var_os("PS2_GAME").unwrap());
+        let dir = PathBuf::from(std::env::var_os("PS2_TEST_DIR").unwrap());
+        std::fs::create_dir_all(dir.join("saves")).unwrap();
+        let init = prepare_renderer().unwrap();
+        let mut core = boot(&game, &dir, "", 0).unwrap();
+        while !init.is_finished() { std::thread::sleep(Duration::from_millis(5)); }
+        core.set_lazy_present(true);
+        core.set_vu1_thread(true);
+        core.set_renderer_gpu(true);
+        core.set_scale(2);
+        std::thread::scope(|scope| {
+            let folder = std::env::var_os("PS2_TEST_BIOS_DIR").map(PathBuf::from);
+            let logo = folder.as_ref().map(|dir_path| {
+                DiscLogo::prepare(scope, &game, dir_path, &dir.join("saves"), 0).expect("no installed BIOS")
+            });
+            let mut stereo = false;
+            let mut visible = false;
+            let mut fields = 0;
+            let start = Instant::now();
+            while core.real_bios() {
+                fields += 1;
+                assert!(fields <= 302, "startup did not finish");
+                core.run_frame();
+                assert!(core.gpu_active(), "{}", core.gpu_note());
+                let audio = core.take_audio();
+                stereo |= audio.chunks_exact(2).any(|p| p[0] != p[1] && p[0].unsigned_abs().min(p[1].unsigned_abs()) > 500);
+                core.refresh_picture();
+                if fields == 245 {
+                    let (pixels, width, height) = core.framebuffer();
+                    assert_eq!((width, height), (1280, 896));
+                    visible = pixels.iter().filter(|&&p| p & 255 > 160).count() > 10000;
+                }
+                handoff(&mut core, "", 0, &game, &dir).unwrap();
+                if logo.is_some() {
+                    let target = Duration::from_secs_f64(fields as f64 / 60.);
+                    std::thread::sleep(target.saturating_sub(start.elapsed()));
+                }
+            }
+            println!("GPU intro {fields} fields in {:?}, stereo {stereo}, title {visible}", start.elapsed());
+            assert!((299..=302).contains(&fields) && visible && stereo && core.gpu_active());
+            if let Some(logo) = logo {
+                let shared = Shared::default();
+                let audio = psx::AudioQueue::default();
+                let observer = AtomicBool::new(false);
+                let stop = AtomicBool::new(false);
+                std::thread::scope(|observers| {
+                    observers.spawn(|| {
+                        let mut peak = 0;
+                        let mut visible = false;
+                        while !stop.load(Relaxed) {
+                            {
+                                let frame = shared.frames.lock().unwrap();
+                                if frame.w == 640 && frame.h >= 400 {
+                                    visible |= frame.rgba.chunks_exact(4).filter(|p| p[0] > 128).take(1000).count() == 1000;
+                                }
+                            }
+                            for (l, r) in audio.lock().unwrap().drain(..) {
+                                peak = peak.max(l.unsigned_abs()).max(r.unsigned_abs());
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        println!("Firmware logo visible={visible} sound peak={peak}");
+                        observer.store(visible && peak > 100, Relaxed);
+                    });
+                    let start = Instant::now();
+                    logo.play(&shared, &audio, None);
+                    println!("Firmware stage {:?}", start.elapsed());
+                    stop.store(true, Relaxed);
+                });
+                assert!(observer.load(Relaxed));
+            }
+        });
+        assert!(core.iop.as_real().unwrap().hw.sio2.cards[0].is_some());
+        let mut first = None;
+        for i in 1..=900 {
+            core.run_frame();
+            core.refresh_picture();
+            let _ = core.take_audio();
+            if i % 10 != 0 { continue; }
+            assert!(core.gpu_active() && !core.real_bios());
+            let (frame, w, h) = core.framebuffer();
+            if frame.iter().filter(|&&p| p & 255 > 64).take(1000).count() < 1000 { continue; }
+            if *first.get_or_insert_with(|| frame.to_vec()) != frame {
+                println!("Game rendering changed after {i} fields, {w}x{h}");
+                let state = core.save_state();
+                let mut fresh = boot(&game, &dir, "", 0).unwrap();
+                restore(&mut fresh, "", 0, &game, &dir, &state).unwrap();
+                assert!(!fresh.real_bios());
+                return;
+            }
+        }
+        panic!("no changing game picture after handoff: {}", core.debug_report());
+    }
+
+    #[test]
     fn ps2_explicit_bios_stays_in_its_own_folder() {
         for name in ["../other.bin", "/tmp/bios.bin", "missing.bin"] {
             let error = boot(Path::new("game.iso"), Path::new("absent"), name, 0).err().unwrap();
@@ -1027,17 +1369,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         println!("AES PS2 graphics preparation {:?}", preparing.elapsed());
-        for selection in [BUILTIN, "", names[0].as_str()] {
+        for selection in [BUILTIN, AUTO, names[0].as_str()] {
             let mut core = boot(&game, &dir, selection, 0).unwrap();
             assert_eq!(core.real_bios(), selection != BUILTIN);
-            core.set_lazy_present(selection.is_empty());
+            core.set_lazy_present(selection == AUTO);
             core.set_renderer_gpu(true);
             let shared = Shared::default();
             let mut pixels = Vec::new();
             let mut peak = 0;
             let mut visible = false;
             // The firmware logo alone must never pass the game boot check.
-            let fields = if selection.is_empty() { 720 + 720 } else { 6 };
+            let fields = if selection == AUTO { 720 + 720 } else { 6 };
             let mut first_game_frame = None;
             let mut game_advanced = false;
             let mut switched = None;
@@ -1092,7 +1434,7 @@ mod tests {
                     }
                 }
             }
-            if selection.is_empty() {
+            if selection == AUTO {
                 println!("Auto BIOS boot audio peak {peak}, switched at {switched:?}");
                 assert!(switched.is_some() && !core.real_bios());
                 assert_eq!(core.active_scale(), 4);
@@ -1108,7 +1450,7 @@ mod tests {
             assert!(shared.loaded.load(Relaxed));
             let state = core.save_state();
             core.load_state(&state).unwrap();
-            if selection.is_empty() {
+            if selection == AUTO {
                 let mut fresh = boot(&game, &dir, selection, 0).unwrap();
                 restore(&mut fresh, selection, 0, &game, &dir, &state).unwrap();
                 assert!(!fresh.real_bios());

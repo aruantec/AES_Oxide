@@ -336,7 +336,7 @@ fn main() -> eframe::Result<()> {
         }
         eprintln!("{msg}");
     }));
-    let mut settings = settings::load();
+    let settings = settings::load();
     boot_mark("settings loaded");
     // DX12 only — the zero-copy WGC interop imports D3D11 shared
     // textures through wgpu's DX12 backend; on Vulkan the import
@@ -422,21 +422,41 @@ fn main() -> eframe::Result<()> {
             // when crossing differently-scaled monitors.
             #[cfg(windows)]
             win_dpi_defer::install(cc);
-            // Lacrima's first-run default (MainWindow.axaml.cs): when no
-            // ScaleFactor was ever persisted, seed it from the display
-            // DPI scale, clamped to 1.0..=2.0.
-            if !settings.scale_factor_persisted {
-                let ppp = cc
-                    .egui_ctx
-                    .input(|i| i.viewport().native_pixels_per_point)
-                    .unwrap_or(1.0);
-                settings.ui.scale_factor = ppp.clamp(1.0, 2.0);
-            }
             Ok(Box::new(AesRustApp::new(cc, settings)))
         }),
     );
     boot_mark("exit: native teardown complete");
     result
+}
+
+// The reference library occupies about 2350 × 1660 layout units. Viewport
+// dimensions are already in DPI-adjusted points. Fit both axes, with a
+// physical-pixel floor for text on smaller displays. Round only the final
+// percentage to avoid generating a new set of font sizes on every pixel.
+const MIN_UI_PERCENT: f32 = 25.;
+
+fn auto_ui_percent(size: Vec2, ppp: f32) -> f32 {
+    let fit = (size.x / 2350.).min(size.y / 1660.);
+    let readable = 0.48 / ppp.max(1.);
+    (100. * fit.max(readable)).round().clamp(MIN_UI_PERCENT, 100.)
+}
+
+fn migrate_ui_scale(ui: &mut settings::Ui, dpi: f32) {
+    // Older versions saved a manual multiplier of 1 even on untouched
+    // installations. Preserve explicit adjustments at their last actual size.
+    let old = ui.scale_factor.take();
+    let offset = ui.scale_manual.take();
+    let base = dpi.clamp(1., 2.);
+    let changed = offset.map_or_else(
+        || old.is_some_and(|f| (f - base).abs() > 0.001),
+        |m| (m - 1.).abs() > 0.001,
+    );
+    if ui.scale_percent.is_none() && changed {
+        let factor = old.unwrap_or_else(|| base * offset.unwrap_or(1.));
+        ui.scale_percent = Some(100. / factor.clamp(1., 3.));
+    }
+    ui.scale_percent = ui.scale_percent.filter(|n| n.is_finite())
+        .map(|p| p.clamp(MIN_UI_PERCENT, 100.));
 }
 
 /// The mode switch's geometry swap has landed: the window is within
@@ -1097,12 +1117,8 @@ struct AesRustApp {
     /// section (prototype; ROM items land later).
     emu: emulation::EmuView,
     started: std::time::Instant,
-    /// Monitor-DPI base for the global UI scale. Crossing
-    /// differently-scaled monitors flips `native_pixels_per_point`;
-    /// the Win32 subclass swallows mid-drag flips and replays the
-    /// latest at the drop, so a change commits in the same frame the
-    /// ppp lands — the density flip never shows an intermediate size.
-    dpi_base: f32,
+    last_ui_scale: f32,
+    preview_dirty: bool,
 }
 
 /// Selection owner for Delete-key routing — set by whichever view
@@ -2064,22 +2080,10 @@ impl AesRustApp {
 
     fn new(cc: &eframe::CreationContext<'_>, mut settings: settings::Settings) -> Self {
         icons::install_pointer(&cc.egui_ctx);
-        // Migrate a persisted absolute ScaleFactor into the manual
-        // offset: effective = monitor DPI base x manual. A factor that
-        // matched the display maps to 1.0 (pure auto); anything else
-        // keeps the same effective value on this monitor and follows
-        // the base on others.
-        // The monitor DPI base the UI scale multiplies — also the
-        // debounce's starting point (the live base at launch).
-        let dpi_base = cc
-            .egui_ctx
-            .input(|i| i.viewport().native_pixels_per_point)
-            .unwrap_or(1.0)
-            .clamp(1.0, 2.0);
-        if settings.ui.scale_manual.is_none() {
-            settings.ui.scale_manual =
-                Some((settings.ui.scale_factor / dpi_base).clamp(0.3, 3.0));
-        }
+        let dpi = cc.egui_ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.);
+        migrate_ui_scale(&mut settings.ui, dpi);
+        let last_ui_scale = settings.ui.scale_percent.unwrap_or_else(||
+            auto_ui_percent(Vec2::new(settings.window.width, settings.window.height), dpi)) / 100.;
         let defs = app_font_definitions();
         let have_font = defs.font_data.contains_key("consolas-bold");
         let have_light_font = defs.font_data.contains_key("segoe-light");
@@ -2141,7 +2145,8 @@ impl AesRustApp {
             } else {
                 settings.window.x.is_some() && settings.window.y.is_some()
             },
-            dpi_base,
+            last_ui_scale,
+            preview_dirty: false,
             mode_switch: None,
             switch_settle: None,
             wayland: {
@@ -2985,7 +2990,7 @@ impl AesRustApp {
         let raw = ctx.input(|i| i.raw.clone());
         // The UI scale the shell was laid out with — the router
         // mirrors the chrome's title/button geometry from it.
-        let s = 1.0 / self.settings.ui.scale_factor.max(1.0);
+        let s = self.last_ui_scale;
         mw.frame(&raw, s, |u, m| self.ui_body(u, m));
         if mw.take_dirty_save() {
             let w = &mut self.settings.window;
@@ -3117,33 +3122,17 @@ impl AesRustApp {
             }
         }
 
-        // Global UI scale — Lacrima's ScaleFactor/ScalableDecorator: the
-        // content tree is laid out in a virtual space `scale`x the window
-        // and rendered at 1/scale, so interior metrics divide by the
-        // factor (higher value = smaller, denser UI). Quantized to 0.05
-        // so scaled font sizes stay bounded while the slider drags.
-        // Effective = live monitor DPI base x the manual slider offset —
-        // moving the window across displays re-densifies on its own.
-        // The base commits the instant `native_pixels_per_point` flips:
-        // the Win32 subclass swallows every mid-drag DPICHANGED and
-        // replays it at the drop, so a change here is always settled
-        // — committing in the same frame lands the density flip in the
-        // very first rendered frame, with no scale-up-and-back flash.
-        let raw_base = ui
-            .ctx()
-            .input(|i| i.viewport().native_pixels_per_point)
-            .unwrap_or(1.0)
-            .clamp(1.0, 2.0);
-        self.dpi_base = raw_base;
-        let base = self.dpi_base;
-        let scale = (((base * self.settings.ui.scale_manual.unwrap_or(1.0))
-            .clamp(1.0, 3.0)
-            * 20.0)
-            .round()
-            / 20.0)
-            .max(1.0);
-        self.settings.ui.scale_factor = scale;
-        let s = 1.0 / scale;
+        // Mini is a separate shell. Its small bounds must not shrink the
+        // main window settings or make the mini controls unreadable.
+        let dpi = ui.ctx().input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.);
+        let normal_size = if self.settings.window.mini {
+            Vec2::new(self.settings.window.width, self.settings.window.height)
+        } else {
+            cur_size
+        };
+        let auto_percent = auto_ui_percent(normal_size, dpi);
+        let s = self.settings.ui.scale_percent.unwrap_or(auto_percent) / 100.;
+        self.last_ui_scale = s;
         // Fullscreen hides the title bar — the content covers the
         // whole screen.
         let bar_h = if is_fullscreen {
@@ -3197,8 +3186,9 @@ impl AesRustApp {
         );
 
         let alpha_main = self.nav.alpha(View::Main);
+        let home_shader = alpha_main > 0.001 && self.settings.effects.show_shadertoy;
         if let Some(toy) = &mut self.shadertoy {
-            if alpha_main > 0.001 && self.settings.effects.show_shadertoy {
+            if home_shader {
                 ui.painter().add(egui_wgpu::Callback::new_paint_callback(
                     frame_rect,
                     // u_corner is measured in physical px
@@ -3422,6 +3412,7 @@ impl AesRustApp {
             nav,
             settings_open,
             settings_tab,
+            preview_dirty,
             last_save,
             albums,
             album_row,
@@ -3859,7 +3850,7 @@ impl AesRustApp {
             }
             ui.ctx().request_repaint();
         }
-        // While the settings overlay is open (or sliding) nothing
+        // While the settings overlay is open (or fading) nothing
         // behind it accepts input — including the carousel's raw
         // pointer paths that bypass egui's widget hit routing.
         let overlay_slide =
@@ -4613,6 +4604,7 @@ impl AesRustApp {
                     && !egui::Popup::is_any_open(ui.ctx())
                     && !emu.editor.is_open()
                     && !emu.patches.is_open()
+                    && !emu.cemu_packs.is_open()
                     && !emu.cfg_ov.is_open()
                     && !emu.prof_prompt.is_open()
                     && !emu.render_open
@@ -4797,6 +4789,7 @@ impl AesRustApp {
                 if view_interactive
                     && nav.target() == View::Recomp
                     && !decomp.render_open
+                    && !decomp.picker_open()
                     && !ui.ctx().text_edit_focused()
                 {
                     let dcap_up =
@@ -5105,7 +5098,7 @@ impl AesRustApp {
                     || app_exit.open || shader_upd.open
                 {
                     // Holding Escape after cancelling a drag must not also navigate back.
-                    let esc = ui.ctx().input_mut(|i| {
+                    let esc = !egui::Popup::is_any_open(ui.ctx()) && ui.ctx().input_mut(|i| {
                         let fresh = i.events.iter().any(|e| matches!(e, egui::Event::Key {
                             key: egui::Key::Escape, pressed: true, repeat: false, ..
                         }));
@@ -5752,8 +5745,7 @@ impl AesRustApp {
                     }
                 }
 
-                // Settings overlay slides in from the right over whatever
-                // view is showing (Lacrima's SettingsOverlay, not a view).
+                // Fade over the entire content area, leaving window controls available.
                 let fx_before = (
                     settings.effects.show_lacrima,
                     settings.effects.lacrima_count,
@@ -5761,7 +5753,7 @@ impl AesRustApp {
                     settings.effects.animate_title,
                     settings.effects.show_shadertoy,
                     settings.effects.shadertoy.clone(),
-                    settings.ui.scale_factor,
+                    settings.ui.scale_percent,
                     settings.spectrum.clone(),
                     settings.carousel.clone(),
                     settings.audio.clone(),
@@ -5774,7 +5766,10 @@ impl AesRustApp {
                 let title_bar_before = settings.effects.show_album_title_bar;
                 let ui_before = (settings.ui.progress_knob, settings.ui.mini_btn_scale, settings.ui.custom_cursor, settings.effects.song_tint);
                 let slide = overlay_slide;
-                if slide > 0.001 {
+                let panel_scale = egui::Id::unique("settings-overlay-s");
+                if slide <= 0.001 {
+                    ui.ctx().data_mut(|d| d.remove::<f32>(panel_scale));
+                } else {
                     // Freeze the overlay's own scale while it's open —
                     // the Scaling slider lives inside this panel, so
                     // laying it out with the live `s` resizes the
@@ -5783,19 +5778,16 @@ impl AesRustApp {
                     // app behind still rescales live; the panel picks
                     // up the new factor on reopen.
                     let overlay_s = ui.ctx().data_mut(|d| {
-                        let id = egui::Id::unique("settings-overlay-s");
-                        if slide <= 0.05 {
-                            d.insert_temp(id, s);
-                            s
-                        } else {
-                            d.get_temp::<f32>(id).unwrap_or(s)
-                        }
+                        *d.get_temp_mut_or_insert_with(panel_scale, || {
+                            // Keep the recovery control usable even at minimum zoom.
+                            let fit = (content.width() / 1510.).min(content.height() / 860.).min(1.);
+                            s.max(fit).max(0.75 / dpi.max(1.)).min((content.width() / 520.).max(0.25))
+                        })
                     });
-                    settings_overlay(
+                    let preview = settings_overlay(
                         ui,
                         content,
                         ease_out_cubic(slide),
-                        radius,
                         oxide_accent,
                         settings_tab,
                         settings_open,
@@ -5805,8 +5797,19 @@ impl AesRustApp {
                         upd,
                         shadertoy.as_ref().map(|t| t.names()).unwrap_or(&[]),
                         overlay_s,
-                        base,
+                        auto_percent,
+                        song_palette,
                     );
+                    if let Some(preview) = preview {
+                        let title = playing_track.as_deref().filter(|_| player_info.visible)
+                            .map(|path| carousel.display_for(path).0);
+                        preview.paint(ui, frame_rect, s, ease_out_cubic(slide), shadertoy.as_mut(),
+                            home_shader, &settings.effects, icons, clock, player_widget,
+                            playing_cover.as_ref().map(|cover| &cover.texture),
+                            player.as_ref().map_or(0., |p| p.position().as_secs_f64()),
+                            player.as_ref().map_or(0., |p| p.duration().as_secs_f64()),
+                            title.as_deref().map(|text| (player_info.rect, text)));
+                    }
                 }
                 if *settings_open && ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
                     *settings_open = false;
@@ -5896,7 +5899,7 @@ impl AesRustApp {
                         settings.effects.animate_title,
                         settings.effects.show_shadertoy,
                         settings.effects.shadertoy.clone(),
-                        settings.ui.scale_factor,
+                        settings.ui.scale_percent,
                         settings.spectrum.clone(),
                         settings.carousel.clone(),
                         settings.audio.clone(),
@@ -5976,7 +5979,11 @@ impl AesRustApp {
                 // synchronous file write mid slider/EQ drag stalls a frame.
                 let save_due = last_save.elapsed().as_millis() > 500;
                 let held = ui.ctx().input(|i| i.pointer.primary_down());
-                if ended
+                // A slider changes on press/drag, often not on the release
+                // frame. Keep the pending edit until it has actually been saved.
+                *preview_dirty |= fx_before.6 != settings.ui.scale_percent
+                    || fx_before.7 != settings.spectrum || fx_before.8 != settings.carousel;
+                if ended || (*preview_dirty && !held)
                     || (!held
                         && !clock.dragging
                         && !player_widget.dragging
@@ -5985,6 +5992,7 @@ impl AesRustApp {
                         && save_due)
                 {
                     settings::save(settings);
+                    *preview_dirty = false;
                     *last_save = std::time::Instant::now();
                 }
 
@@ -8008,7 +8016,7 @@ fn ease_out_cubic(t: f32) -> f32 {
 }
 
 const SETTINGS_TABS: [&str; 5] = [
-    "UI",
+    "Interface",
     "Emulation",
     "Updates",
     "Audio",
@@ -8019,46 +8027,163 @@ const SETTINGS_TABS: [&str; 5] = [
 const EMU_SETTINGS_TAB: usize = 1;
 const CAROUSEL_SETTINGS_TAB: usize = 4;
 
-/// Greedy row-packing for the settings tab strip: tabs go into the
-/// current row until the next one would exceed `strip_w`, then a new
-/// row starts. A lone tab wider than the strip gets its own row.
-fn pack_tab_rows(widths: &[f32], gap: f32, strip_w: f32) -> Vec<Vec<usize>> {
-    let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
-    let mut row_w = 0.0;
-    for (i, &tw) in widths.iter().enumerate() {
-        if row_w > 0.0 && row_w + gap + tw > strip_w {
-            rows.push(Vec::new());
-            row_w = 0.0;
-        }
-        if row_w > 0.0 {
-            row_w += gap;
-        }
-        row_w += tw;
-        rows.last_mut().unwrap().push(i);
+// Keep motion relative to the selected page. On another click, add one
+// page to the remaining distance so even a reversal starts where we are.
+#[derive(Clone, Copy, Default)]
+struct SettingsSlide {
+    distance: f32,
+    start: f64,
+}
+
+impl SettingsSlide {
+    fn offset(self, now: f64) -> f32 {
+        let t = ((now - self.start) / 0.26).clamp(0., 1.) as f32;
+        self.distance * (1. - ease_out_cubic(t))
     }
-    rows
+
+    fn step(&mut self, now: f64, dir: i32) {
+        self.distance = self.offset(now) + dir as f32;
+        self.start = now;
+    }
+}
+
+fn settings_pages(mini: bool) -> &'static [usize] {
+    if mini { &[0, 2, 3] } else { &[0, EMU_SETTINGS_TAB, 2, 3, CAROUSEL_SETTINGS_TAB] }
+}
+
+// At most two neighbors intersect the viewport, including across the wrap.
+fn visible_settings(pages: &[usize], index: usize, offset: f32) -> impl Iterator<Item = (usize, f32)> + '_ {
+    let first = (-offset).floor() as i32;
+    (first..=first + 1).filter_map(move |i| {
+        let x = offset + i as f32;
+        let page = (index as i32 + i).rem_euclid(pages.len() as i32) as usize;
+        (x.abs() < 1.).then_some((pages[page], x))
+    })
+}
+
+/// Keep the page IDs stable when Emulation and Carousel are hidden in mini.
+fn settings_header(ui: &mut egui::Ui, panel: Rect, s: f32, t: f32, accent: Color32,
+                   mini: bool, tab: &mut usize, open: &mut bool) -> (usize, f32) {
+    let pages = settings_pages(mini);
+    let now = ui.input(|i| i.time);
+    let id = ui.scope_id().with(("settings-slide", mini));
+    let mut slide = ui.ctx().data(|d| d.get_temp::<SettingsSlide>(id)).unwrap_or_default();
+    let mut index = pages.iter().position(|v| *v == *tab).unwrap_or(0);
+    let p = ui.painter().clone();
+    let center = panel.center_top() + Vec2::Y * 36. * s;
+    let ink = Color32::WHITE.gamma_multiply(t);
+    let tint = accent.gamma_multiply(t);
+    let band = Rect::from_min_size(panel.min, Vec2::new(panel.width(), 72. * s));
+    p.rect_filled(band, 0., Color32::from_black_alpha((55. * t) as u8));
+    p.hline(panel.x_range(), band.bottom(), Stroke::new(1., tint.gamma_multiply(0.22)));
+    let wide = panel.width() >= 710. * s;
+    let side = panel.width() >= 1240. * s;
+    let shift = if wide { 184. } else { 124. } * s;
+    if wide {
+        p.text(band.left_center() + Vec2::X * 28. * s, Align2::LEFT_CENTER, "Settings",
+            carousel::oxide::bold(&p, 26. * s), ink);
+    }
+    for dir in [-1, 1, 0] {
+        let c = if dir == 0 { band.right_center() - Vec2::X * 40. * s }
+            else if side {
+                panel.center() + Vec2::X * (panel.width() * 0.5 - 36. * s) * dir as f32
+            } else { center + Vec2::X * shift * dir as f32 };
+        let rect = Rect::from_center_size(c, Vec2::splat(52. * s));
+        let r = ui.interact(rect, ui.scope_id().with(("settings-nav", dir)), Sense::click());
+        if r.clicked() {
+            if dir == 0 { *open = false; }
+            else {
+                index = (index as i32 + dir).rem_euclid(pages.len() as i32) as usize;
+                slide.step(now, dir);
+                ui.ctx().data_mut(|d| d.insert_temp(id, slide));
+            }
+        }
+        let hot = r.hovered() || r.has_focus();
+        if r.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+        p.circle(c, 21. * s, tint.gamma_multiply(if hot { 0.18 } else { 0.045 }),
+            Stroke::new(1., tint.gamma_multiply(if hot { 0.95 } else { 0.23 })));
+        let edge = Stroke::new((2.3 * s).max(1.), if hot { ink } else { tint });
+        if dir == 0 {
+            for dx in [-7., 7.] {
+                let v = Vec2::new(dx, 7.) * s;
+                p.line_segment([c - v, c + v], edge);
+            }
+        } else {
+            let dx = dir as f32 * 4.5;
+            p.add(Shape::line(vec![c + Vec2::new(-dx, -9.) * s, c + Vec2::X * dx * s,
+                c + Vec2::new(-dx, 9.) * s], edge));
+        }
+    }
+    *tab = pages[index];
+    let offset = slide.offset(now);
+    if offset != 0. { ui.ctx().request_repaint(); }
+    let mut weights = [0.; SETTINGS_TABS.len()];
+    let title = p.with_clip_rect(Rect::from_center_size(center, Vec2::new(2. * (shift - 28. * s), band.height())));
+    for (page, x) in visible_settings(pages, index, offset) {
+        let weight = 1. - x.abs();
+        weights[page] = weight;
+        title.text(center + Vec2::new(x * 200., -6.) * s, Align2::CENTER_CENTER, SETTINGS_TABS[page],
+            carousel::oxide::bold(&p, 27. * s), ink.gamma_multiply(weight));
+    }
+    for (i, &page) in pages.iter().enumerate() {
+        let x = i as f32 - (pages.len() - 1) as f32 * 0.5;
+        let dot = center + Vec2::new(x * 21., 19.) * s;
+        let weight = weights[page];
+        p.rect_filled(Rect::from_center_size(dot, Vec2::new(6. + 11. * weight, 6.) * s),
+            3. * s, ink.gamma_multiply(0.36).lerp_to_gamma(tint, weight));
+    }
+    (index, offset)
 }
 
 fn settings_accent(song: Option<Color32>) -> Color32 {
     song.unwrap_or(Color32::from_gray(210))
 }
 
-fn settings_backdrop(p: &egui::Painter, panel: Rect, s: f32, song: Option<Color32>, accent: Color32) {
-    let charcoal = Color32::from_gray(29);
-    let top = song.map_or(charcoal, |c| charcoal.lerp_to_gamma(c, 0.075));
-    carousel::oxide::sheen(p, panel, 0., top.gamma_multiply(0.95),
-        Color32::from_gray(15).gamma_multiply(0.97));
-    p.vline(panel.left(), panel.y_range(), Stroke::new(s.max(1.), accent.gamma_multiply(0.34)));
+fn settings_backdrop(p: &egui::Painter, panel: Rect, song: Option<Color32>) {
+    let p = p.with_clip_rect(panel);
+    emulation::ice_surface(&p, panel, 244);
+    if let Some(color) = song {
+        p.rect_filled(panel, 0., color.gamma_multiply(0.055));
+    }
 }
 
-/// Lacrima's `SettingsOverlay`: a dark panel that slides in from the right
-/// edge of the content area, with a tab strip and the app version pinned
-/// to the bottom-right.
+/// Leave space for the page arrows only when both columns can still fit.
+fn settings_frame(panel: Rect, s: f32) -> Rect {
+    let gutter = if panel.width() >= 1240. * s { 72. } else { 14. };
+    panel.shrink2(Vec2::new(gutter * s, 0.))
+}
+
+fn settings_columns(area: Rect, s: f32, fraction: f32, min_left: f32, min_right: f32) -> (Rect, Option<Rect>) {
+    let gap = 20. * s;
+    let width = area.width() - gap;
+    if width < (min_left + min_right) * s { return (area, None); }
+    let cut = area.left() + (width * fraction).clamp(min_left * s, (width - min_right * s).max(min_left * s));
+    (Rect::from_min_max(area.min, Pos2::new(cut, area.bottom())),
+     Some(Rect::from_min_max(Pos2::new(cut + gap, area.top()), area.max)))
+}
+
+fn settings_glass(ui: &egui::Ui, rect: Rect, s: f32, t: f32) {
+    if !rect.is_positive() { return; }
+    let accent = ui.visuals().selection.stroke.color;
+    let p = ui.painter();
+    let r = 18. * s;
+    p.rect_filled(rect.translate(Vec2::Y * 5. * s), r, Color32::from_black_alpha((38. * t) as u8));
+    p.rect_filled(rect, r, Color32::from_rgba_unmultiplied(7, 14, 23, (179. * t) as u8));
+    p.rect_stroke(rect, r, Stroke::new(s.max(1.), accent.gamma_multiply(0.20 * t)), StrokeKind::Inside);
+}
+
+fn settings_scroll(ui: &mut egui::Ui, rect: Rect, id: &str, content: impl FnOnce(&mut egui::Ui)) {
+    if !rect.is_positive() { return; }
+    let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect));
+    child.shrink_clip_rect(rect);
+    egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false])
+        .animated(false).show(&mut child, content);
+}
+
 fn settings_overlay(
     ui: &mut egui::Ui,
     content: Rect,
     t: f32,
-    radius: u8,
     song: Option<Color32>,
     tab: &mut usize,
     open: &mut bool,
@@ -8068,162 +8193,52 @@ fn settings_overlay(
     upd: &mut AppUpd,
     toy_names: &[String],
     scale: f32,
-    // The debounced monitor-DPI base — the Scaling slider's
-    // manual-offset math must use the same base the live `s` does.
-    dpi_base: f32,
-) {
-    // The footer holds the 320*s directory button plus the right-anchored
-    // version block; below ~480*s they overlap, which the old 240px floor
-    // allowed in the mini shell.
-    // min().max() order matters: on a window narrower than 520*s the
-    // floor exceeds the content width — clamp() would panic — so cap
-    // the floor at the content width and the panel fills the window.
-    let w = (content.width() * 0.38)
-        .max((520.0 * scale).min(content.width()))
-        .min(content.width());
-    // The panel starts below the title-bar separator — sitting flush
-    // would cover the stroke's lower half. In the mini shell the
-    // separator sits on the raised chrome band, above content.min.y.
-    let sep = (1.5 * scale).max(1.0);
-    let sep_y = if settings.window.mini {
-        content.min.y - (MINI_TITLE_BAR_HEIGHT - MINI_CHROME_HEIGHT) * scale
-    } else {
-        content.min.y
-    };
-    let panel = Rect::from_min_max(
-        Pos2::new(content.max.x - w * t, sep_y + sep),
-        content.max,
-    );
-    // Tab bodies and the footer lay out against a fixed-width rect that
-    // translates with the slide: `panel.max.x` stays pinned to the window
-    // edge while `panel.min.x` moves, so content anchored to it would
-    // squash horizontally instead of sliding out rigidly (the way the UI
-    // tab's fixed-size controls do).
-    let mut body_panel =
-        Rect::from_min_max(panel.min, Pos2::new(panel.min.x + w, panel.max.y));
-    // The mini panel starts inside the bar's free strip (above the
-    // content scope's clip) — widen the clip so the fill isn't cut.
-    let painter = ui
-        .painter()
-        .clone()
-        .with_clip_rect(ui.clip_rect().union(panel));
-
-    // Clicking the exposed content left of the panel closes it; the panel
-    // itself swallows clicks so they don't reach the view underneath.
-    let outside = Rect::from_min_max(content.min, Pos2::new(panel.min.x, content.max.y));
-    if ui
-        .interact(outside, ui.scope_id().with("settings-outside"), Sense::click())
-        .clicked()
-    {
-        *open = false;
-    }
-    ui.interact(panel, ui.scope_id().with("settings-panel"), Sense::click());
-
-    // In the mini shell the panel sits over the cover-color gradient, so
-    // keep it translucent enough for that tint to bleed through.
+    auto_percent: f32,
+    song_palette: Option<&[Color32]>,
+) -> Option<ShaderPreview> {
+    if !content.is_positive() { return None; }
+    let panel = content;
     let mini = settings.window.mini;
-    let accent = settings_accent(song);
-    if mini {
-        painter.rect_filled(panel, CornerRadius { se: radius, ..Default::default() },
-            Color32::from_black_alpha((200. * t) as u8));
-        painter.vline(panel.left(), panel.y_range(), Stroke::new(1., Color32::from_gray(50).gamma_multiply(t)));
-    } else {
-        let mut glass = painter.with_clip_rect(panel);
-        glass.multiply_opacity(t);
-        settings_backdrop(&glass, body_panel, scale, song, accent);
-    }
-
-    let font = if mini { FontId::proportional(30. * scale) }
-        else { carousel::oxide::bold(&painter, 25. * scale) };
-    let gap = if mini { 28. } else { 20. } * scale;
-    let row_h = 44. * scale;
-    let pad = if mini { 15. } else { 24. } * scale;
-    let tab_top = 14. * scale;
-    // The mini shell drops the Emulation and Carousel tabs; indices
-    // stay real SETTINGS_TABS positions so a persisted selection
-    // survives switching shells. A persisted hidden tab falls back
-    // to UI.
-    let hidden = |i: usize| i == EMU_SETTINGS_TAB || i == CAROUSEL_SETTINGS_TAB;
-    if *tab >= SETTINGS_TABS.len() || (settings.window.mini && hidden(*tab)) {
-        *tab = 0;
-    }
-    let vis_tabs: Vec<usize> = (0..SETTINGS_TABS.len())
-        .filter(|&i| !(settings.window.mini && hidden(i)))
-        .collect();
-    let vis_widths: Vec<f32> = vis_tabs
-        .iter()
-        .map(|&i| {
-            painter
-                .layout_no_wrap(SETTINGS_TABS[i].to_string(), font.clone(), Color32::WHITE)
-                .rect
-                .width()
-        })
-        .collect();
-    let strip_w = body_panel.width() - 2.0 * pad;
-    let rows = pack_tab_rows(&vis_widths, gap, strip_w);
-    for (r, row) in rows.iter().enumerate() {
-        let mut x = panel.min.x + pad;
-        let y = panel.min.y + tab_top + r as f32 * row_h;
-        for &vi in row {
-            let i = vis_tabs[vi];
-            let text_w = vis_widths[vi];
-            let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(text_w, row_h));
-            let resp = ui.interact(rect, ui.scope_id().with(("settings-tab", i)), Sense::click());
-            let color = if i == *tab {
-                if mini { Color32::WHITE } else { accent }
-            } else if resp.hovered() {
-                Color32::from_gray(200)
-            } else {
-                if mini { Color32::from_gray(140) } else { Color32::from_gray(170) }
-            };
-            painter.text(
-                if mini { rect.min } else { rect.left_center() },
-                if mini { Align2::LEFT_TOP } else { Align2::LEFT_CENTER },
-                SETTINGS_TABS[i],
-                font.clone(),
-                color.gamma_multiply(t),
-            );
-            if i == *tab {
-                painter.line_segment(
-                    [
-                        Pos2::new(x, rect.max.y - 2.0 * scale),
-                        Pos2::new(x + text_w, rect.max.y - 2.0 * scale),
-                    ],
-                    Stroke::new(2.0 * scale, color.gamma_multiply(t)),
-                );
-            }
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if resp.clicked() {
-                *tab = i;
-            }
-            x += text_w + gap;
+    let scale = scale.min(panel.width() / 568.).min(panel.height() / 380.);
+    let accent = song.unwrap_or(carousel::oxide::ICE);
+    let painter = ui.painter().with_clip_rect(panel);
+    ui.interact(panel, ui.scope_id().with("settings-panel"), Sense::click());
+    let mut glass = painter.clone();
+    glass.multiply_opacity(t);
+    settings_backdrop(&glass, panel, song);
+    let (index, offset) = settings_header(ui, panel, scale, t, accent, mini, tab, open);
+    let pad = 24. * scale;
+    let viewport = settings_frame(panel, scale);
+    let mut preview = None;
+    for (page, x) in visible_settings(settings_pages(mini), index, offset) {
+        let frame = viewport.translate(Vec2::X * x * (viewport.width() + pad));
+        let mut body = ui.new_child(UiBuilder::new().id_salt(("settings-body", page)).max_rect(frame));
+        body.visuals_mut().selection.stroke.color = accent;
+        body.shrink_clip_rect(viewport.expand(8. * scale));
+        if offset != 0. {
+            // Moving controls must never catch a second click on an arrow.
+            body.disable();
+            body.set_opacity(1.);
         }
-    }
-    // Extra rows push the body down — the bottom-pinned footer stays.
-    if rows.len() > 1 {
-        let dy = (rows.len() - 1) as f32 * row_h;
-        body_panel = Rect::from_min_max(
-            Pos2::new(body_panel.min.x, body_panel.min.y + dy),
-            body_panel.max,
-        );
-    }
-
-    // Scope the accent to settings, including child widgets in scrollable tabs.
-    let mut body = ui.new_child(UiBuilder::new().id_salt("settings-body").max_rect(body_panel));
-    body.visuals_mut().selection.stroke.color = if mini { Color32::from_rgb(18, 192, 240) } else { accent };
-    let ui = &mut body;
-    if *tab == 0 {
-        ui_tab_effects(ui, body_panel, t, settings, toy_names, scale, dpi_base);
-    } else if *tab == 1 {
-        emulation::settings_tab(ui, body_panel, t, emu, &mut settings.emulation, scale);
-    } else if *tab == 2 {
-        ui_tab_updates(ui, body_panel, t, upd, settings, scale);
-    } else if *tab == 3 {
-        ui_tab_audio(ui, body_panel, t, settings, scale);
-    } else if *tab == 4 {
-        ui_tab_carousel(ui, body_panel, t, settings, transport, scale);
+        let ui = &mut body;
+        match page {
+            0 => preview = ui_tab_effects(ui, frame, t, settings, toy_names, scale, auto_percent),
+            1 => emulation::settings_tab(ui, frame, t, emu, &mut settings.emulation, scale),
+            2 => ui_tab_updates(ui, frame, t, upd, settings, scale),
+            3 => ui_tab_audio(ui, frame, t, settings, scale, song_palette),
+            _ => {
+                let (controls, preview) = settings_columns(frame, scale, 0.39, 500., 425.);
+                settings_glass(ui, controls.shrink2(Vec2::new(0., 88. * scale)), scale, t);
+                let area = preview.map(|r| {
+                    let r = r.shrink2(Vec2::new(0., 88. * scale));
+                    let at = r.center_top() + Vec2::Y * 20. * scale;
+                    ui.painter().text(at, Align2::CENTER_CENTER, "Live preview",
+                        FontId::proportional(19. * scale), Color32::from_gray(215).gamma_multiply(t));
+                    Rect::from_min_max(r.min + Vec2::Y * 48. * scale, r.max)
+                });
+                ui_tab_carousel(ui, controls, t, settings, transport, emu, scale, area);
+            }
+        }
     }
 
     // Footer row (Margin 15,8,12,6, top border): separator above the
@@ -8231,7 +8246,7 @@ fn settings_overlay(
     painter.line_segment(
         [
             Pos2::new(panel.min.x + pad, panel.max.y - 70.0 * scale),
-            Pos2::new(body_panel.max.x - pad, panel.max.y - 70.0 * scale),
+            Pos2::new(panel.max.x - pad, panel.max.y - 70.0 * scale),
         ],
         Stroke::new(1.0, accent.gamma_multiply(0.21 * t)),
     );
@@ -8281,24 +8296,110 @@ fn settings_overlay(
     }
 
     painter.text(
-        Pos2::new(body_panel.max.x - 24.0 * scale, panel.max.y - 46.0 * scale),
+        Pos2::new(panel.max.x - 24.0 * scale, panel.max.y - 46.0 * scale),
         Align2::RIGHT_CENTER,
         "CURRENT VERSION",
         FontId::proportional(12.0 * scale),
         Color32::from_gray(170).gamma_multiply(t),
     );
     painter.text(
-        Pos2::new(body_panel.max.x - 24.0 * scale, panel.max.y - 26.0 * scale),
+        Pos2::new(panel.max.x - 24.0 * scale, panel.max.y - 26.0 * scale),
         Align2::RIGHT_CENTER,
         updater::current_version(),
         FontId::proportional(16.0 * scale),
         Color32::from_gray(200).gamma_multiply(t),
     );
+    preview
 }
 
-/// UI tab content: the "Scaling" slider (Lacrima's ScaleFactor), the
+/// Interface page: UI size and reset, the
 /// "Effects" and "ShaderToy" sections, then the port-only "Albums"
 /// section (strip title-bar visibility).
+/// Two independent glass surfaces when there is room. Narrow windows keep
+/// both groups in a single scroll flow so the second group stays reachable.
+#[derive(Clone, Copy, PartialEq)]
+enum SettingsPane { Left, Right, Stacked }
+
+fn settings_pair(ui: &mut egui::Ui, panel: Rect, s: f32, t: f32, fraction: f32,
+                 mut rows: impl FnMut(&mut egui::Ui, SettingsPane)) {
+    let area = panel.shrink2(Vec2::new(0., 88. * s));
+    let (a, b) = settings_columns(area, s, fraction, 530., 530.);
+    let mut draw = |rect, id, pane| {
+        settings_glass(ui, rect, s, t);
+        settings_scroll(ui, rect, id, |ui| rows(ui, pane));
+    };
+    draw(a, "preferences", if b.is_some() { SettingsPane::Left } else { SettingsPane::Stacked });
+    if let Some(b) = b { draw(b, "details", SettingsPane::Right); }
+}
+
+/// The settings scroll area owns the clip. Paint after its dropdown releases
+/// the shader-name borrow, with the same renderer, artwork and widget positions.
+struct ShaderPreview {
+    rect: Rect,
+    clip: Rect,
+}
+
+impl ShaderPreview {
+    #[allow(clippy::too_many_arguments)]
+    fn paint(self, ui: &mut egui::Ui, frame: Rect, scale: f32, fade: f32,
+             toy: Option<&mut shadertoy::Shadertoy>, mirror: bool, effects: &settings::Effects,
+             icons: &icons::MenuIcons, clock: &widgets::ClockWidget, deck: &mut widgets::PlayerWidget,
+             cover: Option<&egui::TextureHandle>, position: f64, duration: f64, track: Option<(Rect, &str)>) {
+        let rect = self.rect;
+        let map = egui::emath::RectTransform::from_to(frame, rect);
+        let mut sample = ui.new_child(UiBuilder::new().id_salt("home-preview").max_rect(rect));
+        sample.shrink_clip_rect(self.clip.intersect(rect));
+        sample.set_opacity(fade);
+        let p = sample.painter().clone();
+        p.rect_filled(rect, 0., Color32::BLACK);
+        let deck_rect = map.transform_rect(deck.rect);
+        let disc = (deck.visible && deck_rect.is_positive()).then(|| widgets::disc_layout(deck_rect));
+        let message = if let Some(toy) = toy {
+            if !toy.selection_failed() || toy.current() != effects.shadertoy {
+                ui.ctx().request_repaint();
+            }
+            if toy.current() != effects.shadertoy {
+                toy.select(&effects.shadertoy);
+                // An already queued home pass still belongs to the old selection.
+                if mirror { return; }
+            }
+            if toy.selection_failed() {
+                Some("Unable to load this shader")
+            } else if toy.preview(&p, rect, mirror, fade, effects.song_tint, disc) {
+                None
+            } else {
+                Some("Preparing shader…")
+            }
+        } else {
+            Some("Shader preview unavailable")
+        };
+        if let Some(text) = message {
+            p.text(rect.center(), Align2::CENTER_CENTER, text,
+                FontId::proportional((rect.height() * 0.055).clamp(11., 20.)), Color32::LIGHT_GRAY);
+        } else {
+            let k = rect.width() / frame.width();
+            main_menu(&mut sample, icons, &mut [0.; 4], false, scale * k, song_tint(ui.ctx()));
+            clock.preview(&p, map.transform_rect(clock.rect));
+            deck.preview(&p, deck_rect, cover, position, duration);
+            if let Some((info, title)) = track {
+                let info = map.transform_rect(info);
+                let font = carousel::oxide::bold(&p, (info.height() * 0.18).max(1.));
+                p.text(info.center(), Align2::CENTER_CENTER, ellipsize(&p, title, &font, info.width()), font, Color32::WHITE);
+            }
+            if !effects.show_shadertoy {
+                let label = "Preview only";
+                let font = FontId::proportional((rect.height() * 0.05).clamp(11., 17.));
+                let at = rect.right_top() + Vec2::new(-10., 8.);
+                let galley = p.layout_no_wrap(label.into(), font, Color32::WHITE);
+                let box_rect = Align2::RIGHT_TOP.anchor_size(at, galley.size());
+                p.rect_filled(box_rect.expand(4.), 4., Color32::from_black_alpha(190));
+                p.galley(box_rect.min, galley, Color32::WHITE);
+            }
+        }
+        p.rect_stroke(rect, 0., Stroke::new(1., carousel::oxide::highlight(p.ctx()).gamma_multiply(0.42)), StrokeKind::Inside);
+    }
+}
+
 fn ui_tab_effects(
     ui: &mut egui::Ui,
     panel: Rect,
@@ -8306,23 +8407,20 @@ fn ui_tab_effects(
     settings: &mut settings::Settings,
     toy_names: &[String],
     s: f32,
-    // The debounced monitor-DPI base behind `s` — the Scaling
-    // slider's manual-offset math works against the same value.
-    dpi_base: f32,
-) {
-    // Keep the tabs and footer fixed when the extra rows exceed the panel height.
-    let body = Rect::from_min_max(panel.min + Vec2::Y * (78. * s), panel.max - Vec2::Y * (74. * s));
-    if !body.is_positive() { return; }
-    let mut child = ui.new_child(UiBuilder::new().max_rect(body));
-    child.shrink_clip_rect(body);
-    egui::ScrollArea::vertical().id_salt("effects-scroll").auto_shrink([false, false])
-        .show(&mut child, |ui| effects_rows(ui, t, settings, toy_names, s, dpi_base));
+    auto_percent: f32,
+) -> Option<ShaderPreview> {
+    let mut preview = None;
+    settings_pair(ui, panel, s, t, 0.49, |ui, pane| {
+        preview = effects_rows(ui, t, settings, toy_names, s, auto_percent, pane);
+    });
+    preview
 }
 
 fn effects_rows(
     ui: &mut egui::Ui, t: f32, settings: &mut settings::Settings,
-    toy_names: &[String], s: f32, dpi_base: f32,
-) {
+    toy_names: &[String], s: f32, auto_percent: f32, pane: SettingsPane,
+) -> Option<ShaderPreview> {
+    let mut preview = None;
     let painter = ui.painter().clone();
     let panel = ui.max_rect();
     let x = panel.min.x + 30.0 * s;
@@ -8339,93 +8437,6 @@ fn effects_rows(
         );
     };
 
-    // "Scaling" — header FontSize 30, then PillProgressSlider
-    // 260x28 / track 16 with the "0.00X" readout (FontSize 20, margin 8).
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "Scaling",
-        FontId::proportional(30.0 * s),
-        Color32::WHITE.gamma_multiply(t),
-    );
-    y += 46.0 * s;
-    let scale_track =
-        Rect::from_min_size(Pos2::new(x, y + 6.0 * s), Vec2::new(260.0 * s, 16.0 * s));
-    let mut factor = settings.ui.scale_factor;
-    if pill_slider(
-        ui,
-        scale_track,
-        "ui-scale",
-        &mut factor,
-        1.0,
-        3.0,
-        0.01,
-        t,
-        None,
-    ) {
-        // The slider edits the effective factor — persist the offset
-        // from this monitor's DPI base so the auto scale still applies
-        // when the window lands on a differently-scaled display.
-        settings.ui.scale_manual = Some((factor / dpi_base).clamp(0.3, 3.0));
-        settings.ui.scale_factor = factor;
-    }
-    painter.text(
-        Pos2::new(scale_track.max.x + 8.0 * s, scale_track.center().y),
-        Align2::LEFT_CENTER,
-        format!("{:.2}X", settings.ui.scale_factor),
-        label.clone(),
-        Color32::from_gray(225).gamma_multiply(t),
-    );
-    y += 43.0 * s;
-
-    // "Mini buttons" — the mini shell's media-controls scale on top
-    // of its bar-height sizing; only relevant (and only shown) while
-    // the mini shell is active. The 1.5 ceiling keeps the play button
-    // inside the bar: PLAY_BTN x CTRL_K x 1.5 = 82.5% of its height;
-    // 0.7 is the "slightly smaller than tuned" floor.
-    if settings.window.mini {
-        text(&painter, y, "Mini buttons");
-        y += 30.0 * s;
-        let btn_track = Rect::from_min_size(Pos2::new(x, y), Vec2::new(260.0 * s, 16.0 * s));
-        let mut bs = settings.ui.mini_btn_scale;
-        if pill_slider(
-            ui,
-            btn_track,
-            "mini-btn-scale",
-            &mut bs,
-            0.7,
-            1.5,
-            0.01,
-            t,
-            None,
-        ) {
-            settings.ui.mini_btn_scale = bs;
-        }
-        painter.text(
-            Pos2::new(btn_track.max.x + 8.0 * s, btn_track.center().y),
-            Align2::LEFT_CENTER,
-            format!("{:.2}X", settings.ui.mini_btn_scale),
-            label.clone(),
-            Color32::from_gray(225).gamma_multiply(t),
-        );
-        y += 43.0 * s;
-    }
-
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "Effects",
-        FontId::proportional(30.0 * s),
-        Color32::WHITE.gamma_multiply(t),
-    );
-    y += 46.0 * s;
-    painter.line_segment(
-        [Pos2::new(x, y), Pos2::new(right, y)],
-        Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
-    );
-    y += 15.0 * s;
-
-    // Toggle rows: FontSize 20 label, switch at +8 margin, 15px row gap.
     let label_row = |ui: &mut egui::Ui, y: f32, name: &str, on: &mut bool, salt: &str| {
         let w = painter
             .layout_no_wrap(name.to_owned(), label.clone(), Color32::WHITE)
@@ -8433,777 +8444,899 @@ fn effects_rows(
             .width();
         text(&painter, y, name);
         let sw = Rect::from_min_size(
-            Pos2::new(x + w + 8.0 * s, y - 2.0 * s),
+            Pos2::new(if pane == SettingsPane::Stacked { x + w + 8. * s } else { right - 44. * s }, y - 2.0 * s),
             Vec2::new(44.0 * s, 22.0 * s),
         );
         toggle_switch(ui, sw, salt, on, t);
     };
-    label_row(
-        ui,
-        y,
-        "Show Lacrima",
-        &mut settings.effects.show_lacrima,
-        "lacrima-toggle",
-    );
-    y += 40.0 * s;
-    label_row(
-        ui,
-        y,
-        "Lacrima cover color",
-        &mut settings.effects.lacrima_cover_color,
-        "lacrima-cover-toggle",
-    );
-    y += 40.0 * s;
-
-    // Lacrima count: pill slider + "N / 60000" readout.
-    text(&painter, y, "Lacrima count");
-    y += 30.0 * s;
-    let track = Rect::from_min_size(Pos2::new(x, y), Vec2::new(260.0 * s, 16.0 * s));
-    let mut count = settings.effects.lacrima_count as f32;
-    if pill_slider(
-        ui,
-        track,
-        "lacrima-count",
-        &mut count,
-        particles::MIN_COUNT as f32,
-        particles::MAX_COUNT as f32,
-        1.0,
-        t,
-        None,
-    ) {
-        settings.effects.lacrima_count = count as u32;
-    }
-    painter.text(
-        Pos2::new(track.max.x + 8.0 * s, track.center().y),
-        Align2::LEFT_CENTER,
-        format!(
-            "{} / {}",
-            settings.effects.lacrima_count,
-            particles::MAX_COUNT
-        ),
-        label.clone(),
-        Color32::from_gray(225).gamma_multiply(t),
-    );
-    y += 43.0 * s;
-    label_row(
-        ui,
-        y,
-        "Show Edge Border",
-        &mut settings.effects.show_edge_border,
-        "edge-border-toggle",
-    );
-    y += 40.0 * s;
-    label_row(
-        ui,
-        y,
-        "Animate title",
-        &mut settings.effects.animate_title,
-        "animate-title-toggle",
-    );
-    y += 40.0 * s;
-    label_row(ui, y, "Song tint", &mut settings.effects.song_tint, "song-tint-toggle");
-    y += 40.0 * s;
-    label_row(ui, y, "Custom cursor", &mut settings.ui.custom_cursor, "custom-cursor-toggle");
-    icons::set_custom_cursor(ui.ctx(), settings.ui.custom_cursor);
-    y += 46.0 * s;
-
-    // "ShaderToy" section — Show toggle + "Current" ComboBox listing
-    // every compiled shader (SettingsOverlay.axaml's ShaderToy block).
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "ShaderToy",
-        FontId::proportional(30.0 * s),
-        Color32::WHITE.gamma_multiply(t),
-    );
-    y += 46.0 * s;
-    painter.line_segment(
-        [Pos2::new(x, y), Pos2::new(right, y)],
-        Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
-    );
-    y += 15.0 * s;
-    label_row(
-        ui,
-        y,
-        "Show ShaderToy",
-        &mut settings.effects.show_shadertoy,
-        "shadertoy-toggle",
-    );
-    y += 45.0 * s;
-
-    text(&painter, y, "Current");
-    let w = painter
-        .layout_no_wrap("Current".to_owned(), label.clone(), Color32::WHITE)
-        .rect
-        .width();
-    let combo_rect = Rect::from_min_size(
-        Pos2::new(x + w + 10.0 * s, y - 4.0 * s),
-        Vec2::new(250.0 * s, 30.0 * s),
-    );
-    let mut cui = ui.new_child(
-        UiBuilder::new()
-            .max_rect(combo_rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    cui.set_opacity(t);
-    let current = settings.effects.shadertoy.clone();
-    emulation::settings_combo(&mut cui, combo_rect, s, "shadertoy-pick", &current, |ui| {
-        for name in toy_names {
-            ui.selectable_value(&mut settings.effects.shadertoy, name.clone(), name.as_str());
+    if pane != SettingsPane::Right {
+        let reset = Rect::from_min_size(Pos2::new(right - 150. * s, y), Vec2::new(150., 34.) * s);
+        let response = ui.interact(reset, ui.scope_id().with("reset-ui-scale"), Sense::click());
+        if response.clicked() {
+            settings.ui.scale_percent = None;
+            ui.ctx().request_repaint();
         }
-    });
-    y += 45.0 * s;
+        let accent = ui.visuals().selection.stroke.color;
+        let active = settings.ui.scale_percent.is_some();
+        let ink = if active { accent } else { Color32::from_gray(172) };
+        let hot = response.hovered() || response.has_focus();
+        if response.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+        painter.rect_filled(reset, 9. * s, ink.gamma_multiply(if hot { 0.18 } else { 0.07 } * t));
+        painter.rect_stroke(reset, 9. * s, Stroke::new(1., ink.gamma_multiply(if hot { t } else { 0.5 * t })), StrokeKind::Inside);
+        painter.text(reset.center(), Align2::CENTER_CENTER, "Reset to Auto",
+            FontId::proportional(19. * s), ink.gamma_multiply(t));
+        painter.text(Pos2::new(x, y), Align2::LEFT_TOP, "UI size",
+            FontId::proportional(30. * s), Color32::WHITE.gamma_multiply(t));
+        y += 46. * s;
+        let mut percent = settings.ui.scale_percent.unwrap_or(auto_percent);
+        let width = (right - x - 150. * s).max(48. * s);
+        let scale_track = Rect::from_min_size(Pos2::new(x, y + 6. * s), Vec2::new(width, 16. * s));
+        if pill_slider(ui, scale_track, "ui-scale", &mut percent, MIN_UI_PERCENT, 100., 1., t, None) {
+            settings.ui.scale_percent = Some(percent);
+            ui.ctx().request_repaint();
+        }
+        let readout = if settings.ui.scale_percent.is_none() {
+            format!("Auto · {percent:.0}%")
+        } else {
+            format!("{percent:.0}%")
+        };
+        painter.text(Pos2::new(scale_track.max.x + 12. * s, scale_track.center().y),
+            Align2::LEFT_CENTER, readout, label.clone(), Color32::from_gray(225).gamma_multiply(t));
+        y += 43. * s;
 
-    // "Albums" section — port-only (Lacrima's UI tab has no album
-    // options): the strip's title-bar visibility toggle.
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "Albums",
-        FontId::proportional(30.0 * s),
-        Color32::WHITE.gamma_multiply(t),
-    );
-    y += 46.0 * s;
-    painter.line_segment(
-        [Pos2::new(x, y), Pos2::new(right, y)],
-        Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
-    );
-    y += 15.0 * s;
-    label_row(
-        ui,
-        y,
-        "Album title bar",
-        &mut settings.effects.show_album_title_bar,
-        "album-title-bar-toggle",
-    );
-    y += 40.0 * s;
+        // "Mini buttons" — the mini shell's media-controls scale on top
+        // of its bar-height sizing; only relevant (and only shown) while
+        // the mini shell is active. The 1.5 ceiling keeps the play button
+        // inside the bar: PLAY_BTN x CTRL_K x 1.5 = 82.5% of its height;
+        // 0.7 is the "slightly smaller than tuned" floor.
+        if settings.window.mini {
+            text(&painter, y, "Mini buttons");
+            y += 30.0 * s;
+            let btn_track = Rect::from_min_size(Pos2::new(x, y), Vec2::new(260.0 * s, 16.0 * s));
+            let mut bs = settings.ui.mini_btn_scale;
+            if pill_slider(
+                ui,
+                btn_track,
+                "mini-btn-scale",
+                &mut bs,
+                0.7,
+                1.5,
+                0.01,
+                t,
+                None,
+            ) {
+                settings.ui.mini_btn_scale = bs;
+            }
+            painter.text(
+                Pos2::new(btn_track.max.x + 8.0 * s, btn_track.center().y),
+                Align2::LEFT_CENTER,
+                format!("{:.2}X", settings.ui.mini_btn_scale),
+                label.clone(),
+                Color32::from_gray(225).gamma_multiply(t),
+            );
+            y += 43.0 * s;
+        }
 
-    // "Progress" section — port-only: the grab-knob affordance on
-    // the pill progress bars (carousel + mini seek/volume).
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "Progress",
-        FontId::proportional(30.0 * s),
-        Color32::WHITE.gamma_multiply(t),
-    );
-    y += 46.0 * s;
-    painter.line_segment(
-        [Pos2::new(x, y), Pos2::new(right, y)],
-        Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
-    );
-    y += 15.0 * s;
-    label_row(
-        ui,
-        y,
-        "Show knob",
-        &mut settings.ui.progress_knob,
-        "progress-knob-toggle",
-    );
-    ui.set_min_height(y + 40. * s - panel.top());
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_TOP,
+            "Appearance",
+            FontId::proportional(30.0 * s),
+            Color32::WHITE.gamma_multiply(t),
+        );
+        y += 46.0 * s;
+        painter.line_segment(
+            [Pos2::new(x, y), Pos2::new(right, y)],
+            Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
+        );
+        y += 15.0 * s;
+
+        label_row(
+            ui,
+            y,
+            "Show Edge Border",
+            &mut settings.effects.show_edge_border,
+            "edge-border-toggle",
+        );
+        y += 40.0 * s;
+        label_row(
+            ui,
+            y,
+            "Animate title",
+            &mut settings.effects.animate_title,
+            "animate-title-toggle",
+        );
+        y += 40.0 * s;
+        label_row(ui, y, "Song tint", &mut settings.effects.song_tint, "song-tint-toggle");
+        y += 40.0 * s;
+        label_row(ui, y, "Custom cursor", &mut settings.ui.custom_cursor, "custom-cursor-toggle");
+        icons::set_custom_cursor(ui.ctx(), settings.ui.custom_cursor);
+        y += 46.0 * s;
+
+        // "Albums" section — port-only (Lacrima's UI tab has no album
+        // options): the strip's title-bar visibility toggle.
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_TOP,
+            "Albums",
+            FontId::proportional(30.0 * s),
+            Color32::WHITE.gamma_multiply(t),
+        );
+        y += 46.0 * s;
+        painter.line_segment(
+            [Pos2::new(x, y), Pos2::new(right, y)],
+            Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
+        );
+        y += 15.0 * s;
+        label_row(
+            ui,
+            y,
+            "Album title bar",
+            &mut settings.effects.show_album_title_bar,
+            "album-title-bar-toggle",
+        );
+        y += 40.0 * s;
+
+        // "Progress" section — port-only: the grab-knob affordance on
+        // the pill progress bars (carousel + mini seek/volume).
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_TOP,
+            "Progress",
+            FontId::proportional(30.0 * s),
+            Color32::WHITE.gamma_multiply(t),
+        );
+        y += 46.0 * s;
+        painter.line_segment(
+            [Pos2::new(x, y), Pos2::new(right, y)],
+            Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
+        );
+        y += 15.0 * s;
+        label_row(
+            ui,
+            y,
+            "Show knob",
+            &mut settings.ui.progress_knob,
+            "progress-knob-toggle",
+        );
+        y += 46. * s;
+    }
+    if pane != SettingsPane::Left {
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_TOP,
+            "Effects",
+            FontId::proportional(30.0 * s),
+            Color32::WHITE.gamma_multiply(t),
+        );
+        y += 46.0 * s;
+        painter.line_segment(
+            [Pos2::new(x, y), Pos2::new(right, y)],
+            Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
+        );
+        y += 15.0 * s;
+
+        label_row(
+            ui,
+            y,
+            "Show Lacrima",
+            &mut settings.effects.show_lacrima,
+            "lacrima-toggle",
+        );
+        y += 40.0 * s;
+        label_row(
+            ui,
+            y,
+            "Lacrima cover color",
+            &mut settings.effects.lacrima_cover_color,
+            "lacrima-cover-toggle",
+        );
+        y += 40.0 * s;
+
+        // Lacrima count: pill slider + "N / 60000" readout.
+        text(&painter, y, "Lacrima count");
+        y += 30.0 * s;
+        let track = Rect::from_min_size(Pos2::new(x, y), Vec2::new(right - x - 144. * s, 16.0 * s));
+        let mut count = settings.effects.lacrima_count as f32;
+        if pill_slider(
+            ui,
+            track,
+            "lacrima-count",
+            &mut count,
+            particles::MIN_COUNT as f32,
+            particles::MAX_COUNT as f32,
+            1.0,
+            t,
+            None,
+        ) {
+            settings.effects.lacrima_count = count as u32;
+        }
+        painter.text(
+            Pos2::new(track.max.x + 8.0 * s, track.center().y),
+            Align2::LEFT_CENTER,
+            format!(
+                "{} / {}",
+                settings.effects.lacrima_count,
+                particles::MAX_COUNT
+            ),
+            label.clone(),
+            Color32::from_gray(225).gamma_multiply(t),
+        );
+        y += 43.0 * s;
+        // "ShaderToy" section — Show toggle + "Current" ComboBox listing
+        // every compiled shader (SettingsOverlay.axaml's ShaderToy block).
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_TOP,
+            "ShaderToy",
+            FontId::proportional(30.0 * s),
+            Color32::WHITE.gamma_multiply(t),
+        );
+        y += 46.0 * s;
+        painter.line_segment(
+            [Pos2::new(x, y), Pos2::new(right, y)],
+            Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
+        );
+        y += 15.0 * s;
+        label_row(
+            ui,
+            y,
+            "Show ShaderToy",
+            &mut settings.effects.show_shadertoy,
+            "shadertoy-toggle",
+        );
+        y += 45.0 * s;
+
+        text(&painter, y, "Current");
+        let w = painter
+            .layout_no_wrap("Current".to_owned(), label.clone(), Color32::WHITE)
+            .rect
+            .width();
+        let combo_rect = Rect::from_min_size(
+            Pos2::new(x + w + 10.0 * s, y - 4.0 * s),
+            Vec2::new(right - x - w - 10. * s, 30.0 * s),
+        );
+        let mut cui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(combo_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        cui.set_opacity(t);
+        let current = settings.effects.shadertoy.clone();
+        emulation::settings_combo(&mut cui, combo_rect, s, "shadertoy-pick", &current, |ui| {
+            for name in toy_names {
+                ui.selectable_value(&mut settings.effects.shadertoy, name.clone(), name.as_str());
+            }
+        });
+        y += 45. * s;
+        let screen = ui.ctx().content_rect();
+        let aspect = screen.aspect_ratio().max(0.1);
+        let height = ((right - x) / aspect).min(390. * s)
+            .min((ui.clip_rect().height() - (y - panel.top()) - 25. * s).max(190. * s));
+        let rect = Rect::from_center_size(Pos2::new((x + right) * 0.5, y + height * 0.5),
+            Vec2::new(height * aspect, height));
+        if rect.is_positive() && ui.is_rect_visible(rect) {
+            preview = Some(ShaderPreview { rect, clip: ui.clip_rect() });
+        }
+        y += height + 12. * s;
+    }
+    ui.set_min_height(y + 12. * s - panel.top());
+    preview
 }
 
 /// Audio tab content: Lacrima's "Spectrum" section — height/width/
 /// spacing sliders, show + cover-colors toggles, and the five gradient
 /// color swatches — then the "ReplayGain / Normalization" and
 /// "Playback Options" sections (SettingsOverlay.axaml's Audio tab).
-fn ui_tab_audio(ui: &mut egui::Ui, panel: Rect, t: f32, settings: &mut settings::Settings, s: f32) {
-    // The tab grew past the panel height — it scrolls like Lacrima's
-    // ScrollViewer. Content is painted into a body rect clipped below
-    // the tab strip and above the footer; the clip also makes scrolled-
-    // away widgets non-interactive (egui intersects hit rects with it).
-    // Clip ends just above the footer separator (-70s) — content must
-    // never underlap the "Open AES Directory" row.
-    let body = Rect::from_min_max(
-        Pos2::new(panel.min.x, panel.min.y + 78.0 * s),
-        Pos2::new(panel.max.x, panel.max.y - 74.0 * s),
-    );
-    let scroll_id = ui.scope_id().with("audio-scroll");
-    let mut scroll = ui
-        .ctx()
-        .data_mut(|d| d.get_persisted::<f32>(scroll_id).unwrap_or(0.0));
-    let over_body = ui
-        .ctx()
-        .input(|i| i.pointer.hover_pos().is_some_and(|p| body.contains(p)));
-    if over_body {
-        let dy = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-        if dy != 0.0 {
-            scroll -= dy;
-        }
+fn ui_tab_audio(ui: &mut egui::Ui, panel: Rect, t: f32, settings: &mut settings::Settings, s: f32,
+                song_palette: Option<&[Color32]>) {
+    let area = panel.shrink2(Vec2::new(0., 88. * s));
+    let (left, right) = settings_columns(area, s, 0.46, 530., 540.);
+    settings_glass(ui, left, s, t);
+    let h = (left.height() * if right.is_some() { 0.26 } else { 0.17 }).min(192. * s);
+    let sample = Rect::from_min_size(left.min + Vec2::new(24., 14.) * s,
+        Vec2::new(left.width() - 48. * s, h));
+    let controls = Rect::from_min_max(Pos2::new(left.left(), sample.bottom() + 4. * s), left.max);
+    settings_scroll(ui, controls, "spectrum", |ui| {
+        audio_rows(ui, settings, s, t, if right.is_some() { SettingsPane::Left } else { SettingsPane::Stacked });
+    });
+    if let Some(right) = right {
+        settings_glass(ui, right, s, t);
+        settings_scroll(ui, right, "playback", |ui| audio_rows(ui, settings, s, t, SettingsPane::Right));
     }
-    scroll = scroll.max(0.0);
+    let spec = &settings.spectrum;
+    let label = FontId::proportional(20. * s);
+    let preview = ui.painter().with_clip_rect(sample);
+    preview.rect_filled(sample, 9. * s, Color32::from_black_alpha((125. * t) as u8));
+    if spec.show {
+        spectrum_bar::SpectrumBar::settings_preview(&preview, sample.shrink(5. * s), spec, song_palette, t);
+    } else {
+        preview.text(sample.center(), Align2::CENTER_CENTER, "Spectrum off", label,
+            Color32::from_gray(180).gamma_multiply(t));
+    }
 
+}
+
+fn audio_rows(ui: &mut egui::Ui, settings: &mut settings::Settings, s: f32, t: f32, pane: SettingsPane) {
+    let panel = ui.max_rect();
+    let body = ui.clip_rect();
     let mut cui = ui.new_child(UiBuilder::new().max_rect(panel));
-    cui.set_clip_rect(body);
     let painter = cui.painter().clone();
-    let x = panel.min.x + 30.0 * s;
-    let mut y = panel.min.y + 95.0 * s - scroll;
-    let label = FontId::proportional(20.0 * s);
-    let spec = &mut settings.spectrum;
+    let x = panel.min.x + 30. * s;
+    let mut y = panel.top() + 20. * s;
+    let label = FontId::proportional(20. * s);
+    if pane != SettingsPane::Right {
+        let spec = &mut settings.spectrum;
 
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "Spectrum",
-        FontId::proportional(30.0 * s),
-        Color32::WHITE.gamma_multiply(t),
-    );
-    y += 56.0 * s;
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_TOP,
+            "Spectrum",
+            FontId::proportional(30.0 * s),
+            Color32::WHITE.gamma_multiply(t),
+        );
+        y += 56.0 * s;
 
-    // Slider rows (Lacrima's 3-row grid): label, 300px PillProgressSlider,
-    // value readout.
-    let slider_row = |ui: &mut egui::Ui,
-                      y: f32,
-                      name: &str,
-                      value: &mut f32,
-                      min: f32,
-                      max: f32,
-                      step: f32,
-                      decimals: usize| {
+        // Slider rows (Lacrima's 3-row grid): label, 300px PillProgressSlider,
+        // value readout.
+        let slider_row = |ui: &mut egui::Ui,
+                          y: f32,
+                          name: &str,
+                          value: &mut f32,
+                          min: f32,
+                          max: f32,
+                          step: f32,
+                          decimals: usize| {
+            painter.text(
+                Pos2::new(x, y),
+                Align2::LEFT_CENTER,
+                name,
+                label.clone(),
+                Color32::from_gray(225).gamma_multiply(t),
+            );
+            let track = Rect::from_min_size(
+                Pos2::new(x + 130.0 * s, y - 8.0 * s),
+                Vec2::new((panel.width() - 230. * s).max(48. * s), 16.0 * s),
+            );
+            pill_slider(
+                ui,
+                track,
+                &format!("spec-{name}"),
+                value,
+                min,
+                max,
+                step,
+                t,
+                None,
+            );
+            let text = match decimals {
+                0 => format!("{value:.0}"),
+                _ => {
+                    let v = format!("{value:.2}");
+                    v.trim_end_matches('0').trim_end_matches('.').to_owned()
+                }
+            };
+            painter.text(
+                Pos2::new(track.max.x + 10.0 * s, y),
+                Align2::LEFT_CENTER,
+                text,
+                label.clone(),
+                Color32::from_gray(225).gamma_multiply(t),
+            );
+        };
+        slider_row(
+            &mut cui,
+            y,
+            "Height",
+            &mut spec.height,
+            50.0,
+            1000.0,
+            1.0,
+            0,
+        );
+        y += 44.0 * s;
+        slider_row(
+            &mut cui,
+            y,
+            "Bar Width",
+            &mut spec.bar_width,
+            1.0,
+            100.0,
+            1.0,
+            2,
+        );
+        y += 44.0 * s;
+        slider_row(
+            &mut cui,
+            y,
+            "Bar Spacing",
+            &mut spec.bar_spacing,
+            0.0,
+            100.0,
+            1.0,
+            2,
+        );
+        y += 44.0 * s;
+
+        // Toggle rows, same styling as the Effects tab.
+        let toggle_row = |ui: &mut egui::Ui, y: f32, name: &str, on: &mut bool, salt: &str| {
+            painter.text(
+                Pos2::new(x, y),
+                Align2::LEFT_CENTER,
+                name,
+                label.clone(),
+                Color32::from_gray(225).gamma_multiply(t),
+            );
+            let w = painter
+                .layout_no_wrap(name.to_owned(), label.clone(), Color32::WHITE)
+                .rect
+                .width();
+            let sw = Rect::from_min_size(
+                Pos2::new(x + w + 8.0 * s, y - 11.0 * s),
+                Vec2::new(44.0 * s, 22.0 * s),
+            );
+            toggle_switch(ui, sw, salt, on, t);
+        };
+        toggle_row(&mut cui, y, "Show Spectrum", &mut spec.show, "spec-show");
+        y += 40.0 * s;
+        toggle_row(
+            &mut cui,
+            y,
+            "Use Cover Colors",
+            &mut spec.cover_colors,
+            "spec-cover",
+        );
+        y += 48.0 * s;
+
+        // Gradient swatches: 80x40 ColorPicker equivalents in a wrap row.
         painter.text(
             Pos2::new(x, y),
             Align2::LEFT_CENTER,
-            name,
+            "Spectrum Gradient",
+            label.clone(),
+            Color32::from_gray(225).gamma_multiply(t),
+        );
+        y += 32.0 * s;
+        for (i, rgb) in spec.gradient.iter_mut().enumerate() {
+            let rect = Rect::from_min_size(
+                Pos2::new(x + i as f32 * 90.0 * s, y),
+                Vec2::new(80.0 * s, 40.0 * s),
+            );
+            let mut c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            cui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                ui.centered_and_justified(|ui| {
+                    if ui.color_edit_button_srgba(&mut c).changed() {
+                        *rgb = [c.r(), c.g(), c.b()];
+                    }
+                });
+            });
+        }
+        y += 40.0 * s + 56.0 * s;
+
+        // Volume knob accent — same ColorPicker swatch as the gradient
+        // stops, bound to Audio.VolumeKnobColor.
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_CENTER,
+            "Volume Knob",
+            label.clone(),
+            Color32::from_gray(225).gamma_multiply(t),
+        );
+        {
+            let rect = Rect::from_min_size(
+                Pos2::new(x + 130.0 * s, y - 20.0 * s),
+                Vec2::new(80.0 * s, 40.0 * s),
+            );
+            let rgb = &mut settings.audio.volume_knob_color;
+            let mut c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            cui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                ui.centered_and_justified(|ui| {
+                    if ui.color_edit_button_srgba(&mut c).changed() {
+                        *rgb = [c.r(), c.g(), c.b()];
+                    }
+                });
+            });
+        }
+        y += 56.0 * s;
+
+    }
+    if pane != SettingsPane::Left {
+        // ---- "ReplayGain / Normalization" (SettingsOverlay.axaml) ------
+        let audio = &mut settings.audio;
+        let sub = FontId::proportional(27.0 * s);
+        let cb_font = 16.0; // checkbox labels (Lacrima's FontSize 16 rows)
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_TOP,
+            "ReplayGain / Normalization",
+            sub.clone(),
+            Color32::from_gray(235).gamma_multiply(t),
+        );
+        y += 52.0 * s;
+
+        check_box(
+            &mut cui,
+            x,
+            y,
+            "Smooth volume changing",
+            cb_font,
+            &mut audio.smooth_volume_change,
+            t,
+            s,
+            "audio-smooth",
+        );
+        y += 38.0 * s;
+        check_box(
+            &mut cui,
+            x,
+            y,
+            "Logarithmic volume control",
+            cb_font,
+            &mut audio.logarithmic_volume_control,
+            t,
+            s,
+            "audio-logvol",
+        );
+        y += 38.0 * s;
+        check_box(
+            &mut cui,
+            x,
+            y,
+            "Loudness compensated volume control",
+            cb_font,
+            &mut audio.loudness_compensated_volume,
+            t,
+            s,
+            "audio-loudness",
+        );
+        y += 48.0 * s;
+
+        // "Enable ReplayGain" + ToggleSwitch (Lacrima FontSize 16 row).
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_CENTER,
+            "Enable ReplayGain",
+            FontId::proportional(17.0 * s),
+            Color32::from_gray(235).gamma_multiply(t),
+        );
+        let sw = Rect::from_min_size(
+            Pos2::new(x + 150.0 * s, y - 11.0 * s),
+            Vec2::new(44.0 * s, 22.0 * s),
+        );
+        toggle_switch(&mut cui, sw, "audio-rg", &mut audio.replay_gain_enabled, t);
+        // Avalonia ToggleSwitch renders its On/Off content next to the pill.
+        painter.text(
+            Pos2::new(sw.max.x + 8.0 * s, y),
+            Align2::LEFT_CENTER,
+            if audio.replay_gain_enabled {
+                "On"
+            } else {
+                "Off"
+            },
+            FontId::proportional(14.0 * s),
+            Color32::from_gray(180).gamma_multiply(t),
+        );
+        y += 44.0 * s;
+
+        // "Analyse file on-the-fly" + its preamp slider (220px, ±12 dB).
+        check_box(
+            &mut cui,
+            x,
+            y,
+            "Analyse file on-the-fly",
+            cb_font,
+            &mut audio.replay_gain_analyze_on_the_fly,
+            t,
+            s,
+            "audio-rg-analyze",
+        );
+        y += 42.0 * s;
+        painter.text(
+            Pos2::new(x + 10.0 * s, y),
+            Align2::LEFT_CENTER,
+            "Preamp (dB):",
             label.clone(),
             Color32::from_gray(225).gamma_multiply(t),
         );
         let track = Rect::from_min_size(
-            Pos2::new(x + 130.0 * s, y - 8.0 * s),
-            Vec2::new(300.0 * s, 16.0 * s),
+            Pos2::new(x + 150.0 * s, y - 8.0 * s),
+            Vec2::new(220.0 * s, 16.0 * s),
         );
         pill_slider(
-            ui,
+            &mut cui,
             track,
-            &format!("spec-{name}"),
-            value,
-            min,
-            max,
-            step,
+            "audio-rg-preamp",
+            &mut audio.replay_gain_preamp_db,
+            -12.0,
+            12.0,
+            0.1,
             t,
             None,
         );
-        let text = match decimals {
-            0 => format!("{value:.0}"),
-            _ => {
-                let v = format!("{value:.2}");
-                v.trim_end_matches('0').trim_end_matches('.').to_owned()
-            }
+        painter.text(
+            Pos2::new(track.max.x + 8.0 * s, y),
+            Align2::LEFT_CENTER,
+            format!("{} dB", trim_dec(audio.replay_gain_preamp_db)),
+            label.clone(),
+            Color32::from_gray(225).gamma_multiply(t),
+        );
+        y += 48.0 * s;
+
+        // "Use value from tags" + its preamp slider (180px) + the
+        // Track/Album source ComboBox (Lacrima's ReplayGainTagSource).
+        check_box(
+            &mut cui,
+            x,
+            y,
+            "Use value from tags",
+            cb_font,
+            &mut audio.replay_gain_use_tags,
+            t,
+            s,
+            "audio-rg-tags",
+        );
+        y += 42.0 * s;
+        painter.text(
+            Pos2::new(x + 10.0 * s, y),
+            Align2::LEFT_CENTER,
+            "Preamp (dB):",
+            label.clone(),
+            Color32::from_gray(225).gamma_multiply(t),
+        );
+        let track = Rect::from_min_size(
+            Pos2::new(x + 150.0 * s, y - 8.0 * s),
+            Vec2::new(180.0 * s, 16.0 * s),
+        );
+        pill_slider(
+            &mut cui,
+            track,
+            "audio-rg-tags-preamp",
+            &mut audio.replay_gain_tags_preamp_db,
+            -12.0,
+            12.0,
+            0.1,
+            t,
+            None,
+        );
+        painter.text(
+            Pos2::new(track.max.x + 8.0 * s, y),
+            Align2::LEFT_CENTER,
+            format!("{} dB", trim_dec(audio.replay_gain_tags_preamp_db)),
+            label.clone(),
+            Color32::from_gray(225).gamma_multiply(t),
+        );
+        // The Track/Album ComboBox sits right of the slider like Lacrima's
+        // WrapPanel row — wraps under it when the panel is too narrow.
+        let right = panel.max.x - 30.0 * s;
+        let combo_pos = if track.max.x + 70.0 * s + 110.0 * s <= right {
+            Pos2::new(track.max.x + 70.0 * s, y - 15.0 * s)
+        } else {
+            y += 40.0 * s;
+            Pos2::new(x + 150.0 * s, y - 15.0 * s)
         };
+        let combo_rect = Rect::from_min_size(combo_pos, Vec2::new(110.0 * s, 30.0 * s));
+        let mut ccui = cui.new_child(
+            UiBuilder::new()
+                .max_rect(combo_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        ccui.set_opacity(t);
+        let current = if audio.replay_gain_tag_source == 1 { "Album" } else { "Track" };
+        emulation::settings_combo(&mut ccui, combo_rect, s, "audio-rg-source", current, |ui| {
+            ui.selectable_value(&mut audio.replay_gain_tag_source, 0u8, "Track");
+            ui.selectable_value(&mut audio.replay_gain_tag_source, 1u8, "Album");
+        });
+        y += 54.0 * s;
+
+        // ---- "Playback Options" (SettingsOverlay.axaml) -----------------
+        painter.text(
+            Pos2::new(x, y + 26.0 * s),
+            Align2::LEFT_TOP,
+            "Playback Options",
+            FontId::proportional(30.0 * s),
+            Color32::WHITE.gamma_multiply(t),
+        );
+        y += 80.0 * s;
+
+        check_box(
+            &mut cui,
+            x,
+            y,
+            "Restart time frame",
+            16.0,
+            &mut audio.restart_on_resume_enabled,
+            t,
+            s,
+            "audio-restart",
+        );
+        y += 44.0 * s;
+
+        // The timeframe row dims out when the checkbox is off (Lacrima's
+        // IsEnabled binding) — the child ui's disabled flag makes the
+        // slider inert, the reduced fade dims the paint.
+        let restart_on = audio.restart_on_resume_enabled;
+        let dim = if restart_on { t } else { t * 0.4 };
+        painter.text(
+            Pos2::new(x + 20.0 * s, y),
+            Align2::LEFT_CENTER,
+            "0 to (s)",
+            FontId::proportional(16.0 * s),
+            Color32::from_gray(225).gamma_multiply(dim),
+        );
+        let track = Rect::from_min_size(
+            Pos2::new(x + 90.0 * s, y - 8.0 * s),
+            Vec2::new(220.0 * s, 16.0 * s),
+        );
+        {
+            let mut dui_b = UiBuilder::new().max_rect(body);
+            if !restart_on {
+                dui_b = dui_b.disabled();
+            }
+            let mut dui = cui.new_child(dui_b);
+            dui.shrink_clip_rect(body);
+            pill_slider(
+                &mut dui,
+                track,
+                "audio-restart-secs",
+                &mut audio.restart_on_resume_threshold_seconds,
+                0.0,
+                20.0,
+                0.5,
+                dim,
+                None,
+            );
+        }
         painter.text(
             Pos2::new(track.max.x + 10.0 * s, y),
             Align2::LEFT_CENTER,
-            text,
+            format!("{:.1} s", audio.restart_on_resume_threshold_seconds),
             label.clone(),
-            Color32::from_gray(225).gamma_multiply(t),
+            Color32::from_gray(225).gamma_multiply(dim),
         );
-    };
-    slider_row(
-        &mut cui,
-        y,
-        "Height",
-        &mut spec.height,
-        50.0,
-        1000.0,
-        1.0,
-        0,
-    );
-    y += 44.0 * s;
-    slider_row(
-        &mut cui,
-        y,
-        "Bar Width",
-        &mut spec.bar_width,
-        1.0,
-        100.0,
-        1.0,
-        2,
-    );
-    y += 44.0 * s;
-    slider_row(
-        &mut cui,
-        y,
-        "Bar Spacing",
-        &mut spec.bar_spacing,
-        0.0,
-        100.0,
-        1.0,
-        2,
-    );
-    y += 44.0 * s;
+        y += 36.0 * s;
+        painter.text(
+            Pos2::new(x + 20.0 * s, y),
+            Align2::LEFT_TOP,
+            "Restart from the beginning when resuming after a pause within this timeframe.",
+            FontId::proportional(13.0 * s),
+            Color32::from_rgb(0xBB, 0xBB, 0xBB).gamma_multiply(dim),
+        );
+        y += 46.0 * s;
 
-    // Toggle rows, same styling as the Effects tab.
-    let toggle_row = |ui: &mut egui::Ui, y: f32, name: &str, on: &mut bool, salt: &str| {
+        check_box(
+            &mut cui,
+            x,
+            y,
+            "Pause when volume is set to zero",
+            16.0,
+            &mut audio.pause_when_volume_is_zero,
+            t,
+            s,
+            "audio-pause-zero",
+        );
+        y += 46.0 * s;
+
+        // "Silence advance delay (ms):" — Lacrima's digits-only 80px
+        // TextBox (it sits under Progress Bar in the overlay; our tab has
+        // no progress-bar section so it lives in Playback Options).
         painter.text(
             Pos2::new(x, y),
             Align2::LEFT_CENTER,
-            name,
-            label.clone(),
+            "Silence advance delay (ms):",
+            FontId::proportional(16.0 * s),
             Color32::from_gray(225).gamma_multiply(t),
         );
-        let w = painter
-            .layout_no_wrap(name.to_owned(), label.clone(), Color32::WHITE)
-            .rect
-            .width();
-        let sw = Rect::from_min_size(
-            Pos2::new(x + w + 8.0 * s, y - 11.0 * s),
-            Vec2::new(44.0 * s, 22.0 * s),
-        );
-        toggle_switch(ui, sw, salt, on, t);
-    };
-    toggle_row(&mut cui, y, "Show Spectrum", &mut spec.show, "spec-show");
-    y += 40.0 * s;
-    toggle_row(
-        &mut cui,
-        y,
-        "Use Cover Colors",
-        &mut spec.cover_colors,
-        "spec-cover",
-    );
-    y += 48.0 * s;
-
-    // Gradient swatches: 80x40 ColorPicker equivalents in a wrap row.
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_CENTER,
-        "Spectrum Gradient",
-        label.clone(),
-        Color32::from_gray(225).gamma_multiply(t),
-    );
-    y += 32.0 * s;
-    for (i, rgb) in spec.gradient.iter_mut().enumerate() {
-        let rect = Rect::from_min_size(
-            Pos2::new(x + i as f32 * 90.0 * s, y),
-            Vec2::new(80.0 * s, 40.0 * s),
-        );
-        let mut c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-        cui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-            ui.centered_and_justified(|ui| {
-                if ui.color_edit_button_srgba(&mut c).changed() {
-                    *rgb = [c.r(), c.g(), c.b()];
-                }
-            });
+        let text_id = ui.scope_id().with("audio-silence-ms");
+        let mut text = ui.ctx().data_mut(|d| {
+            d.get_persisted::<String>(text_id)
+                .unwrap_or_else(|| audio.silence_advance_delay_ms.to_string())
         });
-    }
-    y += 40.0 * s + 56.0 * s;
-
-    // Volume knob accent — same ColorPicker swatch as the gradient
-    // stops, bound to Audio.VolumeKnobColor.
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_CENTER,
-        "Volume Knob",
-        label.clone(),
-        Color32::from_gray(225).gamma_multiply(t),
-    );
-    {
-        let rect = Rect::from_min_size(
-            Pos2::new(x + 130.0 * s, y - 20.0 * s),
-            Vec2::new(80.0 * s, 40.0 * s),
+        let box_rect = Rect::from_min_size(
+            Pos2::new(x + 210.0 * s, y - 14.0 * s),
+            Vec2::new(80.0 * s, 28.0 * s),
         );
-        let rgb = &mut settings.audio.volume_knob_color;
-        let mut c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-        cui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-            ui.centered_and_justified(|ui| {
-                if ui.color_edit_button_srgba(&mut c).changed() {
-                    *rgb = [c.r(), c.g(), c.b()];
-                }
-            });
-        });
-    }
-    y += 56.0 * s;
-
-    // ---- "ReplayGain / Normalization" (SettingsOverlay.axaml) ------
-    let audio = &mut settings.audio;
-    let sub = FontId::proportional(22.0 * s);
-    let cb_font = 16.0; // checkbox labels (Lacrima's FontSize 16 rows)
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "ReplayGain / Normalization",
-        sub.clone(),
-        Color32::from_gray(235).gamma_multiply(t),
-    );
-    y += 52.0 * s;
-
-    check_box(
-        &mut cui,
-        x,
-        y,
-        "Smooth volume changing",
-        cb_font,
-        &mut audio.smooth_volume_change,
-        t,
-        s,
-        "audio-smooth",
-    );
-    y += 38.0 * s;
-    check_box(
-        &mut cui,
-        x,
-        y,
-        "Logarithmic volume control",
-        cb_font,
-        &mut audio.logarithmic_volume_control,
-        t,
-        s,
-        "audio-logvol",
-    );
-    y += 38.0 * s;
-    check_box(
-        &mut cui,
-        x,
-        y,
-        "Loudness compensated volume control",
-        cb_font,
-        &mut audio.loudness_compensated_volume,
-        t,
-        s,
-        "audio-loudness",
-    );
-    y += 48.0 * s;
-
-    // "Enable ReplayGain" + ToggleSwitch (Lacrima FontSize 16 row).
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_CENTER,
-        "Enable ReplayGain",
-        FontId::proportional(17.0 * s),
-        Color32::from_gray(235).gamma_multiply(t),
-    );
-    let sw = Rect::from_min_size(
-        Pos2::new(x + 150.0 * s, y - 11.0 * s),
-        Vec2::new(44.0 * s, 22.0 * s),
-    );
-    toggle_switch(&mut cui, sw, "audio-rg", &mut audio.replay_gain_enabled, t);
-    // Avalonia ToggleSwitch renders its On/Off content next to the pill.
-    painter.text(
-        Pos2::new(sw.max.x + 8.0 * s, y),
-        Align2::LEFT_CENTER,
-        if audio.replay_gain_enabled {
-            "On"
-        } else {
-            "Off"
-        },
-        FontId::proportional(14.0 * s),
-        Color32::from_gray(180).gamma_multiply(t),
-    );
-    y += 44.0 * s;
-
-    // "Analyse file on-the-fly" + its preamp slider (220px, ±12 dB).
-    check_box(
-        &mut cui,
-        x,
-        y,
-        "Analyse file on-the-fly",
-        cb_font,
-        &mut audio.replay_gain_analyze_on_the_fly,
-        t,
-        s,
-        "audio-rg-analyze",
-    );
-    y += 42.0 * s;
-    painter.text(
-        Pos2::new(x + 10.0 * s, y),
-        Align2::LEFT_CENTER,
-        "Preamp (dB):",
-        label.clone(),
-        Color32::from_gray(225).gamma_multiply(t),
-    );
-    let track = Rect::from_min_size(
-        Pos2::new(x + 150.0 * s, y - 8.0 * s),
-        Vec2::new(220.0 * s, 16.0 * s),
-    );
-    pill_slider(
-        &mut cui,
-        track,
-        "audio-rg-preamp",
-        &mut audio.replay_gain_preamp_db,
-        -12.0,
-        12.0,
-        0.1,
-        t,
-        None,
-    );
-    painter.text(
-        Pos2::new(track.max.x + 8.0 * s, y),
-        Align2::LEFT_CENTER,
-        format!("{} dB", trim_dec(audio.replay_gain_preamp_db)),
-        label.clone(),
-        Color32::from_gray(225).gamma_multiply(t),
-    );
-    y += 48.0 * s;
-
-    // "Use value from tags" + its preamp slider (180px) + the
-    // Track/Album source ComboBox (Lacrima's ReplayGainTagSource).
-    check_box(
-        &mut cui,
-        x,
-        y,
-        "Use value from tags",
-        cb_font,
-        &mut audio.replay_gain_use_tags,
-        t,
-        s,
-        "audio-rg-tags",
-    );
-    y += 42.0 * s;
-    painter.text(
-        Pos2::new(x + 10.0 * s, y),
-        Align2::LEFT_CENTER,
-        "Preamp (dB):",
-        label.clone(),
-        Color32::from_gray(225).gamma_multiply(t),
-    );
-    let track = Rect::from_min_size(
-        Pos2::new(x + 150.0 * s, y - 8.0 * s),
-        Vec2::new(180.0 * s, 16.0 * s),
-    );
-    pill_slider(
-        &mut cui,
-        track,
-        "audio-rg-tags-preamp",
-        &mut audio.replay_gain_tags_preamp_db,
-        -12.0,
-        12.0,
-        0.1,
-        t,
-        None,
-    );
-    painter.text(
-        Pos2::new(track.max.x + 8.0 * s, y),
-        Align2::LEFT_CENTER,
-        format!("{} dB", trim_dec(audio.replay_gain_tags_preamp_db)),
-        label.clone(),
-        Color32::from_gray(225).gamma_multiply(t),
-    );
-    // The Track/Album ComboBox sits right of the slider like Lacrima's
-    // WrapPanel row — wraps under it when the panel is too narrow.
-    let right = panel.max.x - 30.0 * s;
-    let combo_pos = if track.max.x + 70.0 * s + 110.0 * s <= right {
-        Pos2::new(track.max.x + 70.0 * s, y - 15.0 * s)
-    } else {
-        y += 40.0 * s;
-        Pos2::new(x + 150.0 * s, y - 15.0 * s)
-    };
-    let combo_rect = Rect::from_min_size(combo_pos, Vec2::new(110.0 * s, 30.0 * s));
-    let mut ccui = cui.new_child(
-        UiBuilder::new()
-            .max_rect(combo_rect)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    ccui.set_opacity(t);
-    let current = if audio.replay_gain_tag_source == 1 { "Album" } else { "Track" };
-    emulation::settings_combo(&mut ccui, combo_rect, s, "audio-rg-source", current, |ui| {
-        ui.selectable_value(&mut audio.replay_gain_tag_source, 0u8, "Track");
-        ui.selectable_value(&mut audio.replay_gain_tag_source, 1u8, "Album");
-    });
-    y += 54.0 * s;
-
-    // ---- "Playback Options" (SettingsOverlay.axaml) -----------------
-    painter.text(
-        Pos2::new(x, y + 26.0 * s),
-        Align2::LEFT_TOP,
-        "Playback Options",
-        FontId::proportional(30.0 * s),
-        Color32::WHITE.gamma_multiply(t),
-    );
-    y += 80.0 * s;
-
-    check_box(
-        &mut cui,
-        x,
-        y,
-        "Restart time frame",
-        16.0,
-        &mut audio.restart_on_resume_enabled,
-        t,
-        s,
-        "audio-restart",
-    );
-    y += 44.0 * s;
-
-    // The timeframe row dims out when the checkbox is off (Lacrima's
-    // IsEnabled binding) — the child ui's disabled flag makes the
-    // slider inert, the reduced fade dims the paint.
-    let restart_on = audio.restart_on_resume_enabled;
-    let dim = if restart_on { t } else { t * 0.4 };
-    painter.text(
-        Pos2::new(x + 20.0 * s, y),
-        Align2::LEFT_CENTER,
-        "0 to (s)",
-        FontId::proportional(16.0 * s),
-        Color32::from_gray(225).gamma_multiply(dim),
-    );
-    let track = Rect::from_min_size(
-        Pos2::new(x + 90.0 * s, y - 8.0 * s),
-        Vec2::new(220.0 * s, 16.0 * s),
-    );
-    {
-        let mut dui_b = UiBuilder::new().max_rect(body);
-        if !restart_on {
-            dui_b = dui_b.disabled();
-        }
-        let mut dui = cui.new_child(dui_b);
-        dui.set_clip_rect(body);
-        pill_slider(
-            &mut dui,
-            track,
-            "audio-restart-secs",
-            &mut audio.restart_on_resume_threshold_seconds,
-            0.0,
-            20.0,
-            0.5,
-            dim,
+        // Lacrima's TextBox look: a rounded outline around the field.
+        let r = settings_text_box(
+            &mut cui,
+            &painter,
+            box_rect,
+            &mut text,
             None,
+            FontId::proportional(15.0 * s),
+            None,
+            Color32::from_gray(150),
+            t,
+            s,
         );
-    }
-    painter.text(
-        Pos2::new(track.max.x + 10.0 * s, y),
-        Align2::LEFT_CENTER,
-        format!("{:.1} s", audio.restart_on_resume_threshold_seconds),
-        label.clone(),
-        Color32::from_gray(225).gamma_multiply(dim),
-    );
-    y += 36.0 * s;
-    painter.text(
-        Pos2::new(x + 20.0 * s, y),
-        Align2::LEFT_TOP,
-        "Restart from the beginning when resuming after a pause within this timeframe.",
-        FontId::proportional(13.0 * s),
-        Color32::from_rgb(0xBB, 0xBB, 0xBB).gamma_multiply(dim),
-    );
-    y += 46.0 * s;
-
-    check_box(
-        &mut cui,
-        x,
-        y,
-        "Pause when volume is set to zero",
-        16.0,
-        &mut audio.pause_when_volume_is_zero,
-        t,
-        s,
-        "audio-pause-zero",
-    );
-    y += 46.0 * s;
-
-    // "Silence advance delay (ms):" — Lacrima's digits-only 80px
-    // TextBox (it sits under Progress Bar in the overlay; our tab has
-    // no progress-bar section so it lives in Playback Options).
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_CENTER,
-        "Silence advance delay (ms):",
-        FontId::proportional(16.0 * s),
-        Color32::from_gray(225).gamma_multiply(t),
-    );
-    let text_id = ui.scope_id().with("audio-silence-ms");
-    let mut text = ui.ctx().data_mut(|d| {
-        d.get_persisted::<String>(text_id)
-            .unwrap_or_else(|| audio.silence_advance_delay_ms.to_string())
-    });
-    let box_rect = Rect::from_min_size(
-        Pos2::new(x + 210.0 * s, y - 14.0 * s),
-        Vec2::new(80.0 * s, 28.0 * s),
-    );
-    // Lacrima's TextBox look: a rounded outline around the field.
-    let r = settings_text_box(
-        &mut cui,
-        &painter,
-        box_rect,
-        &mut text,
-        None,
-        FontId::proportional(15.0 * s),
-        None,
-        Color32::from_gray(150),
-        t,
-        s,
-    );
-    if r.changed() {
-        // DigitOnlyBehavior — non-digits never stick.
-        text.retain(|c| c.is_ascii_digit());
-        if let Ok(v) = text.parse::<u32>() {
-            audio.silence_advance_delay_ms = v.min(60_000);
+        if r.changed() {
+            // DigitOnlyBehavior — non-digits never stick.
+            text.retain(|c| c.is_ascii_digit());
+            if let Ok(v) = text.parse::<u32>() {
+                audio.silence_advance_delay_ms = v.min(60_000);
+            }
+            ui.ctx().data_mut(|d| d.insert_persisted(text_id, text));
         }
-        ui.ctx().data_mut(|d| d.insert_persisted(text_id, text));
-    }
-    y += 46.0 * s;
+        y += 46.0 * s;
 
-    // Rustified-only option (no Lacrima equivalent): spectral-
-    // subtraction denoiser for AI-generated tracks.
-    check_box(
-        &mut cui,
-        x,
-        y,
-        "Digital noise reduction (AI music)",
-        16.0,
-        &mut audio.ai_noise_reduction,
-        t,
-        s,
-        "audio-denoise",
-    );
-    y += 30.0 * s;
-    painter.text(
-        Pos2::new(x + 20.0 * s, y),
-        Align2::LEFT_TOP,
-        "Spectral-gates the hiss/shimmer neural codecs leave in AI-generated tracks.",
-        FontId::proportional(13.0 * s),
-        Color32::from_rgb(0xBB, 0xBB, 0xBB).gamma_multiply(t),
-    );
-    y += 34.0 * s;
+        // Rustified-only option (no Lacrima equivalent): spectral-
+        // subtraction denoiser for AI-generated tracks.
+        check_box(
+            &mut cui,
+            x,
+            y,
+            "Digital noise reduction (AI music)",
+            16.0,
+            &mut audio.ai_noise_reduction,
+            t,
+            s,
+            "audio-denoise",
+        );
+        y += 30.0 * s;
+        painter.text(
+            Pos2::new(x + 20.0 * s, y),
+            Align2::LEFT_TOP,
+            "Reduces hiss and shimmer in AI-generated tracks.",
+            FontId::proportional(13.0 * s),
+            Color32::from_rgb(0xBB, 0xBB, 0xBB).gamma_multiply(t),
+        );
+        y += 34.0 * s;
 
-    // Scroll bookkeeping: clamp against the real content height and
-    // show a thin scrollbar thumb when it overflows the body.
-    let content_h = (y + scroll) - (panel.min.y + 95.0 * s);
-    let max_scroll = (content_h - body.height()).max(0.0);
-    scroll = scroll.min(max_scroll);
-    ui.ctx().data_mut(|d| d.insert_persisted(scroll_id, scroll));
-    if max_scroll > 1.0 {
-        let thumb_h = (body.height() * (body.height() / content_h)).max(24.0);
-        let thumb_y = body.min.y + (body.height() - thumb_h) * (scroll / max_scroll);
-        let thumb = Rect::from_min_size(
-            Pos2::new(body.max.x - 5.0, thumb_y),
-            Vec2::new(3.0, thumb_h),
-        );
-        ui.painter().rect_filled(
-            thumb,
-            CornerRadius::same(2),
-            Color32::from_white_alpha(70).gamma_multiply(t),
-        );
     }
+    ui.set_min_height(y - panel.top() + 14. * s);
 }
 
-/// "0.##" readout — trims trailing zeros like Lacrima's StringFormat.
 fn trim_dec(v: f32) -> String {
     let s = format!("{v:.2}");
     s.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
-/// radio group, then mode-dependent controls: Item Spacing/Scale,
-/// Vertical Offset, Side Translation, Stack Spacing and Full Cover Size
-/// for the carousel; Card Spacing/Opacity and the grid background for
-/// the grid modes.
+/// Keep the preview in sight while the controls scroll on compact displays.
 fn ui_tab_carousel(
-    ui: &mut egui::Ui,
-    panel: Rect,
-    t: f32,
-    settings: &mut settings::Settings,
-    transport: &mut transport::Transport,
-    s: f32,
+    ui: &mut egui::Ui, panel: Rect, t: f32, settings: &mut settings::Settings,
+    transport: &mut transport::Transport, emu: &mut emulation::EmuView, s: f32, preview: Option<Rect>,
 ) {
-    let painter = ui.painter().clone();
-    let x = panel.min.x + 30.0 * s;
-    let mut y = panel.min.y + 95.0 * s;
-    let label = FontId::proportional(20.0 * s);
-    let car = &mut settings.carousel;
+    let area = panel.shrink2(Vec2::new(24., 103.) * s);
+    if !area.is_positive() { return; }
+    let h = (area.width() * 0.43).min(area.height() * 0.38).min(320. * s);
+    let sample = preview.unwrap_or_else(|| Rect::from_min_size(area.min, Vec2::new(area.width(), h)));
+    let body = if preview.is_some() { area } else {
+        Rect::from_min_max(area.min + Vec2::Y * (h + 10. * s), area.max)
+    };
+    if !body.is_positive() { return; }
+    let mut child = ui.new_child(UiBuilder::new().max_rect(body));
+    child.shrink_clip_rect(body);
+    egui::ScrollArea::vertical().id_salt("carousel-settings").auto_shrink([false, false])
+        .show(&mut child, |ui| carousel_rows(ui, t, &mut settings.carousel, transport, s));
+    // Draw after processing input so the preview follows the thumb in this frame.
+    library_sample(ui, sample, emu, &settings.carousel, s, t);
+}
 
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "Setup",
-        FontId::proportional(30.0 * s),
-        Color32::WHITE.gamma_multiply(t),
-    );
-    y += 50.0 * s;
+fn library_sample(ui: &egui::Ui, sample: Rect, emu: &mut emulation::EmuView,
+                  cfg: &settings::Carousel, s: f32, t: f32) {
+    // Use AES's bundled console artwork, even before a library is opened.
+    let mut art = Vec::with_capacity(9);
+    for section in emu.sections.iter().filter(|a| !a.covers.is_empty()).take(9) {
+        art.push(emu.row.cover_tex(ui.ctx(), &section.covers[0])
+            .unwrap_or_else(|| emu.row.placeholder_tex(ui.ctx())));
+    }
+    let mut bounds = sample;
+    if cfg.layout_mode == 0 && sample.height() > 385. * s && art.len() >= 5 {
+        bounds.max.y -= 64. * s;
+        if let Some(selected) = emu.sections.iter().filter(|a| !a.covers.is_empty()).nth(4) {
+            ui.painter().text(bounds.center_bottom() + Vec2::Y * 12. * s,
+                Align2::CENTER_CENTER, &selected.title, carousel::oxide::bold(ui.painter(), 25. * s),
+                Color32::WHITE.gamma_multiply(t));
+        }
+    }
+    emu.cards.settings_preview(ui.painter(), bounds, &art, cfg, s, t);
+}
+
+fn carousel_rows(ui: &mut egui::Ui, t: f32, car: &mut settings::Carousel,
+                 transport: &mut transport::Transport, s: f32) {
+    let panel = ui.max_rect();
+    let painter = ui.painter().clone();
+    let x = panel.min.x + 6. * s;
+    let mut y = panel.top() + 30. * s;
+    let label = FontId::proportional(20. * s);
 
     // "View Mode" radio group — writes both the persisted setting and
     // the transport's live layout so both stay in sync.
@@ -9214,30 +9347,26 @@ fn ui_tab_carousel(
         label.clone(),
         Color32::from_gray(225).gamma_multiply(t),
     );
-    let mut rx = x + 170.0 * s;
+    let col = (panel.right() - x - 14. * s) * 0.5;
     for (mode, name) in [
         (0u8, "Carousel"),
         (1u8, "Vertical Grid"),
         (2u8, "Horizontal Grid"),
         (3u8, "Text List"),
     ] {
-        let w = painter
-            .layout_no_wrap(name.to_owned(), label.clone(), Color32::WHITE)
-            .rect
-            .width();
+        if mode % 2 == 0 { y += 38. * s; }
+        let rx = x + (mode % 2) as f32 * col;
         let rect = Rect::from_min_size(
-            Pos2::new(rx, y - 12.0 * s),
-            Vec2::new(w + 26.0 * s, 24.0 * s),
+            Pos2::new(rx, y - 12. * s), Vec2::new(col, 24. * s),
         );
         if radio_button(ui, rect, name, car.layout_mode == mode, t, mode) {
             car.layout_mode = mode;
             transport.cover_layout = mode;
         }
-        rx += rect.width() + 14.0 * s;
     }
     y += 46.0 * s;
 
-    // Slider rows in the same column layout as the Audio tab.
+    let pitch = ((panel.height() - 208. * s) / 5.).clamp(60. * s, 84. * s);
     let slider_row = |ui: &mut egui::Ui,
                       y: f32,
                       name: &str,
@@ -9254,8 +9383,8 @@ fn ui_tab_carousel(
             Color32::from_gray(225).gamma_multiply(t),
         );
         let track = Rect::from_min_size(
-            Pos2::new(x + 170.0 * s, y - 8.0 * s),
-            Vec2::new(260.0 * s, 16.0 * s),
+            Pos2::new(x, y + 20. * s),
+            Vec2::new(2. * col, 16. * s),
         );
         pill_slider(
             ui,
@@ -9269,11 +9398,11 @@ fn ui_tab_carousel(
             None,
         );
         painter.text(
-            Pos2::new(track.max.x + 10.0 * s, y),
-            Align2::LEFT_CENTER,
+            Pos2::new(track.right(), y),
+            Align2::RIGHT_CENTER,
             text,
             label.clone(),
-            Color32::from_gray(225).gamma_multiply(t),
+            ui.visuals().selection.stroke.color.gamma_multiply(t),
         );
     };
 
@@ -9289,10 +9418,10 @@ fn ui_tab_carousel(
             0.01,
             readout,
         );
-        y += 44.0 * s;
+        y += pitch;
         let readout = format!("{:.2}X", car.scale);
         slider_row(ui, y, "Item Scale", &mut car.scale, 0.5, 4.0, 0.01, readout);
-        y += 44.0 * s;
+        y += pitch;
         let readout = format!("{:.0}", car.vertical_offset);
         slider_row(
             ui,
@@ -9304,7 +9433,7 @@ fn ui_tab_carousel(
             1.0,
             readout,
         );
-        y += 44.0 * s;
+        y += pitch;
         let readout = format!("{:.0}", car.side_translation);
         slider_row(
             ui,
@@ -9316,7 +9445,7 @@ fn ui_tab_carousel(
             1.0,
             readout,
         );
-        y += 44.0 * s;
+        y += pitch;
         let readout = format!("{:.0}", car.stack_spacing);
         slider_row(
             ui,
@@ -9328,7 +9457,7 @@ fn ui_tab_carousel(
             1.0,
             readout,
         );
-        y += 44.0 * s;
+        y += pitch;
 
         // "Full Cover Size" toggle row.
         painter.text(
@@ -9339,7 +9468,7 @@ fn ui_tab_carousel(
             Color32::from_gray(225).gamma_multiply(t),
         );
         let sw = Rect::from_min_size(
-            Pos2::new(x + 170.0 * s, y - 11.0 * s),
+            Pos2::new(x + 2. * col - 44. * s, y - 11.0 * s),
             Vec2::new(44.0 * s, 22.0 * s),
         );
         toggle_switch(ui, sw, "car-full-cover", &mut car.use_full_cover_size, t);
@@ -9366,7 +9495,7 @@ fn ui_tab_carousel(
             1.0,
             readout,
         );
-        y += 44.0 * s;
+        y += pitch;
         let readout = format!("{:.0}", car.card_spacing);
         slider_row(
             ui,
@@ -9378,7 +9507,7 @@ fn ui_tab_carousel(
             1.0,
             readout,
         );
-        y += 44.0 * s;
+        y += pitch;
         let readout = format!("{:.0}%", car.card_opacity * 100.0);
         slider_row(
             ui,
@@ -9390,7 +9519,7 @@ fn ui_tab_carousel(
             0.01,
             readout,
         );
-        y += 44.0 * s;
+        y += pitch;
 
         // "Grid Background" color swatch.
         painter.text(
@@ -9401,7 +9530,7 @@ fn ui_tab_carousel(
             Color32::from_gray(225).gamma_multiply(t),
         );
         let rect = Rect::from_min_size(
-            Pos2::new(x + 170.0 * s, y - 20.0 * s),
+            Pos2::new(x + 2. * col - 80. * s, y - 20.0 * s),
             Vec2::new(80.0 * s, 40.0 * s),
         );
         let rgb = &mut car.grid_bg;
@@ -9414,6 +9543,7 @@ fn ui_tab_carousel(
             });
         });
     }
+    ui.expand_to_include_rect(Rect::from_min_max(panel.min, Pos2::new(x, y + 34. * s)));
 }
 
 /// Avalonia-style RadioButton: a ring with a filled inner dot when
@@ -9668,37 +9798,23 @@ fn pill_slider(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let radius = CornerRadius::same((track.height() / 2.0) as u8);
     let painter = ui.painter();
-    painter.rect_filled(
-        track,
-        radius,
-        Color32::from_black_alpha(120).gamma_multiply(fade),
-    );
-    let frac = ((*value - min) / (max - min)).clamp(0.0, 1.0);
-    if frac > 0.0 {
-        // Clip the pill-shaped fill to the filled span: the left cap stays
-        // rounded, the right edge cuts straight at the value position, and
-        // tiny values show a sliver instead of a degenerate rounded rect.
-        let fill = Rect::from_min_max(
-            track.min,
-            Pos2::new(track.min.x + track.width() * frac, track.max.y),
-        );
-        painter.with_clip_rect(fill).rect_filled(
-            track,
-            radius,
-            song_tint(ui.ctx()).map_or(Color32::from_white_alpha(140), |c| c.gamma_multiply(0.82)).gamma_multiply(fade),
-        );
+    let accent = ui.visuals().selection.stroke.color;
+    let h = (track.height() * 0.25).max(2.);
+    let rail = Rect::from_center_size(track.center(), Vec2::new(track.width(), h));
+    let frac = ((*value - min) / (max - min)).clamp(0., 1.);
+    let tip = Pos2::new(track.left() + track.width() * frac, track.center().y);
+    painter.rect_filled(rail, h * 0.5, Color32::from_white_alpha(48).gamma_multiply(fade));
+    if frac > 0. {
+        painter.rect_filled(Rect::from_min_max(rail.min, Pos2::new(tip.x, rail.bottom())),
+            h * 0.5, accent.gamma_multiply(fade));
     }
-    painter.rect_stroke(
-        track,
-        radius,
-        Stroke::new(
-            if resp.has_focus() { 2.0 } else { 1.0 },
-            Color32::from_gray(if resp.has_focus() { 235 } else { 160 }).gamma_multiply(fade),
-        ),
-        StrokeKind::Inside,
-    );
+    let radius = track.height() * 0.40;
+    if resp.hovered() || resp.has_focus() || pressed {
+        painter.circle_filled(tip, radius * 1.8, accent.gamma_multiply(0.20 * fade));
+    }
+    painter.circle_filled(tip, radius, accent.gamma_multiply(fade));
+    painter.circle_filled(tip, radius * 0.60, Color32::WHITE.gamma_multiply(fade));
     changed
 }
 
@@ -10154,183 +10270,197 @@ fn ui_tab_updates(
     if upd.rels_rx.is_some() {
         ui.ctx().request_repaint();
     }
+    settings_pair(ui, panel, s, t, 0.41, |ui, pane| {
+        update_rows(ui, settings, upd, pane, t, s);
+    });
+}
+
+fn update_rows(ui: &mut egui::Ui, settings: &mut settings::Settings, upd: &mut AppUpd,
+               pane: SettingsPane, t: f32, s: f32) {
+    let panel = ui.max_rect();
     let painter = ui.painter().clone();
     let x = panel.min.x + 30.0 * s;
     let right = panel.max.x - 30.0 * s;
-    let mut y = panel.min.y + 95.0 * s;
+    let mut y = panel.min.y + 22. * s;
     let whitesmoke = Color32::from_rgb(0xF5, 0xF5, 0xF5);
     let darkgray = Color32::from_gray(0xA9);
     let busy = upd.job.is_some();
     let cur = updater::current_version();
-    let newer = upd
-        .latest
-        .as_ref()
-        .filter(|r| updater::version_cmp(&r.tag, cur) == std::cmp::Ordering::Greater);
-
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "AES Oxide",
-        FontId::proportional(30.0 * s),
-        Color32::WHITE.gamma_multiply(t),
-    );
-    y += 46.0 * s;
-    painter.line_segment(
-        [Pos2::new(x, y), Pos2::new(right, y)],
-        Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
-    );
-    y += 25.0 * s;
-
-    // Version columns.
-    let small = FontId::proportional(14.0 * s);
-    let big = FontId::proportional(18.0 * s);
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "CURRENT VERSION",
-        small.clone(),
-        darkgray.gamma_multiply(t),
-    );
-    let vrect = painter.text(
-        Pos2::new(x, y + 20.0 * s),
-        Align2::LEFT_TOP,
-        cur,
-        big.clone(),
-        whitesmoke.gamma_multiply(t),
-    );
-    let col_w = vrect.width().max(
-        painter
-            .layout_no_wrap("CURRENT VERSION".to_string(), small.clone(), Color32::WHITE)
-            .rect
-            .width(),
-    );
-    if let Some(rel) = newer {
-        let ux = x + col_w + 40.0 * s;
-        painter.text(
-            Pos2::new(ux, y),
-            Align2::LEFT_TOP,
-            "UPDATE AVAILABLE",
-            small,
-            Color32::GOLD.gamma_multiply(t),
-        );
-        painter.text(
-            Pos2::new(ux, y + 20.0 * s),
-            Align2::LEFT_TOP,
-            &rel.tag,
-            big,
-            Color32::GOLD.gamma_multiply(t),
-        );
-    }
-    y += 56.0 * s;
-
-    // Button row: Update (gold, when newer) + Check for Updates.
     let gray = Color32::from_gray(0x3C);
-    let mut bx = x;
-    if let Some(rel) = newer.cloned() {
-        let (clicked, w) = flat_button(
-            ui,
-            Pos2::new(bx, y),
-            &format!("Update to {}", rel.tag),
-            s,
-            !busy,
-            Color32::GOLD,
-            Color32::BLACK,
-            t,
-        );
-        bx += w + 10.0 * s;
-        if clicked {
-            upd.job = Some(updater::start(rel));
-            upd.open = true;
-        }
-    }
-    let (clicked, _) = flat_button(
-        ui,
-        Pos2::new(bx, y),
-        "Check for Updates",
-        s,
-        !busy && upd.rels_rx.is_none() && upd.check_rx.is_none(),
-        gray,
-        Color32::WHITE,
-        t,
-    );
-    if clicked {
-        upd.rels_rx = Some(updater::spawn_list());
-        upd.check_rx = Some(updater::spawn_latest(settings.updates.include_prereleases));
-        ui.ctx().request_repaint();
-    }
-    y += 48.0 * s;
+    if pane != SettingsPane::Right {
+        let newer = upd
+            .latest
+            .as_ref()
+            .filter(|r| updater::version_cmp(&r.tag, cur) == std::cmp::Ordering::Greater);
 
-    // "Check for updates on start" toggle — persists like every other
-    // settings flip.
-    painter.text(
-        Pos2::new(x, y + 4.0 * s),
-        Align2::LEFT_CENTER,
-        "Check for updates on start",
-        FontId::proportional(16.0 * s),
-        whitesmoke.gamma_multiply(t),
-    );
-    let sw = Rect::from_min_size(
-        Pos2::new(x + 240.0 * s, y - 2.0 * s),
-        Vec2::new(44.0 * s, 22.0 * s),
-    );
-    let was = settings.updates.check_on_start;
-    toggle_switch(ui, sw, "upd-on-start", &mut settings.updates.check_on_start, t);
-    if settings.updates.check_on_start != was {
-        settings::save(settings);
-    }
-    y += 42.0 * s;
-
-    // "Include pre-releases": they count as updates (startup prompt,
-    // Update button) and list in their own section below.
-    painter.text(
-        Pos2::new(x, y + 4.0 * s),
-        Align2::LEFT_CENTER,
-        "Include pre-releases",
-        FontId::proportional(16.0 * s),
-        whitesmoke.gamma_multiply(t),
-    );
-    let sw = sw.translate(Vec2::new(0.0, y - sw.min.y - 2.0 * s));
-    let was = settings.updates.include_prereleases;
-    toggle_switch(ui, sw, "upd-pre", &mut settings.updates.include_prereleases, t);
-    if settings.updates.include_prereleases != was {
-        settings::save(settings);
-        // The offered update depends on the toggle: check again.
-        upd.latest = None;
-        if !busy {
-            upd.check_rx = Some(updater::spawn_latest(settings.updates.include_prereleases));
-        }
-        ui.ctx().request_repaint();
-    }
-    y += 42.0 * s;
-
-    // Running job and progress, also shown in the shared overlay.
-    if let Some(j) = &upd.job {
-        let (stage, frac) = j
-            .lock()
-            .map(|g| (g.stage.clone(), g.frac))
-            .unwrap_or_default();
         painter.text(
             Pos2::new(x, y),
             Align2::LEFT_TOP,
-            &stage,
-            FontId::proportional(14.0 * s),
+            "AES Oxide",
+            FontId::proportional(30.0 * s),
+            Color32::WHITE.gamma_multiply(t),
+        );
+        y += 46.0 * s;
+        painter.line_segment(
+            [Pos2::new(x, y), Pos2::new(right, y)],
+            Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
+        );
+        y += 25.0 * s;
+
+        // Version columns.
+        let small = FontId::proportional(14.0 * s);
+        let big = FontId::proportional(18.0 * s);
+        painter.text(
+            Pos2::new(x, y),
+            Align2::LEFT_TOP,
+            "CURRENT VERSION",
+            small.clone(),
             darkgray.gamma_multiply(t),
         );
-        let bar = Rect::from_min_size(
-            Pos2::new(x, y + 24.0 * s),
-            Vec2::new(400.0 * s, 2.0 * s),
+        let vrect = painter.text(
+            Pos2::new(x, y + 20.0 * s),
+            Align2::LEFT_TOP,
+            cur,
+            big.clone(),
+            whitesmoke.gamma_multiply(t),
         );
-        painter.rect_filled(bar, 0, Color32::from_gray(60).gamma_multiply(t));
-        painter.rect_filled(
-            Rect::from_min_size(
-                bar.min,
-                Vec2::new(bar.width() * frac.clamp(0.0, 1.0), bar.height()),
-            ),
-            0,
-            Color32::from_gray(220).gamma_multiply(t),
+        let col_w = vrect.width().max(
+            painter
+                .layout_no_wrap("CURRENT VERSION".to_string(), small.clone(), Color32::WHITE)
+                .rect
+                .width(),
         );
-        ui.ctx().request_repaint();
-        y += 46.0 * s;
+        if let Some(rel) = newer {
+            let ux = x + col_w + 40.0 * s;
+            painter.text(
+                Pos2::new(ux, y),
+                Align2::LEFT_TOP,
+                "UPDATE AVAILABLE",
+                small,
+                Color32::GOLD.gamma_multiply(t),
+            );
+            painter.text(
+                Pos2::new(ux, y + 20.0 * s),
+                Align2::LEFT_TOP,
+                &rel.tag,
+                big,
+                Color32::GOLD.gamma_multiply(t),
+            );
+        }
+        y += 56.0 * s;
+
+        // Button row: Update (gold, when newer) + Check for Updates.
+
+        let mut bx = x;
+        if let Some(rel) = newer.cloned() {
+            let (clicked, w) = flat_button(
+                ui,
+                Pos2::new(bx, y),
+                &format!("Update to {}", rel.tag),
+                s,
+                !busy,
+                Color32::GOLD,
+                Color32::BLACK,
+                t,
+            );
+            bx += w + 10.0 * s;
+            if clicked {
+                upd.job = Some(updater::start(rel));
+                upd.open = true;
+            }
+        }
+        let (clicked, _) = flat_button(
+            ui,
+            Pos2::new(bx, y),
+            "Check for Updates",
+            s,
+            !busy && upd.rels_rx.is_none() && upd.check_rx.is_none(),
+            gray,
+            Color32::WHITE,
+            t,
+        );
+        if clicked {
+            upd.rels_rx = Some(updater::spawn_list());
+            upd.check_rx = Some(updater::spawn_latest(settings.updates.include_prereleases));
+            ui.ctx().request_repaint();
+        }
+        y += 48.0 * s;
+
+        // "Check for updates on start" toggle — persists like every other
+        // settings flip.
+        painter.text(
+            Pos2::new(x, y + 4.0 * s),
+            Align2::LEFT_CENTER,
+            "Check for updates on start",
+            FontId::proportional(16.0 * s),
+            whitesmoke.gamma_multiply(t),
+        );
+        let sw = Rect::from_min_size(
+            Pos2::new(right - 44. * s, y - 2.0 * s),
+            Vec2::new(44.0 * s, 22.0 * s),
+        );
+        let was = settings.updates.check_on_start;
+        toggle_switch(ui, sw, "upd-on-start", &mut settings.updates.check_on_start, t);
+        if settings.updates.check_on_start != was {
+            settings::save(settings);
+        }
+        y += 42.0 * s;
+
+        // "Include pre-releases": they count as updates (startup prompt,
+        // Update button) and list in their own section below.
+        painter.text(
+            Pos2::new(x, y + 4.0 * s),
+            Align2::LEFT_CENTER,
+            "Include pre-releases",
+            FontId::proportional(16.0 * s),
+            whitesmoke.gamma_multiply(t),
+        );
+        let sw = sw.translate(Vec2::new(0.0, y - sw.min.y - 2.0 * s));
+        let was = settings.updates.include_prereleases;
+        toggle_switch(ui, sw, "upd-pre", &mut settings.updates.include_prereleases, t);
+        if settings.updates.include_prereleases != was {
+            settings::save(settings);
+            // The offered update depends on the toggle: check again.
+            upd.latest = None;
+            if !busy {
+                upd.check_rx = Some(updater::spawn_latest(settings.updates.include_prereleases));
+            }
+            ui.ctx().request_repaint();
+        }
+        y += 42.0 * s;
+
+        // Running job and progress, also shown in the shared overlay.
+        if let Some(j) = &upd.job {
+            let (stage, frac) = j
+                .lock()
+                .map(|g| (g.stage.clone(), g.frac))
+                .unwrap_or_default();
+            painter.text(
+                Pos2::new(x, y),
+                Align2::LEFT_TOP,
+                &stage,
+                FontId::proportional(14.0 * s),
+                darkgray.gamma_multiply(t),
+            );
+            let bar = Rect::from_min_size(
+                Pos2::new(x, y + 24.0 * s),
+                Vec2::new(400.0 * s, 2.0 * s),
+            );
+            painter.rect_filled(bar, 0, Color32::from_gray(60).gamma_multiply(t));
+            painter.rect_filled(
+                Rect::from_min_size(
+                    bar.min,
+                    Vec2::new(bar.width() * frac.clamp(0.0, 1.0), bar.height()),
+                ),
+                0,
+                Color32::from_gray(220).gamma_multiply(t),
+            );
+            ui.ctx().request_repaint();
+            y += 46.0 * s;
+        }
+
+        ui.set_min_height(y - panel.top() + 16. * s);
+        if pane == SettingsPane::Left { return; }
     }
 
     // Section headers + rules: "RELEASES", and "PRE-RELEASES" while
@@ -10360,6 +10490,7 @@ fn ui_tab_updates(
         );
     };
     header(&mut y, "RELEASES");
+    ui.set_min_height(y - panel.top() + 96. * s);
 
     if let Some(err) = &upd.rels_err {
         status(y, &format!("Couldn't fetch releases: {err}"), Color32::from_rgb(0xE0, 0x70, 0x70));
@@ -10387,24 +10518,14 @@ fn ui_tab_updates(
     let all = updater::sorted_newest_first(releases);
     let (pre, stable): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.prerelease);
 
-    // Rows that fit, shared between the two lists: the pre-release list
-    // keeps up to half when both are long.
-    let row_h = 38.0 * s;
-    let bottom = panel.max.y - 90.0 * s;
-    let section_h = 36.0 * s + row_h;
-    let (stable_rows, pre_rows) = release_rows(
-        ((bottom - y) / row_h).max(0.0) as usize,
-        ((bottom - y - section_h) / row_h).max(0.0) as usize,
-        stable.len(),
-        if include_pre { Some(pre.len()) } else { None },
-    );
-
+    // Scroll the whole history, including older builds and pre-releases.
+    let row_h = 38. * s;
     let mut picked = None;
     if stable.is_empty() {
         status(y, "No releases published yet.", darkgray);
         y += row_h;
     } else {
-        picked = release_list(ui, &painter, &stable[..stable_rows], (x, right), &mut y, (cur, busy), s, t);
+        picked = release_list(ui, &painter, &stable, (x, right), &mut y, (cur, busy), s, t);
     }
     if include_pre {
         y += 12.0 * s;
@@ -10412,34 +10533,18 @@ fn ui_tab_updates(
         if pre.is_empty() {
             status(y, "No pre-releases published.", darkgray);
         } else if let Some(r) =
-            release_list(ui, &painter, &pre[..pre_rows], (x, right), &mut y, (cur, busy), s, t)
+            release_list(ui, &painter, &pre, (x, right), &mut y, (cur, busy), s, t)
         {
             picked = Some(r);
         }
     }
+    ui.set_min_height(y - panel.top() + 18. * s);
     if let Some(rel) = picked {
         upd.job = Some(updater::start(rel));
         upd.open = true;
     }
 }
 
-/// How many rows the release list and the pre-release list get:
-/// `fit` rows fit below the releases header with one list, `fit_both`
-/// with the pre-release header too. The pre-release list (when shown)
-/// keeps up to half of the shared rows; the other list takes the rest.
-fn release_rows(fit: usize, fit_both: usize, stable: usize, pre: Option<usize>) -> (usize, usize) {
-    let Some(pre) = pre else {
-        return (stable.min(fit), 0);
-    };
-    let pre_n = pre.min(fit_both.div_ceil(2)).min(fit_both);
-    let stable_n = stable.min(fit_both - pre_n);
-    // Rows the release list left unused go to the pre-release list.
-    (stable_n, pre.min(fit_both - stable_n))
-}
-
-/// One release list: tag, PRE chip, date and the Update / Revert /
-/// Installed action per row. Returns the release whose action was
-/// clicked.
 fn release_list(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
@@ -10544,6 +10649,123 @@ fn release_list(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn floating_glass_uses_the_content_width_without_a_fake_interface_preview() {
+        let mut emu = emulation::EmuView::new();
+        let mut transport = transport::Transport::new();
+        let mut settings = settings::Settings::default();
+        let mut updates = AppUpd { releases: Some(vec![]), ..Default::default() };
+        for width in [568., 1190., 1500., 2400.] {
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(Pos2::new(0., 60.), Vec2::new(width, 960.));
+            for page in [0, 1, 2, 3, 4] {
+                let mut tab = page;
+                let mut open = true;
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                    settings_overlay(ui, rect, 1., None, &mut tab, &mut open, &mut settings,
+                        &mut transport, &mut emu, &mut updates, &[], 1., 50., None);
+                });
+                let pos = |text| out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(label) if label.galley.text() == text => Some(label.pos),
+                    _ => None,
+                });
+                if page == 0 { assert!(pos("Live preview").is_none()); }
+                if width >= 1190. {
+                    let (left, right) = match page {
+                        0 => ("UI size", "Effects"),
+                        1 => ("Consoles", "HANDLERS"),
+                        2 => ("AES Oxide", "RELEASES"),
+                        3 => ("Spectrum", "ReplayGain / Normalization"),
+                        _ => ("View Mode", "Live preview"),
+                    };
+                    let start = pos(left).unwrap_or_else(|| panic!("missing {left} on {width}"));
+                    let end = pos(right).unwrap_or_else(|| panic!("missing {right} on {width}"));
+                    assert!(start.x < width * 0.18 && end.x >= width * 0.37,
+                        "page {page} at {width} placed at {start:?} and {end:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auto_fits_library_and_manual_zoom_survives_restart() {
+        for (w, h, dpi, percent) in [
+            (1275., 815., 1., 49.), (1280., 720., 1., 48.), (960., 600., 1., 48.),
+            (1920., 1080., 1., 65.), (1920., 1080., 1.5, 43.),
+            (2664., 1878., 3., 38.), (3840., 2160., 2., 65.), (3840., 2160., 1., 100.)
+        ] {
+            let size = Vec2::new(w, h) / dpi;
+            assert_eq!(auto_ui_percent(size, dpi), percent);
+            let zoom = percent / 100.;
+            // Even the default 960×600 shell leaves space for a centered
+            // cover, the offset, the title and the bottom shelf.
+            let room = size.y / zoom - TITLE_BAR_HEIGHT - 84. - ALBUM_ROW_H - ALBUM_ROW_MARGIN_BOTTOM;
+            assert!(room >= 810., "{size:?} at {dpi}");
+        }
+        let load = |raw: &str, dpi| {
+            let mut cfg: settings::Ui = serde_json::from_str(raw).unwrap();
+            migrate_ui_scale(&mut cfg, dpi);
+            cfg
+        };
+        assert_eq!(load("{}", 2.).scale_percent, None);
+        assert_eq!(load(r#"{"ScaleFactor":1.5,"ScaleManual":1.0}"#, 1.).scale_percent, None);
+        let mut cfg = load(r#"{"ScaleFactor":2.65,"ScaleManual":1.325}"#, 3.);
+        assert!((cfg.scale_percent.unwrap() - 100. / 2.65).abs() < 0.001);
+        assert_eq!(load(&serde_json::to_string(&cfg).unwrap(), 1.).scale_percent, cfg.scale_percent);
+        cfg.scale_percent = Some(100.);
+        assert_eq!(load(&serde_json::to_string(&cfg).unwrap(), 2.).scale_percent, Some(100.));
+        cfg.scale_percent = None;
+        assert_eq!(load(&serde_json::to_string(&cfg).unwrap(), 3.).scale_percent, None);
+    }
+
+    #[test]
+    fn shader_preview_fits_under_selector_and_skips_scrolled_out_frames() {
+        for (w, h) in [(1500., 930.), (2400., 1220.), (800., 580.)] {
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let mut settings = settings::Settings::default();
+            let mut sample = None;
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                sample = ui_tab_effects(ui, rect, 1., &mut settings, &[], 1., 55.);
+            });
+            if w < 1000. {
+                assert!(sample.is_none());
+            } else {
+                let p = sample.expect("missing ShaderToy preview");
+                let label = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == "Current" => Some(t.visual_bounding_rect()),
+                    _ => None,
+                }).unwrap();
+                assert!(p.clip.contains_rect(p.rect) && p.rect.top() > label.bottom());
+                assert!((p.rect.aspect_ratio() - rect.aspect_ratio()).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn scale_slider_grows_to_the_right_and_reset_restores_auto() {
+        let ctx = egui::Context::default();
+        let mut settings = settings::Settings::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(550., 780.));
+        let mut click = |pos| {
+            for pressed in [None, Some(true), Some(false)] {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if let Some(pressed) = pressed {
+                    events.push(egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed,
+                        modifiers: egui::Modifiers::NONE });
+                }
+                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() },
+                    |ui| { ui_tab_effects(ui, rect, 1., &mut settings, &[], 1., 49.); });
+            }
+            settings.ui.scale_percent
+        };
+        let left = click(Pos2::new(50., 165.)).unwrap();
+        let right = click(Pos2::new(369., 165.)).unwrap();
+        assert!(left < right);
+        assert_eq!(right, 100.);
+        assert_eq!(click(Pos2::new(450., 110.)), None);
+    }
+
+    #[test]
     fn settings_stack_tint_and_custom_cursor_and_toggle_independently() {
         let ctx = egui::Context::default();
         icons::install_pointer(&ctx);
@@ -10552,7 +10774,7 @@ mod tests {
         let frame = |settings: &mut settings::Settings, events| {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events,
                 ..Default::default() }, |ui| {
-                ui_tab_effects(ui, rect, 1., settings, &[], 1., 1.);
+                ui_tab_effects(ui, rect, 1., settings, &[], 1., 100.);
             });
             out.textures_delta.clear();
             out
@@ -10665,16 +10887,25 @@ mod tests {
 
     use super::*;
 
-    /// The release and pre-release lists share the rows that fit: the
-    /// pre-release list keeps up to half, rows one list leaves unused go
-    /// to the other, and without pre-releases the release list gets all.
     #[test]
-    fn release_lists_share_the_rows() {
-        assert_eq!(release_rows(8, 6, 20, None), (8, 0), "toggle off");
-        assert_eq!(release_rows(8, 6, 20, Some(20)), (3, 3), "both long: half each");
-        assert_eq!(release_rows(8, 6, 2, Some(20)), (2, 4), "few releases: pre gets the rest");
-        assert_eq!(release_rows(8, 6, 20, Some(1)), (5, 1), "few pre-releases: releases get the rest");
-        assert_eq!(release_rows(8, 0, 3, Some(3)), (0, 0), "no room");
+    fn updates_history_and_preferences_use_separate_columns() {
+        let ctx = egui::Context::default();
+        let mut settings = settings::Settings::default();
+        let mut upd = AppUpd { releases: Some(vec![]), ..Default::default() };
+        for w in [550., 1380.] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 850.));
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                ui_tab_updates(ui, rect, 1., &mut upd, &mut settings, 1.);
+            });
+            let pos = |text| out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(label) if label.galley.text() == text => Some(label.pos),
+                _ => None,
+            }).unwrap();
+            let history = pos("RELEASES");
+            let title = pos("AES Oxide");
+            if w > 1000. { assert!(history.x > title.x + 450.); }
+            else { assert!(history.y > title.y + 200.); }
+        }
     }
 
     /// Mini mode launches with the WINDOW at the mini's size — the
@@ -11050,49 +11281,97 @@ mod tests {
     }
 
     #[test]
-    fn settings_backdrop_tints_charcoal_without_a_title_row() {
+    fn settings_slide_paints_both_pages_between_arrow_click_and_settle() {
         let ctx = egui::Context::default();
-        for (s, song) in [(0.6, None), (1.3, Some(Color32::GOLD)), (2.3, None)] {
-            let panel = Rect::from_min_size(Pos2::new(12., 20.), Vec2::new(520., 320.) * s);
-            let mut out = ctx.run_ui(Default::default(), |ui| {
-                settings_backdrop(ui.painter(), panel, s, song, song.unwrap_or(Color32::GRAY));
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1500., 960.));
+        let next = rect.right_center() - Vec2::X * 36.;
+        let mut emu = emulation::EmuView::new();
+        let mut transport = transport::Transport::new();
+        let mut settings = settings::Settings::default();
+        let mut updates = AppUpd { releases: Some(vec![]), ..Default::default() };
+        let (mut tab, mut open) = (0, true);
+        let mut draw = |time, click: Option<bool>| {
+            let mut events = vec![egui::Event::PointerMoved(next)];
+            if let Some(pressed) = click {
+                events.push(egui::Event::PointerButton { pos: next, button: PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE });
+            }
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), time: Some(time), events,
+                ..Default::default() }, |ui| {
+                settings_overlay(ui, rect, 1., None, &mut tab, &mut open, &mut settings,
+                    &mut transport, &mut emu, &mut updates, &[], 1., 50., None);
             });
-            out.textures_delta.clear();
-            assert!(!out.shapes.iter().any(|shape| matches!(shape.shape, Shape::Text(_))));
-            let top = out.shapes.iter().find_map(|shape| match &shape.shape {
-                Shape::Mesh(mesh) => Some(mesh.vertices[0].color),
+            let x = |name| out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(label) if label.galley.text() == name => Some(label.pos.x),
                 _ => None,
-            }).unwrap();
-            assert_eq!(top.r() > top.b(), song.is_some());
-            assert!(top.r() < 50);
+            });
+            (x("Effects"), x("Consoles"))
+        };
+        let first = draw(0., None);
+        draw(0.01, Some(true));
+        assert_eq!(draw(0.02, Some(false)), first);
+        let mid = draw(0.065, None);
+        let end = draw(0.32, None);
+        assert!(mid.0.unwrap() < first.0.unwrap());
+        assert!(mid.1.unwrap() > end.1.unwrap());
+        assert!(first.1.is_none() && end.0.is_none());
+        assert_eq!(tab, EMU_SETTINGS_TAB);
+    }
+
+    #[test]
+    fn settings_slide_wraps_and_retargets_without_jumping() {
+        for mini in [false, true] {
+            let pages = settings_pages(mini);
+            let last = pages.len() - 1;
+            let mut slide = SettingsSlide::default();
+            slide.step(1., 1);
+            let visible = |index, offset| visible_settings(pages, index, offset).collect::<Vec<_>>();
+            assert_eq!(visible(0, slide.offset(1.)), vec![(pages[last], 0.)]);
+            let halfway = slide.offset(1.13);
+            assert!((halfway - 0.125).abs() < 0.001);
+            let before = visible(0, halfway);
+            assert_eq!(before, vec![(pages[last], -0.875), (0, 0.125)]);
+            let mut forward = slide;
+            forward.step(1.13, 1);
+            assert_eq!(visible(1, forward.offset(1.13)), before);
+            slide.step(1.13, -1);
+            assert_eq!(visible(last, slide.offset(1.13)), before);
+            assert_eq!(visible(last, slide.offset(1.4)), vec![(pages[last], 0.)]);
         }
     }
 
-    /// Settings tabs wrap into extra rows on narrow panels — before
-    /// the wrap they painted past the panel edge and compact-mode
-    /// windows lost Carousel entirely.
     #[test]
-    fn settings_tabs_wrap_on_narrow_panels() {
-        let widths = [40.0, 150.0, 120.0, 80.0, 125.0];
-        assert_eq!(widths.len(), SETTINGS_TABS.len());
-        // Wide: one row holds everything.
-        assert_eq!(pack_tab_rows(&widths, 28.0, 800.0).len(), 1);
-        // Compact panel (~440px): wraps, no tab lost, rows stay within
-        // the strip.
-        let rows = pack_tab_rows(&widths, 28.0, 440.0);
-        assert!(rows.len() > 1);
-        assert_eq!(rows.iter().map(Vec::len).sum::<usize>(), widths.len());
-        for row in &rows {
-            let w: f32 = row
-                .iter()
-                .enumerate()
-                .map(|(j, &i)| widths[i] + if j > 0 { 28.0 } else { 0.0 })
-                .sum();
-            assert!(w <= 440.0 || row.len() == 1);
+    fn settings_cover_content_and_arrows_reach_every_page() {
+        for (size, mini) in [(Vec2::new(1275., 745.), false), (Vec2::new(440., 360.), true)] {
+            let ctx = egui::Context::default();
+            let panel = Rect::from_min_size(Pos2::new(14., 57.), size);
+            let scale = (panel.width() / 520.).min(1.);
+            let mut tab = 0;
+            let mut open = true;
+            let mut click = |pos: Pos2| {
+                for pressed in [None, Some(true), Some(false)] {
+                    let mut events = vec![egui::Event::PointerMoved(pos)];
+                    if let Some(pressed) = pressed {
+                        events.push(egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed,
+                            modifiers: egui::Modifiers::NONE });
+                    }
+                    let out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                        settings_backdrop(ui.painter(), panel, Some(Color32::GOLD));
+                        settings_header(ui, panel, scale, 1., Color32::GOLD, mini, &mut tab, &mut open);
+                    });
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Rect(r)
+                        if r.rect == panel && shape.clip_rect == panel && r.fill.a() == 244)));
+                }
+                (tab, open)
+            };
+            let c = panel.center_top() + Vec2::Y * 36. * scale;
+            let c = if mini { c } else { panel.center() };
+            let shift = Vec2::X * if mini { 124. * scale } else { panel.width() * 0.5 - 36. * scale };
+            let pages: &[usize] = if mini { &[2, 3, 0] } else { &[1, 2, 3, 4, 0] };
+            for &page in pages { assert_eq!(click(c + shift), (page, true)); }
+            assert_eq!(click(c - shift), (if mini { 3 } else { 4 }, true));
+            assert!(!click(Pos2::new(panel.right() - 40. * scale, panel.top() + 36. * scale)).1);
         }
-        // Ultra-narrow: every tab on its own row rather than clipped.
-        let rows = pack_tab_rows(&widths, 28.0, 100.0);
-        assert_eq!(rows.iter().map(Vec::len).sum::<usize>(), widths.len());
     }
 
     /// Same regression for item deletes: a `None` from the view must

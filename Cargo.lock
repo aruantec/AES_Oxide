@@ -351,7 +351,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -435,7 +435,7 @@ dependencies = [
 [[package]]
 name = "aruanbx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_BX?branch=main#480851bffa5de9f11d23d538aa95f13883505938"
+source = "git+https://github.com/aruantec/AES_BX?branch=main#90832555c15cc42eb06133439df866379430c6e0"
 
 [[package]]
 name = "aruancpsx"
@@ -454,7 +454,7 @@ dependencies = [
 [[package]]
 name = "aruangcx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GCX?branch=main#bd75ea938c0b5cb6c17fa820b344db46f7519af5"
+source = "git+https://github.com/aruantec/AES_GCX?branch=main#e67b9f53e4a90e0245981964c12efc645ab45ea9"
 dependencies = [
  "bincode",
  "bytemuck",
@@ -549,7 +549,7 @@ dependencies = [
 [[package]]
 name = "aruannex"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#41486253b9e5fbe10c037a210df9a7d4a4e7d5d1"
 dependencies = [
  "aruannex-6502",
  "aruannex-65816",
@@ -566,7 +566,7 @@ dependencies = [
 [[package]]
 name = "aruannex-6502"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#41486253b9e5fbe10c037a210df9a7d4a4e7d5d1"
 dependencies = [
  "aruannex-snap",
 ]
@@ -574,7 +574,7 @@ dependencies = [
 [[package]]
 name = "aruannex-65816"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#41486253b9e5fbe10c037a210df9a7d4a4e7d5d1"
 dependencies = [
  "aruannex-snap",
 ]
@@ -582,7 +582,7 @@ dependencies = [
 [[package]]
 name = "aruannex-arm11"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#41486253b9e5fbe10c037a210df9a7d4a4e7d5d1"
 dependencies = [
  "aruannex-snap",
 ]
@@ -590,7 +590,7 @@ dependencies = [
 [[package]]
 name = "aruannex-arm7"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#41486253b9e5fbe10c037a210df9a7d4a4e7d5d1"
 dependencies = [
  "aruannex-snap",
 ]
@@ -598,12 +598,12 @@ dependencies = [
 [[package]]
 name = "aruannex-snap"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#41486253b9e5fbe10c037a210df9a7d4a4e7d5d1"
 
 [[package]]
 name = "aruannex-spc700"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#41486253b9e5fbe10c037a210df9a7d4a4e7d5d1"
 dependencies = [
  "aruannex-snap",
 ]
@@ -611,7 +611,7 @@ dependencies = [
 [[package]]
 name = "aruannex-vr4300"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_NEX?branch=main#32ee37bc4d76c22f9adb4b7677840f802d41c416"
+source = "git+https://github.com/aruantec/AES_NEX?branch=main#41486253b9e5fbe10c037a210df9a7d4a4e7d5d1"
 dependencies = [
  "aruannex-snap",
 ]
@@ -619,7 +619,7 @@ dependencies = [
 [[package]]
 name = "aruanps2"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#36dbc2712e75a576007499e617408feb98ebe3ba"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#fa3e730901910ae75937fe14826f5e6fcc90da1c"
 dependencies = [
  "aruan-snap",
  "aruanps2-ee",
@@ -632,7 +632,7 @@ dependencies = [
 [[package]]
 name = "aruanps2-ee"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#36dbc2712e75a576007499e617408feb98ebe3ba"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#fa3e730901910ae75937fe14826f5e6fcc90da1c"
 dependencies = [
  "aruan-snap",
  "aruanps2-vu",
@@ -641,7 +641,7 @@ dependencies = [
 [[package]]
 name = "aruanps2-iop"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#36dbc2712e75a576007499e617408feb98ebe3ba"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#fa3e730901910ae75937fe14826f5e6fcc90da1c"
 dependencies = [
  "aruan-snap",
 ]
@@ -649,7 +649,7 @@ dependencies = [
 [[package]]
 name = "aruanps2-vu"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#36dbc2712e75a576007499e617408feb98ebe3ba"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#fa3e730901910ae75937fe14826f5e6fcc90da1c"
 dependencies = [
  "aruan-snap",
 ]
@@ -2217,7 +2217,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4199,7 +4199,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4856,7 +4856,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5354,7 +5354,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6144,7 +6144,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.5",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7261,7 +7261,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

@@ -3643,6 +3643,67 @@ impl Carousel {
         (Pos2::new(center.x + vx * f, center.y + vy * f), vz)
     }
 
+    /// Draw a miniature without running the live browser's input, selection,
+    /// animation, or scrolling logic. Project at library size before shrinking
+    /// the mesh so perspective and the overlap of adjacent covers stay intact.
+    pub(crate) fn settings_preview(&self, painter: &egui::Painter, rect: Rect,
+        textures: &[egui::TextureHandle], cfg: &settings::Carousel, s: f32, alpha: f32) {
+        let p = painter.with_clip_rect(rect);
+        if textures.is_empty() || !rect.is_positive() { return; }
+        let k = if cfg.layout_mode == 0 {
+            (rect.height() / 860.).min(rect.width() / 1450.)
+        } else {
+            let [r, g, b] = cfg.grid_bg;
+            p.rect_filled(rect, 10. * s, Color32::from_rgb(r, g, b).gamma_multiply(alpha));
+            (rect.height() / 890.).min(rect.width() / 2000.)
+        };
+        let area = Rect::from_center_size(Pos2::ZERO, rect.size() / k);
+        let pos = |v: Pos2| rect.center() + v.to_vec2() * k;
+        if cfg.layout_mode == 0 {
+            let origin = Pos2::new(0., -area.height() * 0.085 + cfg.vertical_offset + 165.);
+            for d in [-4, 4, -3, 3, -2, 2, -1, 1, 0] {
+                let tex = &textures[((d + 4) as usize) % textures.len()];
+                let (w, h) = Self::item_size(tex, cfg, 1.);
+                let (tx, tz, rot, sc) = self.item_transform(self.current + d as f32, w, h,
+                    BASE_W * cfg.scale, cfg, 1.);
+                let a = alpha * self.cover_opacity((d as f32).abs());
+                for reflected in [true, false] {
+                    let (mut mesh, mut rim) = oxide::glass(tx, tz, rot, sc, origin, w, h,
+                        tex.size(), tex.id(), if reflected { a * 0.28 } else { a }, reflected);
+                    for v in &mut mesh.vertices { v.pos = pos(v.pos); }
+                    p.add(Shape::mesh(mesh));
+                    if d == 0 && !reflected {
+                        for v in &mut rim { *v = pos(*v); }
+                        p.add(Shape::closed_line(rim, Stroke::new((2. * s).max(1.),
+                            oxide::highlight(p.ctx()).gamma_multiply(alpha))));
+                    }
+                }
+            }
+        } else {
+            let geo = match cfg.layout_mode {
+                1 => GridGeo::vertical(area, 256, cfg, 1.),
+                2 => GridGeo::horizontal(area, 256, cfg, 1., 1, true),
+                _ => GridGeo::list(area, 256, 1.),
+            };
+            for i in 0..256 {
+                let Some(tile) = geo.card_rect(i, 0.) else { break };
+                if !tile.intersects(area) { break; }
+                let tile = Rect::from_min_max(pos(tile.min), pos(tile.max));
+                let tex = &textures[i % textures.len()];
+                let mut image = tile;
+                if cfg.layout_mode == 3 {
+                    image.max.x = tile.left() + tile.height();
+                    let line = Rect::from_min_size(tile.left_center() + Vec2::X * tile.height() * 1.5,
+                        Vec2::new(tile.width() * (0.25 + 0.03 * (i % 6) as f32), 9. * k));
+                    p.rect_filled(line, 2., Color32::from_gray(180).gamma_multiply(alpha));
+                }
+                p.add(Shape::mesh(Self::fill_crop_mesh(image, tex, Color32::WHITE.gamma_multiply(alpha * cfg.card_opacity))));
+            }
+            p.rect_stroke(rect, 10. * s, Stroke::new(1., oxide::highlight(p.ctx()).gamma_multiply(0.35 * alpha)),
+                egui::StrokeKind::Inside);
+        }
+    }
+
     /// Item quad size — the 240x200 frame scaled by ItemScale. With
     /// UseFullCoverSize the width slides to baseH*aspect (Lacrima's
     /// fullCoverSizeFactor treated as 0/1); off keeps the landscape
@@ -5442,6 +5503,42 @@ fn capsule_mesh(rect: Rect, r: f32, top: Color32, bot: Color32) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_preview_tracks_edits_without_moving_the_library() {
+        let ctx = egui::Context::default();
+        let mut c = Carousel::new();
+        c.current = 12.5;
+        let tex = AlbumRow::new().placeholder_tex(&ctx);
+        let sample = Rect::from_min_size(Pos2::new(16., 16.), Vec2::new(412., 150.));
+        let render = |cfg: &settings::Carousel| {
+            let frame = ctx.run_ui(Default::default(), |ui| {
+                c.settings_preview(ui.painter(), sample, std::slice::from_ref(&tex), cfg, 1., 1.);
+            });
+            frame.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Mesh(m) if m.texture_id == tex.id() => {
+                    assert!(sample.contains_rect(s.clip_rect));
+                    Some(s.shape.visual_bounding_rect())
+                }
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut cfg = settings::Carousel::default();
+        let covers = render(&cfg);
+        assert_eq!(covers.len(), 18); // nine covers with reflections
+        let center = covers.last().unwrap();
+        assert!(sample.contains_rect(*center));
+        cfg.scale *= 0.75;
+        let resized = render(&cfg);
+        assert!(resized.last().unwrap().width() < center.width());
+        cfg.spacing *= 0.5;
+        assert_ne!(render(&cfg)[1], resized[1]);
+        for mode in 1..=3 {
+            cfg.layout_mode = mode;
+            assert!(render(&cfg).iter().any(|tile| sample.intersects(*tile)));
+        }
+        assert_eq!(c.current, 12.5);
+    }
 
     #[test]
     fn playing_labels_survive_a_late_result_and_same_path_in_another_album() {

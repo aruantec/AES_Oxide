@@ -26,7 +26,7 @@ use std::time::Duration;
 use aruangen::dc::{self, Dreamcast, Inputs, Pad, button};
 use aruanpsx::buttons as b;
 
-use crate::emulation::n3ds::{AUTO, MAX_UPSCALE, ScaleCtl, catching_up};
+use crate::emulation::n3ds::{AUTO, DEFAULT_MAX_UPSCALE as MAX_UPSCALE, ScaleCtl, catching_up};
 use crate::emulation::psx::{self, AudioQueue, StateReq};
 use crate::emulation::{wgc, xenia};
 
@@ -952,9 +952,9 @@ fn handle_state(emu: &mut Dreamcast, game: &Path, req: StateReq, saves: &mut psx
             }).err()
         }
         StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
-            Err(_) => format!("Slot {n} is empty"),
+            Err(_) => super::psx::state_empty(n),
             Ok(bytes) => match emu.load_state(psx::unpack_state(&bytes).1) {
-                Ok(()) => format!("State loaded from slot {n}"),
+                Ok(()) => super::psx::state_loaded(n),
                 Err(e) => format!("Load state failed: {e}"),
             },
         }),

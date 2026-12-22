@@ -52,7 +52,8 @@ void main()
     vec2 texSize = vec2(max(sourceWidth, 1.0), max(sourceHeight, 1.0));
     vec2 cell = fract(vTex * texSize);
     float grid = 0.92 + 0.08 * sin(cell.x * 3.14159 * 2.0) * sin(cell.y * 3.14159);
-    color *= grid;
+    vec2 ratio = OutputSize / texSize;
+    color *= mix(1.0, grid, smoothstep(1.5, 3.5, min(ratio.x, ratio.y)));
 
     float luma = dot(color, vec3(0.299, 0.587, 0.114));
     color = mix(vec3(luma, luma, luma), color, saturation * 0.88);

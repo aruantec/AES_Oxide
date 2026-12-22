@@ -188,6 +188,28 @@ impl SpectrumBar {
         &self.shader_snapshot
     }
 
+    /// A fixed input keeps comparisons repeatable, even with no track loaded.
+    /// Use the music view renderer without consuming samples from the player.
+    pub(crate) fn settings_preview(p: &egui::Painter, rect: Rect, cfg: &settings::Spectrum,
+        palette: Option<&[Color32]>, alpha: f32) {
+        if !cfg.show || !rect.is_positive() { return; }
+        let mut sample = Self::new();
+        let count = bar_count(cfg.bar_width, cfg.bar_spacing);
+        sample.global_max = 1.;
+        for i in 0..count {
+            let x = i as f32 * 15. / count as f32;
+            let value = 0.4 + (x.cos() * 0.42 + (x * 2.7).sin() * 0.16).abs();
+            sample.displayed.push(value);
+            sample.peaks.push(value + 0.09);
+        }
+        let gradient = cfg.gradient.map(|[r,g,b]| Color32::from_rgb(r,g,b));
+        let colors = palette.filter(|v| cfg.cover_colors && !v.is_empty()).unwrap_or(&gradient);
+        let s = rect.width() / 2100.;
+        let mut target = rect;
+        target.min.y = rect.bottom() - (cfg.height * s).min(rect.height());
+        sample.paint(p, target, cfg, colors, alpha, s);
+    }
+
     /// Mirror the analyzer from the bottom corners into a low continuous
     /// strip. The outer part of each bank retains the full frequency range.
     pub fn paint(
@@ -624,6 +646,25 @@ fn shift_hue(c: Color32, delta: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_responds_without_a_player() {
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(Pos2::new(10.,10.), egui::vec2(460.,90.));
+        let bars = |cfg: &settings::Spectrum| {
+            let frame = ctx.run_ui(Default::default(), |ui| {
+                SpectrumBar::settings_preview(ui.painter(), area, cfg, Some(&[Color32::RED]), 1.);
+            });
+            frame.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill.r() > 0 && r.fill.g() == 0 && r.fill.b() == 0)).count()
+        };
+        let mut cfg = settings::Spectrum::default();
+        let original = bars(&cfg);
+        assert!(original > 0);
+        cfg.bar_spacing = 100.;
+        assert!(bars(&cfg) < original);
+        cfg.show = false;
+        assert_eq!(bars(&cfg), 0);
+    }
 
     #[test]
     fn full_scale_peaks_connect_below_the_index_at_every_width() {

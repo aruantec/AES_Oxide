@@ -40,8 +40,9 @@ out vec4 fragColor;
 void main()
 {
     vec2 outputSize = vec2(max(outputWidth, 1.0), max(outputHeight, 1.0));
-    float blocks = min(outputSize.x, outputSize.y) / 3.5;
-    blocks = clamp(blocks, 96.0, 420.0);
+    float count = min(outputSize.x, outputSize.y) / 3.5;
+    count = clamp(count, 96.0, 420.0);
+    vec2 blocks = max(floor(outputSize * (count / min(outputSize.x, outputSize.y)) + 0.5), vec2(1.0));
 
     vec2 blockUv = floor(vTex * blocks) + 0.5;
     vec2 snappedUv = blockUv / blocks;
@@ -52,7 +53,7 @@ void main()
     color *= row < 1.0 ? 1.0 : 0.9;
 
     vec2 cell = fract(vTex * blocks);
-    float grid = smoothstep(0.92, 1.0, max(cell.x, cell.y)) + smoothstep(0.08, 0.0, min(cell.x, cell.y));
+    float grid = smoothstep(0.92, 1.0, max(cell.x, cell.y)) + (1.0 - smoothstep(0.0, 0.08, min(cell.x, cell.y)));
     color *= 1.0 - grid * 0.08;
 
     color = pow(clamp(color, 0.0, 1.0), vec3(0.96));

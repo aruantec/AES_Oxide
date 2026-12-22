@@ -237,6 +237,9 @@ fn run(game_path: &Path, s: &Shared, display: Option<(wgpu::Device, wgpu::Queue)
                     }
                     Err(e) => Some(format!("Save state failed: {e}")),
                 },
+                psx::StateReq::Load(n) if psx::quick_missing(game_path, n) => {
+                    Some(psx::state_empty(n))
+                }
                 psx::StateReq::Load(n) => Some(
                     match std::fs::read(psx::state_path(game_path, n))
                         .map_err(|e| e.to_string())
@@ -245,7 +248,7 @@ fn run(game_path: &Path, s: &Shared, display: Option<(wgpu::Device, wgpu::Queue)
                         Ok(_) => {
                             audio.lock().unwrap().clear();
                             idle = Duration::ZERO;
-                            format!("State loaded from slot {n}")
+                            super::psx::state_loaded(n)
                         }
                         Err(e) => format!("Load state failed: {e}"),
                     },

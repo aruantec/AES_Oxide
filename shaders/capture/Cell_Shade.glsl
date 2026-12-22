@@ -66,12 +66,12 @@ float SobelEdge(vec2 uv, vec2 texel)
 vec3 PosterizeColor(vec3 color, float levels)
 {
     float luma = max(GetLuma(color), 0.001);
-    float x = luma * levels;
-    float band = floor(x + 0.0001) / (levels - 1.0);
+    float x = clamp(luma, 0.0, 1.0) * (levels - 1.0);
+    float band = floor(x) / (levels - 1.0);
     float next = min(band + 1.0 / (levels - 1.0), 1.0);
     float blend = smoothstep(0.0, 0.45, fract(x));
     float quantized = mix(band, next, blend);
-    return color * (quantized / luma);
+    return color * (mix(luma, quantized, 0.76) / luma);
 }
 
 void main()

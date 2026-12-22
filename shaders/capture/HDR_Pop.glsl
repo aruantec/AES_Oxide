@@ -96,20 +96,13 @@ void main()
     vec3 glow = max(blur - 0.42, 0.0);
     vec3 color = center + highlights * 0.30 + glow * 0.20;
 
-    color = AcesTonemap(color * 1.04);
-
-    vec3 graded;
-    graded.r = dot(color, vec3(1.04, 0.03, -0.01));
-    graded.g = dot(color, vec3(-0.01, 1.02, 0.02));
-    graded.b = dot(color, vec3(0.01, 0.03, 1.05));
-    color = mix(color, graded, 0.48);
-
-    float shadowLift = smoothstep(0.0, 0.30, dot(color, vec3(0.333, 0.333, 0.333)));
-    color += vec3(0.010, 0.014, 0.020) * (1.0 - shadowLift);
-    color += vec3(0.028, 0.014, 0.0) * smoothstep(0.65, 1.0, dot(color, vec3(0.299, 0.587, 0.114)));
-
-    color = ApplyVibrance(color, 0.35 * saturation);
-    color = pow(clamp(color, 0.0, 1.0), vec3(0.97));
+    // Match the endpoints of the SDR signal. Blend through the toe
+    // using the original shadow detail, with no coloured black pedestal.
+    vec3 mapped = AcesTonemap(color * 1.04) / AcesTonemap(vec3(1.30));
+    float peak = max(center.r, max(center.g, center.b));
+    color = mix(center, mapped, 0.78 * smoothstep(0.001, 0.080, peak));
+    color = ApplyVibrance(color, 0.28);
+    color = clamp(color, 0.0, 1.0);
 
     float luma = dot(color, vec3(0.299, 0.587, 0.114));
     color = mix(vec3(luma, luma, luma), color, saturation);

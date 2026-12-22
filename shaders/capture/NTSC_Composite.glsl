@@ -39,8 +39,10 @@ out vec4 fragColor;
 
 vec3 ApplyDisplayScanlines(vec3 color, float pixelY, float strength)
 {
-    float scan = sin(pixelY * 3.14159265);
-    scan = scan * scan;
+    // Anchor the beam to the visible display. At half-pixel centres
+    // sin(pi*y) squared would dim every row by the same amount.
+    float pitch = max(2.0, floor(outputHeight / 240.0 + 0.5));
+    float scan = 0.5 - 0.5 * cos((pixelY - 0.5) * 6.2831853 / pitch);
     return color * (1.0 - scan * strength);
 }
 
@@ -49,22 +51,18 @@ void main()
     vec2 uv = vTex;
     vec2 texel = 1.0 / vec2(max(sourceWidth, 1.0), max(sourceHeight, 1.0));
 
+    // Composite video has lower horizontal chroma bandwidth.
+    // Soften the colour difference while keeping monochrome edges aligned.
+    vec3 weights = vec3(0.299, 0.587, 0.114);
     vec3 c0 = texture(Texture, uv).rgb;
-    vec3 blur =
-        texture(Texture, uv + vec2(texel.x * 2.0, 0.0)).rgb +
-        texture(Texture, uv - vec2(texel.x * 2.0, 0.0)).rgb +
-        texture(Texture, uv + vec2(0.0, texel.y)).rgb +
-        texture(Texture, uv - vec2(0.0, texel.y)).rgb;
-    blur *= 0.25;
+    vec2 dx = vec2(min(texel.x, 3.0 / max(outputWidth, 1.0)), 0.0);
+    vec3 pair = texture(Texture, uv - dx).rgb + texture(Texture, uv + dx).rgb;
+    vec3 wide = texture(Texture, uv - 2.0 * dx).rgb + texture(Texture, uv + 2.0 * dx).rgb;
+    vec3 chroma = (wide + 2.0 * pair + 3.0 * c0) / 9.0;
+    float y = dot(mix(c0, pair * 0.5, 0.16), weights);
+    vec3 color = chroma + vec3(y - dot(chroma, weights));
 
-    vec3 color = mix(c0, blur, 0.42);
-
-    float bleedR = texture(Texture, uv + vec2(texel.x * 3.0, 0.0)).r;
-    float bleedB = texture(Texture, uv - vec2(texel.x * 3.0, 0.0)).b;
-    color.r = mix(color.r, bleedR, 0.28);
-    color.b = mix(color.b, bleedB, 0.28);
-
-    color = ApplyDisplayScanlines(color, gl_FragCoord.y, 0.16);
+    color = ApplyDisplayScanlines(color, vTex.y * outputHeight, 0.16);
 
     vec2 dist = uv - 0.5;
     color *= clamp(1.0 - dot(dist, dist) * 0.3, 0.0, 1.0);

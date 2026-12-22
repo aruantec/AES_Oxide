@@ -22,6 +22,73 @@ cores, commercial use of those cores requires separate permission unless
 the license permits that use. See the [distribution notices](THIRD_PARTY_NOTICES.md)
 and the core revisions in [Cargo.lock](Cargo.lock) for the applicable terms.
 
+## AruanNR
+
+During a built-in PlayStation session, open **Render Settings** and enable
+**Neural reconstruction** in the **AruanNR** card. Try **3D** for polygon
+scenes, **Pre-rendered** for painted backgrounds and **Pixel Art** for sprites.
+**Protect text** favors single-pixel strokes. **Reduce dithering** softens
+low-contrast checkerboards. PSX reconstruction uses the current frame only.
+It works on native frames and scaled hardware output. The controls become
+available after the display GPU successfully builds the shader.
+
+**Contours (xBRZ-style)** follows diagonal edges and **Curves (ScaleFX-style)**
+rounds sprite corners. These original filters have their own implementations
+and can differ from their namesakes. Select either as a PSX profile, or use
+**Picture → Shader** with AruanNR off in other systems. Nearest texture
+sampling gives the filters clean source pixels. The filters bypass neural
+processing and preserve the original frame at native display size.
+
+During a built-in PlayStation 2 or GameCube session, open **Render Settings**
+with the sliders button. Start at **2×** internal resolution, enable **AruanNR**
+and adjust **Strength**. The header shows the current input and display sizes.
+The effect is off by default and replaces the selected display shader while active.
+**Temporal reconstruction** checks motion against the preceding raw picture
+and uses it only where it offers a better-positioned sample. AES checks both
+shader pipelines on the active display GPU. Unsupported switches are disabled
+and saved preferences are preserved. If only spatial reconstruction is
+available, AES skips frame history.
+**Frame generation (2×)** is optional for both cores. It needs temporal
+reconstruction, nonzero strength and a successful GPU pipeline check.
+It estimates an intermediate picture on spare display refreshes from two
+consecutive raw pictures. It works best with small motions and adds a
+presentation delay. A 60 Hz screen cannot display 120 distinct pictures
+per second. The FPS readout counts real source frames. **Output** counts
+distinct frame draws including generated frames, before compositor drops.
+On PS2, **Speed** measures emulated time against wall time. Generating
+more pictures does not accelerate the core or produce additional sound.
+The status shows which mode is drawing. Resume after loading a state or
+changing resolution to refresh the picture. Enlarge the window if the panel
+reports downsampling only. The output follows the display size. Internal
+resolution and the game's simulation rate remain independent of the filter.
+
+The embedded [AruanNR shader](src/emulation/anr.wgsl), its original weights,
+[PSX profiles](src/emulation/anr_psx.wgsl), [pixel filters](src/emulation/anr_pixel.wgsl), [temporal pass](src/emulation/anr_temporal.wgsl)
+and [frame generation](src/emulation/anr_generate.wgsl)
+are licensed separately under [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0).
+
+**Performance overlay** shows the live internal resolution multiplier for
+cores that report it, including changes in Auto mode. Set **Overlay size**
+from 100% to 200% to resize the text, panel and graph across systems.
+
+## Launch progress
+
+AES switches to the game view during startup. The status shows the current
+stage. For PSX ZIP and 7z discs the progress bar measures extracted bytes.
+Other loaders show activity until the first frame arrives.
+
+## Compressed PlayStation discs
+
+The built-in AruanPSX handler reads ZIP (stored or deflated) and 7z directly.
+RAR uses an installed 7-Zip or compatible bsdtar. TAR and compressed TAR
+require a compatible system tar. Use one disc per archive, with the CUE
+and its BIN tracks together, a CloneCD image, a single raw BIN or a PS1 PBP.
+Use separate archives for separate discs. Encrypted archives are unsupported.
+Allow space for one temporary extraction (up to 1500 MiB and 256 entries).
+The extracted files are removed when the session ends. Memory cards and
+save slots use the archive filename, so a separate extracted copy has
+its own saves. Library scanning uses the archive name without extracting it.
+
 ## Supported systems
 
 The following Rust cores run inside AES.
@@ -182,7 +249,7 @@ to Dolphin for GameCube, Flycast for Dreamcast and RetroArch for other supported
 | Section | Core | What it needs |
 |---|---|---|
 | GameCube | AruanGCX | Raw ISO or GCM discs and DOL executables. Dolphin remains available for NKit and compressed images. |
-| PS2 | AruanPS2 | Use **Folder** to open `Emulators\PS2\AruanPS2\bios`. Select a 4 MiB `.BIN` or `.ROM0` BIOS from the list or with **Browse**. Keep matching companion files alongside it. **Clear** restores **Auto**. With firmware, Auto uses the BIOS startup and disc logo sequence before switching to the native disc loader. The logo runs at native resolution to avoid edge artifacts. Gameplay resumes at the selected scale. An explicit BIOS selection keeps firmware in control and can stop at the disc check. **Built-in startup** skips the animation. **System** follows your OS language with English as the fallback. A manual language choice takes effect at the next launch. The screen menu supports 1x to 4x GPU rendering. Auto and built-in startup share an 8 MiB PS2 memory card in slot 1. In-game saves persist in `AruanPS2\saves\slot1.ps2` independently of save states. PCSX2 remains selectable separately. |
+| PS2 | AruanPS2 | Use **Folder** to open `Emulators\PS2\AruanPS2\bios`. Select a 4 MiB `.BIN` or `.ROM0` BIOS from the list or with **Browse**. Keep matching companion files alongside it. **Clear** restores **Auto**. With firmware, Auto uses the BIOS startup and disc logo sequence before switching to the native disc loader. The logo runs at native resolution to avoid edge artifacts. Gameplay resumes at the selected scale. An explicit BIOS selection keeps firmware in control and can stop at the disc check. **Built-in startup** skips the animation. **System** follows your OS language with English as the fallback. A manual language choice takes effect at the next launch. The screen menu supports 1x to 8x GPU rendering. Auto and built-in startup share an 8 MiB PS2 memory card in slot 1. In-game saves persist in `AruanPS2\saves\slot1.ps2` independently of save states. PCSX2 remains selectable separately. |
 | PSX | AruanPSX | Nothing — it boots with **AES-PSX**, our own built-in BIOS (AruanBX), written from public hardware documentation with no Sony code. BIOS dumps (`scph*.bin`) dropped in `Emulators\PSX\AruanPSX\bios` appear in the BIOS selector on the AruanPSX row |
 | CPS1-3 | AruanCPSX | Nothing — CPS-1, CPS-2 and CPS-3 sets run as-is |
 | Arcade | AruanArcade and AruanModelX | Add compatible Capcom, Sega, SSV, Neo Geo MVS or Namco System 12 sets. Select adds a credit. The GPU screen menu for System 12 includes internal resolution and texture filtering. The screen menu offers a Smooth Edges filter and shaders. AruanArcade reports a native error when it cannot run a set. |
@@ -219,8 +286,12 @@ separate file. SuperFX, SA-1, S-DD1, SPC7110, OBC1 and S-RTC games need no firmw
 In-game keys for the built-in cores: `F5` save state, `F7` load state, `F6` next slot,
 `F9` debug dump (written to `%TEMP%`), `Ctrl+R` reset (NES / SNES / N64 / GBA / Genesis / 32X /
 Saturn / Dreamcast).
-Right-click the game picture in any section for its options, including **Shader** to switch the
-capture shader while playing.
+
+In any **Emulation** section, right-click the game picture and choose a **Shader**.
+Once the shader is active, right-click again and turn on **Compare Shader**.
+Drag the diamond to reveal the original picture on the left and the shader on the right.
+Double-click to center the divider. Uncheck **Compare Shader** to return to the full
+shader view. The border follows **Color tint** and uses the AES accent at the default tint.
 
 GBA controls: `X` / `Z` (or the gamepad's East / South buttons) = A / B, `Q` / `W` = L / R,
 `Enter` / `Backspace` = Start / Select, arrow keys or the d-pad to move.
@@ -274,9 +345,18 @@ reset the game after switching if it doesn't notice.
 `Q` / `W` = L / R, `Enter` / `Backspace` = Start / Select. The mouse is the stylus: hold the left
 button on the touch screen (a double click there is a tap for the game, not fullscreen).
 
-3DS options (right-click the game): **Screen Layout** (Top / Bottom, Large + Small Screen, Single
-Screen, Side by Side, plus **Swap Screens** — one choice for every 3DS game, RetroArch included) and
-**Internal Resolution** (Auto, the default, or 1x–4x). The 3DS draws on your graphics card; the
+Right-click the running game and choose **Screen Layout**. Top / Bottom, Large + Small Screen,
+Single Screen, Side by Side and **Swap Screens** work across the 3DS section, including RetroArch.
+
+In AruanNEX, choose **Subtle Overlay** to fill the viewport with the main screen. The other screen
+appears in a rounded inset at the bottom right, initially at 18% width and 35% opacity. Click the
+right stick (**R3**) to enlarge the inset and raise its opacity. Click again to restore it.
+Reopen **Screen Layout** to adjust the size, opacity and corner or toggle enlargement with the mouse.
+AES remembers the resting layout across games. RetroArch uses Large + Small Screen for this choice.
+
+**Internal Resolution** offers Auto (the default) and fixed scales from 1x to 8x. Auto raises the
+scale up to 8x when frames finish on time and lowers it under sustained load.
+The 3DS draws on your graphics card. The
 shaders it needs are compiled in the background and remembered per game
 (`Emulators\3DS\AruanNEX\gpu_cache`), so a game doesn't stutter on effects it has shown before.
 The first start of a game after a graphics-driver update can take a few seconds longer while

@@ -78,20 +78,19 @@ void main()
     color += vec3(1.0, 0.12, 0.02) * edge * 2.2 * smoothstep(0.015, 0.22, edge);
 
     float ember = step(0.987, rand(uv * vec2(900.0, 520.0) + t * 17.0));
-    color += vec3(1.0, 0.35, 0.05) * ember * smoothstep(0.9, 0.25, dist) * 0.65;
+    color += vec3(1.0, 0.35, 0.05) * ember * (1.0 - smoothstep(0.25, 0.9, dist)) * 0.65;
 
     float pulse = 0.9 + 0.1 * sin(t * 2.6);
     color *= pulse;
 
-    float vignette = smoothstep(1.05, 0.32, dist * 1.12);
-    float sightMask = smoothstep(1.08, 0.68, dist);
+    float vignette = (1.0 - smoothstep(0.32, 1.05, dist * 1.12));
+    float sightMask = (1.0 - smoothstep(0.68, 1.08, dist));
     color *= mix(0.2, 1.0, vignette);
 
-    float scan = sin(gl_FragCoord.y * 3.14159265 * 0.5);
-    scan = scan * scan;
+    float scan = 0.5 - 0.5 * sin(vTex.y * outputHeight * 3.14159265);
     color *= 1.0 - scan * 0.07;
 
-    float ring = smoothstep(0.022, 0.0, abs(dist - 0.64)) * 0.38;
+    float ring = (1.0 - smoothstep(0.0, 0.022, abs(dist - 0.64))) * 0.38;
     color += vec3(0.95, 0.06, 0.01) * ring * sightMask;
 
     float sightLines = abs(sin((fromCenter.y + t * 0.5) * 42.0 + fromCenter.x * 18.0));

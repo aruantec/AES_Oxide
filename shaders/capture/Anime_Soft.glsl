@@ -107,7 +107,7 @@ void main()
     color = mix(color, graded, 0.62);
 
     float luma = GetLuma(color);
-    color += vec3(0.015, 0.012, 0.028) * (1.0 - smoothstep(0.0, 0.50, luma));
+    color += vec3(0.015, 0.012, 0.028) * smoothstep(0.0, 0.14, luma) * (1.0 - smoothstep(0.0, 0.50, luma));
     color += vec3(0.040, 0.022, 0.012) * smoothstep(0.58, 1.0, luma);
 
     vec3 bloom = wide;
@@ -115,6 +115,9 @@ void main()
 
     float lumaOut = GetLuma(color);
     color = mix(vec3(lumaOut, lumaOut, lumaOut), color, saturation * 1.35);
+    // Roll the bloom into the highlights without erasing fine lines.
+    vec3 excess = max(color - 0.76, 0.0);
+    color = min(color, vec3(0.76)) + 0.24 * excess / (0.24 + excess);
     color = pow(clamp(color, 0.0, 1.0), vec3(0.92));
     color *= brightness;
     color *= tint.rgb;

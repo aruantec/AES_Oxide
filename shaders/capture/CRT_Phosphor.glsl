@@ -39,8 +39,10 @@ out vec4 fragColor;
 
 vec3 ApplyDisplayScanlines(vec3 color, float pixelY, float strength)
 {
-    float scan = sin(pixelY * 3.14159265);
-    scan = scan * scan;
+    // Anchor the beam to the visible display. At half-pixel centres
+    // sin(pi*y) squared would dim every row by the same amount.
+    float pitch = max(2.0, floor(outputHeight / 240.0 + 0.5));
+    float scan = 0.5 - 0.5 * cos((pixelY - 0.5) * 6.2831853 / pitch);
     return color * (1.0 - scan * strength);
 }
 
@@ -48,7 +50,7 @@ vec2 BarrelUv(vec2 uv, float amount)
 {
     vec2 centered = (uv - 0.5) * 2.0;
     float r2 = dot(centered, centered);
-    vec2 warped = centered * (1.0 + amount * r2);
+    vec2 warped = centered * (1.0 - amount * (2.0 - r2) * 0.5);
     return warped * 0.5 + 0.5;
 }
 
@@ -64,11 +66,7 @@ void main()
     vec2 q = vTex;
     vec2 uv = BarrelUv(q, 0.08);
 
-    float chroma = 1.8 / sourceSize.x;
-    vec3 color;
-    color.r = SampleColor(uv + vec2(chroma, 0.0)).r;
-    color.g = SampleColor(uv).g;
-    color.b = SampleColor(uv - vec2(chroma, 0.0)).b;
+    vec3 color = SampleColor(uv);
 
     vec3 blur =
         SampleColor(uv + vec2(texel.x, 0.0)) +
@@ -80,15 +78,12 @@ void main()
     vec3 glow = max(blur - 0.35, 0.0);
     color += glow * 0.18;
 
-    float x = gl_FragCoord.x;
-    vec3 mask = vec3(
-        0.5 + 0.5 * sin(x * 3.14159265),
-        0.5 + 0.5 * sin(x * 3.14159265 + 2.094),
-        0.5 + 0.5 * sin(x * 3.14159265 + 4.189));
-    mask = mix(vec3(1.0, 1.0, 1.0), mask, 0.28);
+    // One complete RGB triad per three screen pixels.
+    float x = floor(vTex.x * outputWidth);
+    vec3 mask = vec3(0.96) + 0.11 * cos((vec3(x) - vec3(0.0, 1.0, 2.0)) * 2.0943951);
     color *= mask;
 
-    color = ApplyDisplayScanlines(color, gl_FragCoord.y, 0.20);
+    color = ApplyDisplayScanlines(color, vTex.y * outputHeight, 0.20);
 
     vec2 dist = q - 0.5;
     color *= clamp(1.0 - dot(dist, dist) * 0.42, 0.0, 1.0);

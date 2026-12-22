@@ -54,7 +54,7 @@ float GetSaturation(vec3 color)
     return mx - mn;
 }
 
-vec2 PixelateUv(vec2 uv, float blocks)
+vec2 PixelateUv(vec2 uv, vec2 blocks)
 {
     vec2 blockUv = floor(uv * blocks) + 0.5;
     return blockUv / blocks;
@@ -85,7 +85,7 @@ vec3 GradeRetroMenu(vec3 color)
     vec3 result = mix(graded, preserved, coloredText * 0.72);
 
     const float levels = 5.0;
-    float ql = floor(luma * levels + 0.0001) / (levels - 1.0);
+    float ql = floor(luma * (levels - 1.0) + 0.5) / (levels - 1.0);
     result = mix(result, result * (ql / max(luma, 0.001)), 0.5);
 
     return result;
@@ -94,8 +94,9 @@ vec3 GradeRetroMenu(vec3 color)
 void main()
 {
     vec2 outputSize = vec2(max(outputWidth, 1.0), max(outputHeight, 1.0));
-    float blocks = min(outputSize.x, outputSize.y) / 2.4;
-    blocks = clamp(blocks, 64.0, 320.0);
+    float count = min(outputSize.x, outputSize.y) / 2.4;
+    count = clamp(count, 64.0, 320.0);
+    vec2 blocks = max(floor(outputSize * (count / min(outputSize.x, outputSize.y)) + 0.5), vec2(1.0));
 
     vec2 uv = PixelateUv(vTex, blocks);
     vec2 texel = 1.0 / vec2(max(sourceWidth, 1.0), max(sourceHeight, 1.0));

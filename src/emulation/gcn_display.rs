@@ -417,7 +417,7 @@ fn gamecube_disc_reaches_ui_device_at_four_times_scale() {
     }))
     .unwrap();
     let (device, _queue) = block_on(adapter.request_device(&Default::default())).unwrap();
-    let session = super::Session::start(&path, Some(device), None).unwrap();
+    let session = super::Session::start(&path, Some(device), None, false, Vec::new()).unwrap();
     let mut held = vec![];
     for k in [1, 4, 1, 4] {
         let start = std::time::Instant::now();

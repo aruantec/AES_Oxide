@@ -37,74 +37,62 @@ out vec4 fragColor;
 #define outputHeight OutputSize.y
 #define sourceIsSrgb 1.0
 
-vec3 ApplyDisplayScanlines(vec3 color, float pixelY, float strength)
+// About 5.7 output pixels per beam at 1038p. The trace bends slightly
+// near the sides, with tighter spacing towards the top and bottom.
+// Integrate the cosine over a pixel to keep small previews stable.
+vec3 raster(vec3 color, vec2 q, float height)
 {
-    float scan = sin(pixelY * 3.14159265);
-    scan = scan * scan;
-    return color * (1.0 - scan * strength);
+    float lines = min(182.0, height / 2.65);
+    float phase = 0.5 * lines * q.y * (1.0 + 0.021 * q.x*q.x + 0.018 * q.y*q.y);
+    float stepY = lines / height * (1.0 + 0.021 * q.x*q.x + 0.054 * q.y*q.y);
+    float span = 3.14159265 * stepY;
+    float wave = cos(6.2831853 * phase) * sin(span) / max(span, 0.001);
+
+    // Brighter phosphor spots widen and fill more of the dark gap.
+    float peak = max(color.r, max(color.g, color.b));
+    float bright = smoothstep(0.55, 1.0, peak);
+    float amplitude = mix(0.235, 0.145, bright);
+    return color * mix(1.0, 0.875, bright) * (1.0 + amplitude * wave);
 }
 
-// The screen is shaped in real proportions (`shape` = the output's
-// aspect, height = 1): the glass, its rounded corners and its soft
-// border are measured from the screen position, so they are the same
-// size on all four sides of a wide picture. The curve only bends where
-// the picture is sampled.
-const float CURVE = 0.06;      // bulge: magnifies the centre, none at the corners
-const float BOW = 0.045;       // how far every glass edge bows in at the corners
-const float CORNER = 0.12;     // corner radius (fraction of the height)
-const float EDGE = 0.09;       // soft border width (fraction of the height)
-const float INSET = 0.02;      // black margin around the glass
-
-// Picture coordinates (0..1) for screen point q.
-vec2 crt(vec2 q, vec2 shape)
+// Signed distance in physical output pixels. Bow each side inwards
+// at its ends, keeping equal bevel width on all four sides.
+float tubeDistance(vec2 p, vec2 extent, float radius)
 {
-    vec2 p = (q - 0.5) * 2.0;
-    vec2 phys = p * shape;
-    float r2 = dot(phys, phys) / dot(shape, shape);
-    return p * (1.0 - CURVE * (1.0 - r2)) * 0.5 + 0.5;
-}
-
-// 1 inside the glass, fading to 0 over EDGE at every edge and corner.
-// Every edge bows by the same BOW at its ends, so the top and bottom
-// curve like the sides; the middle of each edge keeps the same margin.
-float glass(vec2 q, vec2 shape)
-{
-    vec2 a = abs(q - 0.5) * 2.0 * shape;
-    vec2 t = a.yx / shape.yx;
-    a += BOW * t * t;
-    vec2 b = shape - vec2(INSET + CORNER);
-    float d = length(max(a - b, 0.0)) + min(max(a.x - b.x, a.y - b.y), 0.0) - CORNER;
-    return 1.0 - smoothstep(-EDGE, 0.0, d);
+    vec2 d = abs(p) - extent + radius;
+    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
 }
 
 void main()
 {
-    vec2 sourceSize = vec2(max(sourceWidth, 1.0), max(sourceHeight, 1.0));
-    vec2 shape = vec2(max(outputWidth, 1.0) / max(outputHeight, 1.0), 1.0);
-    vec2 q = vTex;
-    vec2 uv = clamp(crt(q, shape), 0.0, 1.0);
+    vec2 size = max(OutputSize, vec2(1.0));
+    float unit = min(size.x, size.y);
+    vec2 q = vTex * 2.0 - 1.0;
+    vec2 halfGlass = max(size * 0.5 - max(3.5, unit * 0.011), vec2(1.0));
+    vec2 bow = unit * 0.016 * q.yx * q.yx;
+    vec2 p = (vTex - 0.5) * size;
+    float d = tubeDistance(p, halfGlass - bow, unit * 0.072);
+    float coverage = 1.0 - smoothstep(-0.9, 0.9, d);
 
-    float chroma = 1.5 / sourceSize.x;
-    vec3 color;
-    color.r = texture(Texture, uv + vec2(chroma, 0.0)).r;
-    color.g = texture(Texture, uv).g;
-    color.b = texture(Texture, uv - vec2(chroma, 0.0)).b;
+    // Map the original edges to the glass so the bezel does not
+    // eat the HUD. Only the rounded corners mask the picture.
+    vec2 tube = p / max(halfGlass - bow, vec2(1.0));
+    tube *= 1.0 - 0.042 * (1.0 - tube * tube);
+    vec2 uv = clamp(0.5 + 0.5 * tube, 0.0, 1.0);
+    vec3 color = texture(Texture, uv).rgb;
+    // Horizontal spot spread stays in register across all three channels.
+    vec2 dx = vec2(1.15 / size.x, 0.0);
+    vec3 sides = 0.5 * (texture(Texture, uv - dx).rgb + texture(Texture, uv + dx).rgb);
+    color = mix(color, sides, 0.23) + 0.09 * max(sides - color - 0.15, 0.0);
+    color = raster(color, q, size.y) * (1.0 - 0.065 * dot(q, q));
 
-    color = ApplyDisplayScanlines(color, gl_FragCoord.y, 0.22);
-
-    // Vignette by real distance from the centre, even on every side.
-    vec2 phys = (q - 0.5) * 2.0 * shape;
-    float vignette = 1.0 - 0.32 * dot(phys, phys) / dot(shape, shape);
-    color *= clamp(vignette, 0.0, 1.0);
-    color *= glass(q, shape);
-
-    color *= brightness;
-
+    // Smoked glass only attenuates the picture. Keep pure black black
+    // and let the transmission increase smoothly into the clear centre.
+    float depth = -d / max(unit * 0.027, 1.0);
+    color *= mix(0.32, 1.0, smoothstep(0.0, 1.0, depth));
     float luma = dot(color, vec3(0.299, 0.587, 0.114));
-    color = mix(vec3(luma, luma, luma), color, saturation);
-    color *= tint.rgb;
-
-    fragColor = vec4(color, tint.a);
+    color = mix(vec3(luma), color, saturation);
+    fragColor = vec4(clamp(color * coverage * brightness * tint.rgb, 0.0, 1.0), tint.a);
 }
 
 #endif

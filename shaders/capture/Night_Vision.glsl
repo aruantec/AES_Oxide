@@ -53,7 +53,7 @@ void main()
     float dist = length(fromCenter);
 
     float vignette = smoothstep(0.85, 0.25, dist);
-    float scopeMask = smoothstep(1.05, 0.72, dist);
+    float scopeMask = (1.0 - smoothstep(0.72, 1.05, dist));
 
     float luma = dot(texture(Texture, uv).rgb, vec3(0.299, 0.587, 0.114));
     luma += dot(texture(Texture, uv + texel * 0.5).rgb, vec3(0.299, 0.587, 0.114)) * 0.15;
@@ -63,8 +63,7 @@ void main()
     float staticBurst = step(0.992, rand(vec2(floor(t * 8.0), 0.0))) * 0.25;
     luma += noise + staticBurst;
 
-    float scan = sin(gl_FragCoord.y * 3.14159265);
-    scan = scan * scan;
+    float scan = 0.5 - 0.5 * sin(vTex.y * outputHeight * 3.14159265);
     luma *= 1.0 - scan * 0.08;
 
     vec3 nvGreen = vec3(0.15, 1.0, 0.22);
@@ -74,7 +73,7 @@ void main()
     float hotSpot = smoothstep(0.55, 0.95, luma);
     color += vec3(0.35, 1.0, 0.4) * hotSpot * 0.45;
 
-    float ring = smoothstep(0.02, 0.0, abs(dist - 0.68)) * 0.35;
+    float ring = (1.0 - smoothstep(0.0, 0.02, abs(dist - 0.68))) * 0.35;
     color += nvGreen * ring;
 
     color *= vignette;
@@ -82,8 +81,8 @@ void main()
 
     float crosshair = 0.0;
     vec2 ch = abs(fromCenter);
-    crosshair += smoothstep(0.004, 0.0, ch.x) * step(ch.y, 0.18) * 0.25;
-    crosshair += smoothstep(0.004, 0.0, ch.y) * step(ch.x, 0.18) * 0.25;
+    crosshair += (1.0 - smoothstep(0.0, 0.004, ch.x)) * step(ch.y, 0.18) * 0.25;
+    crosshair += (1.0 - smoothstep(0.0, 0.004, ch.y)) * step(ch.x, 0.18) * 0.25;
     color += nvGreen * crosshair * scopeMask;
 
     float lumaOut = dot(color, vec3(0.299, 0.587, 0.114));

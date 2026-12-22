@@ -52,7 +52,7 @@ pub(crate) fn ice_controls(ui: &mut Ui, radius: f32) {
     visuals.widgets.inactive.weak_bg_fill = C::from_rgb(13, 19, 25);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1., BORDER);
     visuals.widgets.inactive.corner_radius = radius.into();
-    visuals.widgets.hovered.weak_bg_fill = C::from_rgb(39, 59, 76);
+    visuals.widgets.hovered.weak_bg_fill = tint.map_or(C::from_rgb(39, 59, 76), |c| C::from_gray(24).lerp_to_gamma(c, 0.18));
     visuals.widgets.hovered.bg_stroke = Stroke::new(1., tint.unwrap_or(ICE));
     visuals.selection.bg_fill = tint.map_or(C::from_rgb(40, 84, 116), |c| C::from_gray(24).lerp_to_gamma(c, 0.35));
 }
@@ -70,20 +70,155 @@ pub(crate) fn settings_controls(ui: &mut Ui, radius: f32) {
     v.window_fill = C::from_gray(22);
 }
 
+/// An item can be activated by its popup button or by stepping a closed field.
+pub(crate) struct ComboItem {
+    button: Option<egui::Response>,
+    clicked: bool,
+    changed: bool,
+}
+
+impl ComboItem {
+    pub(crate) fn clicked(&self) -> bool { self.clicked }
+    pub(crate) fn changed(&self) -> bool { self.changed }
+    pub(crate) fn on_hover_text(mut self, text: &str) -> Self {
+        self.button = self.button.map(|b| b.on_hover_text(text));
+        self
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ComboItems<'a> {
+    popup: Option<&'a mut Ui>,
+    enabled: Vec<(egui::Id, Rect)>,
+    count: usize,
+    selected: Option<usize>,
+    activate: Option<usize>,
+}
+
+impl ComboItems<'_> {
+    pub(crate) fn close(&mut self) {
+        if let Some(ui) = &mut self.popup { ui.close(); }
+    }
+
+    #[cfg(test)]
+    fn clip_rect(&self) -> Rect { self.popup.as_ref().unwrap().clip_rect() }
+
+    pub(crate) fn selectable_label<'a>(&mut self, selected: bool, label: impl egui::IntoAtoms<'a>) -> ComboItem {
+        let button = self.popup.as_mut().map(|ui| ui.selectable_label(selected, label));
+        let clicked = button.as_ref().map_or(self.activate == Some(self.count), |b| b.clicked());
+        if let Some(b) = &button {
+            self.enabled.push((b.id, b.rect));
+            if clicked { self.close(); }
+        }
+        if selected { self.selected = Some(self.count); }
+        self.count += 1;
+        ComboItem { button, clicked, changed: false }
+    }
+
+    pub(crate) fn selectable_value<'a, T: PartialEq>(&mut self, current: &mut T, value: T,
+                                                    label: impl egui::IntoAtoms<'a>) -> ComboItem {
+        let mut item = self.selectable_label(*current == value, label);
+        if item.clicked() && *current != value {
+            *current = value;
+            item.changed = true;
+        }
+        item
+    }
+
+    pub(crate) fn disabled(&mut self, selected: bool, label: &str) {
+        if let Some(ui) = &mut self.popup {
+            ui.add_enabled(false, egui::Button::selectable(selected, label));
+        }
+    }
+
+    fn navigate(self, opening: bool) {
+        let Some(ui) = self.popup else { return };
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            ui.close();
+            return;
+        }
+        let focused = ui.memory(|m| m.focused());
+        let index = self.enabled.iter().position(|v| Some(v.0) == focused).or(self.selected);
+        if let Some(step) = ArrowStep::take(ui) {
+            if let Some(next) = step.target(index, self.count) {
+                let (id, rect) = self.enabled[next];
+                ui.memory_mut(|m| m.request_focus(id));
+                ui.scroll_to_rect(rect, None);
+            }
+        } else if opening && let Some(i) = self.selected {
+            ui.scroll_to_rect(self.enabled[i].1, Some(egui::Align::Center));
+        }
+    }
+}
+
+struct ArrowStep { up: usize, down: usize }
+
+impl ArrowStep {
+    fn take(ui: &Ui) -> Option<Self> {
+        use egui::{Key, Modifiers};
+        let step = ui.input_mut(|i| Self {
+            up: i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp),
+            down: i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown),
+        });
+        if step.up + step.down == 0 { return None; }
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        ui.ctx().request_repaint();
+        Some(step)
+    }
+
+    fn target(&self, index: Option<usize>, count: usize) -> Option<usize> {
+        let last = count.checked_sub(1)?;
+        Some(index.map_or(if self.down > 0 { 0 } else { last },
+            |i| (i + self.down).saturating_sub(self.up).min(last)))
+    }
+}
+
+pub(crate) fn show_combo<'a>(ui: &mut Ui, salt: impl egui::AsIdSalt,
+    configure: impl FnOnce(egui::ComboBox<'a>) -> egui::ComboBox<'a>,
+    mut items: impl FnMut(&mut ComboItems<'_>)) -> egui::Response {
+    // Match ComboBox's IdSalt wrapping so only the opening frame recenters.
+    let id = ui.make_persistent_id(egui::IdSalt::new(&salt));
+    let was_open = egui::ComboBox::is_open(ui.ctx(), id);
+    let result = configure(egui::ComboBox::from_id_salt(salt)).show_ui(ui, |ui| {
+        let mut list = ComboItems { popup: Some(ui), ..Default::default() };
+        items(&mut list);
+        list.navigate(!was_open);
+    });
+    let mut button = result.response;
+    if result.inner.is_some() {
+        if !egui::ComboBox::is_open(ui.ctx(), id) { button.request_focus(); }
+    } else if button.enabled() && !egui::Popup::is_any_open(ui.ctx())
+        && (button.has_focus() || (button.hovered() && ui.memory(|m| m.focused().is_none())))
+        && let Some(step) = ArrowStep::take(ui)
+    {
+        button.request_focus();
+        // Only on a keypress, enumerate enabled choices without building a
+        // popup. Replay the same handlers for exactly one changed choice.
+        let mut list = ComboItems::default();
+        items(&mut list);
+        let activate = step.target(list.selected, list.count);
+        if activate.is_some() && activate != list.selected {
+            items(&mut ComboItems { activate, ..Default::default() });
+            button.mark_changed();
+        }
+    }
+    button
+}
+
 /// Full-size field for controller mapping and metadata editing.
 pub(crate) fn ice_combo(ui: &mut Ui, r: Rect, k: f32, id: &str, current: &str,
-    items: impl FnOnce(&mut Ui)) -> egui::Response {
+    items: impl FnMut(&mut ComboItems<'_>)) -> egui::Response {
     combo_field(ui, r, k, id, current, false, items)
 }
 
 /// Fit the same control to the smaller fixed rows in the global settings tabs.
 pub(crate) fn settings_combo(ui: &mut Ui, r: Rect, s: f32, id: &str, current: &str,
-    items: impl FnOnce(&mut Ui)) -> egui::Response {
+    items: impl FnMut(&mut ComboItems<'_>)) -> egui::Response {
     combo_field(ui, r, s, id, current, true, items)
 }
 
 fn combo_field(ui: &mut Ui, r: Rect, k: f32, id: &str, current: &str, compact: bool,
-    items: impl FnOnce(&mut Ui)) -> egui::Response {
+    items: impl FnMut(&mut ComboItems<'_>)) -> egui::Response {
     let mut row = ui.new_child(
         UiBuilder::new()
             .id_salt(id)
@@ -111,14 +246,11 @@ fn combo_field(ui: &mut Ui, r: Rect, k: f32, id: &str, current: &str, compact: b
     } else {
         ice_controls(&mut row, 11. * k);
     }
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(current)
-        .truncate()
-        .width(r.width())
-        .height(height)
-        .show_ui(&mut row, |ui| {
+    let mut items = items;
+    show_combo(&mut row, id, |combo| combo.selected_text(current).truncate().width(r.width()).height(height), |list| {
+        if let Some(ui) = &mut list.popup {
             if compact {
-                ui.style_mut().override_font_id = Some(compact_font);
+                ui.style_mut().override_font_id = Some(compact_font.clone());
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 ui.spacing_mut().button_padding = vec2(5., 1.) * k;
                 ui.spacing_mut().interact_size.y = r.height();
@@ -126,8 +258,9 @@ fn combo_field(ui: &mut Ui, r: Rect, k: f32, id: &str, current: &str, compact: b
             } else {
                 ui.spacing_mut().interact_size.y = (34. * k).max(21.);
             }
-            items(ui);
-        }).response
+        }
+        items(list);
+    })
 }
 
 pub(crate) struct Editor {
@@ -237,7 +370,7 @@ impl Canvas {
             false
         }
     }
-    fn combo(&self, ui: &mut Ui, r: Rect, id: &str, current: &str, items: impl FnOnce(&mut Ui)) {
+    fn combo(&self, ui: &mut Ui, r: Rect, id: &str, current: &str, items: impl FnMut(&mut ComboItems<'_>)) {
         ice_combo(ui, r, self.k, id, current, items);
     }
     fn platform_icon(&self, ui: &Ui, ps: bool, active: bool) -> bool {
@@ -887,6 +1020,140 @@ mod tests {
     use super::*;
 
     #[test]
+    fn closed_dropdown_steps_only_the_active_field_without_opening() {
+        use egui::{Event, Key, Modifiers};
+        for compact in [true, false] {
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(egui::pos2(32., 48.), vec2(240., 32.));
+            let mut selected = [0, 0];
+            let mut frame = |events| {
+                let mut ids = [egui::Id::NULL; 2];
+                let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    for (n, current) in selected.iter_mut().enumerate() {
+                        let r = rect.translate(vec2(0., n as f32 * 60.));
+                        let response = combo_field(ui, r, 1., ["first", "second"][n], "Current", compact, |list| {
+                            list.selectable_value(current, 0, "One");
+                            list.disabled(false, "Unavailable");
+                            if list.selectable_label(*current == 2, "Three").clicked() {
+                                *current = 2;
+                                list.close();
+                            }
+                            list.selectable_value(current, 3, "Four");
+                        });
+                        ids[n] = response.id;
+                    }
+                    assert!(!egui::Popup::is_any_open(ui.ctx()));
+                });
+                (ids, selected)
+            };
+            let key = |key| vec![Event::Key { key, physical_key: None, pressed: true,
+                repeat: false, modifiers: Modifiers::NONE }, Event::Key { key, physical_key: None,
+                pressed: false, repeat: false, modifiers: Modifiers::NONE }];
+            let (ids, _) = frame(vec![]);
+            assert_eq!(frame(key(Key::ArrowDown)).1, [0, 0]);
+            ctx.memory_mut(|m| m.request_focus(ids[1]));
+            frame(vec![Event::PointerMoved(rect.center())]);
+            assert_eq!(frame(key(Key::ArrowDown)).1, [0, 2]);
+            assert_eq!(frame(key(Key::ArrowDown)).1, [0, 3]);
+            assert_eq!(frame(key(Key::ArrowDown)).1, [0, 3]);
+            assert_eq!(frame(key(Key::ArrowUp)).1, [0, 2]);
+            assert_eq!(frame(key(Key::ArrowUp)).1, [0, 0]);
+            assert_eq!(frame(key(Key::ArrowUp)).1, [0, 0]);
+            ctx.memory_mut(|m| m.surrender_focus(ids[1]));
+            assert_eq!(frame(key(Key::ArrowDown)).1, [2, 0]);
+        }
+    }
+
+    #[test]
+    fn dropdown_arrows_move_from_selection_and_skip_disabled_rows() {
+        use egui::{Event, Key, Modifiers};
+        for compact in [true, false] {
+            let ctx = egui::Context::default();
+            let rect = Rect::from_min_size(egui::pos2(32., 48.), vec2(240., 32.));
+            let pos = rect.center();
+            let mut selected = 14;
+            let mut frame = |events| {
+                let mut open = false;
+                let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    combo_field(ui, rect, 1., "keyboard", "Current", compact, |list| {
+                        open = true;
+                        for n in 0..28 {
+                            if n == 15 { list.disabled(false, "Unavailable"); }
+                            else { list.selectable_value(&mut selected, n, format!("Option {n}")); }
+                        }
+                    });
+                });
+                (open, selected)
+            };
+            let key = |key| vec![Event::Key { key, physical_key: None, pressed: true,
+                repeat: false, modifiers: Modifiers::NONE }, Event::Key { key, physical_key: None,
+                pressed: false, repeat: false, modifiers: Modifiers::NONE }];
+            for accept in [false, true] {
+                frame(vec![Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    frame(vec![Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed,
+                        modifiers: Modifiers::NONE }]);
+                }
+                assert_eq!(frame(vec![]), (true, 14));
+                assert_eq!(frame(key(Key::ArrowDown)), (true, 14));
+                frame(key(Key::ArrowDown));
+                frame(key(Key::ArrowUp));
+                frame(key(if accept { Key::Enter } else { Key::Escape }));
+                assert_eq!(frame(vec![]), (false, if accept { 16 } else { 14 }));
+            }
+        }
+    }
+
+    #[test]
+    fn bios_dropdown_wheel_reaches_and_selects_last_row() {
+        use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::pos2(32., 48.), vec2(240., 30.));
+        let mut selected = 0;
+        let mut time = 0.;
+        let mut frame = |events| {
+            time += 1. / 60.;
+            let mut last = None;
+            let _ = ctx.run_ui(egui::RawInput { events, time: Some(time), ..Default::default() }, |ui| {
+                settings_combo(ui, rect, 1., "bios-select-aruanpsx", "BIOS", |list| {
+                    for i in 0..28 {
+                        let Some(item) = list.selectable_value(&mut selected, i, format!("BIOS {i}")).button else { continue };
+                        if i == 27 && list.clip_rect().contains(item.rect.center()) {
+                            last = Some(item.rect.center());
+                        }
+                    }
+                });
+            });
+            (last, selected)
+        };
+        let click = |pos, pressed| Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let pos = rect.center();
+        frame(vec![Event::PointerMoved(pos)]);
+        frame(vec![click(pos, true)]);
+        frame(vec![click(pos, false)]);
+        let pointer = pos + vec2(0., 80.);
+        frame(vec![Event::PointerMoved(pointer)]);
+        for _ in 0..20 {
+            frame(vec![Event::MouseWheel {
+                unit: MouseWheelUnit::Point, delta: vec2(0., -60.),
+                phase: TouchPhase::Move, source: MouseWheelSource::Unknown, modifiers: Modifiers::NONE,
+            }]);
+        }
+        // Wait for wheel smoothing and any pending scroll animation.
+        for _ in 0..40 { frame(vec![]); }
+        let last = frame(vec![]).0.expect("last BIOS must stay in view");
+        frame(vec![Event::PointerMoved(last)]);
+        frame(vec![click(last, true)]);
+        frame(vec![click(last, false)]);
+        assert_eq!(frame(vec![]).1, 27);
+        let up = Event::Key { key: egui::Key::ArrowUp, physical_key: None, pressed: true,
+            repeat: false, modifiers: Modifiers::NONE };
+        assert_eq!(frame(vec![up]).1, 26);
+    }
+
+    #[test]
     fn settings_combo_fits_row_and_bounds_long_lists() {
         for (width, height, scale) in [(110., 30., 1.), (210., 26., 0.6), (250., 30., 1.5)] {
             let ctx = egui::Context::default();
@@ -906,7 +1173,7 @@ mod tests {
                         opened = true;
                         assert!(ui.clip_rect().height() <= rect.height() * 6. + 10.);
                         for _ in 0..40 {
-                            let item = ui.selectable_label(false, &label);
+                            let item = ui.selectable_label(false, &label).button.unwrap();
                             assert!(item.rect.width() <= rect.width() + 1.);
                             assert!(item.rect.height() <= rect.height() + 1., "item {:?} field {:?}", item.rect, rect);
                         }

@@ -86,12 +86,12 @@ vec3 WideSmooth(vec2 uv, vec2 texel)
 vec3 SoftCelColor(vec3 color, float levels)
 {
     float luma = max(GetLuma(color), 0.001);
-    float x = luma * levels;
-    float band = floor(x + 0.0001) / (levels - 1.0);
+    float x = clamp(luma, 0.0, 1.0) * (levels - 1.0);
+    float band = floor(x) / (levels - 1.0);
     float next = min(band + 1.0 / (levels - 1.0), 1.0);
     float blend = smoothstep(0.0, 0.72, fract(x));
     float quantized = mix(band, next, blend);
-    return color * (quantized / luma);
+    return color * (mix(luma, quantized, 0.76) / luma);
 }
 
 vec3 ApplyVibrance(vec3 color, float amount)
@@ -146,7 +146,7 @@ void main()
     color = mix(color, graded, 0.55);
 
     float luma = GetLuma(color);
-    color += vec3(0.018, 0.014, 0.030) * (1.0 - smoothstep(0.0, 0.45, luma));
+    color += vec3(0.018, 0.014, 0.030) * smoothstep(0.0, 0.14, luma) * (1.0 - smoothstep(0.0, 0.45, luma));
     color += vec3(0.035, 0.020, 0.010) * smoothstep(0.62, 1.0, luma);
 
     float edge = EdgeStrength(uv, texel * 1.25);
@@ -155,6 +155,9 @@ void main()
 
     float lumaOut = GetLuma(color);
     color = mix(vec3(lumaOut, lumaOut, lumaOut), color, saturation * 1.25);
+    // Roll the bloom into the highlights without erasing fine lines.
+    vec3 excess = max(color - 0.76, 0.0);
+    color = min(color, vec3(0.76)) + 0.24 * excess / (0.24 + excess);
     color = pow(clamp(color, 0.0, 1.0), vec3(0.94));
     color *= brightness;
     color *= tint.rgb;

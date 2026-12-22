@@ -835,10 +835,9 @@ impl RomEditor {
         kind: &mut ImgKind,
     ) -> bool {
         let mut changed = false;
-        egui::ComboBox::from_id_salt(salt)
-            .selected_text(egui::RichText::new(kind.label()).size(14.0 * s))
-            .width(w)
-            .show_ui(ui, |ui| {
+        let current = kind.label();
+        crate::emulation::show_combo(ui, salt,
+            |combo| combo.selected_text(egui::RichText::new(current).size(14.0 * s)).width(w), |ui| {
                 for k in ImgKind::ALL {
                     if ui
                         .selectable_label(

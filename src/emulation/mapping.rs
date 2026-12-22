@@ -8,8 +8,9 @@ mod overlay;
 use super::{Session, psx};
 use crate::settings::{PadMap, PadProfiles};
 use gilrs::{Axis, Button};
-pub(super) use overlay::{Editor, settings_controls};
-pub(crate) use overlay::{ice_combo, settings_combo};
+pub(super) use overlay::{Editor, ice_controls};
+pub(crate) use overlay::ice_surface;
+pub(crate) use overlay::{ComboItems, ice_combo, settings_combo, show_combo};
 use std::collections::HashSet;
 
 // Indices match the shared digital packet. Bits 1 and 2 are the thumb clicks.
@@ -67,6 +68,7 @@ pub(super) struct Router {
     #[cfg(windows)]
     source: crate::settings::PadSource,
     pub buttons: u16,
+    pub(super) quick_state: Option<psx::StateReq>,
     pub directions: u16,
     pub sticks: [[f32; 2]; 2],
     maps: [PadMap; 4],
@@ -108,6 +110,7 @@ impl Router {
 
     pub(super) fn begin_frame(&mut self) {
         self.taps.clear();
+        self.quick_state = None;
         self.buttons = 0;
         self.directions = 0;
         self.sticks = Default::default();
@@ -168,7 +171,8 @@ impl Router {
     }
 
     fn route(&mut self, i: usize, mut raw: Sample) {
-        raw.pressed |= raw.held & !self.samples[i].held;
+        let previous = self.samples[i].held;
+        raw.pressed |= raw.held & !previous;
         self.samples[i] = raw;
         if self.editing {
             self.blocked[i] = raw.held;
@@ -186,6 +190,24 @@ impl Router {
         }
         if self.maps[i].swap_sticks {
             sticks.swap(0, 1);
+        }
+        // A physical chord belongs to a single controller. Check it before
+        // remapping, and keep its shoulder out of the game until released.
+        const L3: u16 = 1 << 1;
+        const L1: u16 = 1 << 10;
+        const R1: u16 = 1 << 11;
+        if previous & raw.held & L3 != 0 && self.blocked[i] & L3 == 0 {
+            let press = raw.pressed & !previous & !self.blocked[i] & (L1 | R1);
+            if press != 0 {
+                self.blocked[i] |= press;
+                if self.quick_state.is_none() {
+                    self.quick_state = match press {
+                        R1 => Some(psx::StateReq::Save(psx::QUICK_STATE)),
+                        L1 => Some(psx::StateReq::Load(psx::QUICK_STATE)),
+                        _ => None,
+                    };
+                }
+            }
         }
         self.merge(remap(&self.maps[i], raw.held & !self.blocked[i]), sticks);
     }
@@ -271,6 +293,7 @@ impl Session {
             Self::Dos(_) => { t[0] = "Esc"; t[3] = "Enter"; t[8..].copy_from_slice(&["", "", "", "", "Shift", "Ctrl", "Space", "Alt"]); }
             Self::Nes(_) => t[8..].copy_from_slice(&["", "", "", "", "Turbo A", "A", "B", "Turbo B"]),
             Self::Snes(_) | Self::N3ds(_) => {
+                if matches!(self, Self::N3ds(_)) { t[2] = "Toggle overlay"; }
                 t[8..].copy_from_slice(&["", "", "L", "R", "X", "A", "B", "Y"])
             }
             Self::Gba(_) => t[8..].copy_from_slice(&["", "", "L", "R", "", "A", "B", ""]),
@@ -306,6 +329,31 @@ impl Session {
 mod tests {
     use super::*;
     use aruanpsx::buttons as b;
+
+    #[test]
+    fn quick_states_use_one_pad_and_consume_the_shoulder_until_release() {
+        let mut router = Router::default();
+        let mut tick = |first, second| {
+            router.begin_frame();
+            router.route(0, Sample { held: first, ..Default::default() });
+            router.route(1, Sample { held: second, ..Default::default() });
+            (router.quick_state, router.buttons)
+        };
+        use psx::{StateReq, QUICK_STATE};
+        let (l3, l1, r1, l2) = (2, 1 << 10, 1 << 11, 1 << 8);
+        assert_eq!(tick(l3, 0), (None, l3));
+        assert_eq!(tick(l3, r1), (None, l3 | r1));
+        assert_eq!(tick(l3 | r1, 0), (Some(StateReq::Save(QUICK_STATE)), l3));
+        assert_eq!(tick(l3 | r1, 0), (None, l3));
+        assert_eq!(tick(r1, 0), (None, 0));
+        tick(0, 0);
+        assert_eq!(tick(r1, 0), (None, r1));
+        assert_eq!(tick(r1 | l3, 0), (None, r1 | l3));
+        assert_eq!(tick(l3 | l2, 0), (None, l2 | l3));
+        assert_eq!(tick(l3 | l1, 0), (Some(StateReq::Load(QUICK_STATE)), l3));
+        tick(l3, 0);
+        assert_eq!(tick(l3 | l1 | r1, 0), (None, l3));
+    }
 
     #[test]
     fn default_preserves_all_buttons_and_chords() {

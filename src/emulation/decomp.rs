@@ -1052,6 +1052,10 @@ impl DecompView {
         }
     }
 
+    pub(crate) fn picker_open(&self) -> bool {
+        self.exe_prompt.is_some()
+    }
+
     /// Escape closes a dropdown before dismissing the picker itself.
     pub(crate) fn dismiss_picker(&mut self, ctx: &egui::Context) -> bool {
         if self.exe_prompt.is_none() { return false; }
@@ -2247,6 +2251,7 @@ pub fn view(
         view.session.as_ref(),
         crate::emulation::TunIo {
             on: &mut view.input_tun,
+            forward_pointer: true,
             map: view.tun_map,
             frame: view
                 .frame_tex
@@ -2456,7 +2461,7 @@ pub fn view(
         } else {
             ui.interact(rb, ui.scope_id().with("decomp-render"), Sense::hover())
         }
-        .on_hover_text("Capture Settings");
+        .on_hover_text("Render Settings");
         if r.clicked() {
             view.render_open = !view.render_open;
         }
@@ -2565,6 +2570,7 @@ fn draw_capture(
 ) {
     painter.rect_filled(rect, 0.0, Color32::BLACK.gamma_multiply(alpha));
 
+    if let Some(cs) = &mut view.cap_shader { cs.prepare_art(); }
     let Some(session) = &view.session else {
         view.tun_map = None;
         // Session ended — the last frame (if any) still fades out.
@@ -2920,6 +2926,11 @@ fn draw_capture(
         }
     };
     if let Some(msg) = msg {
+        if !view.stop_pending && matches!(status, xenia::Status::Resolving | xenia::Status::Capturing) {
+            let label = if matches!(status, xenia::Status::Resolving) { "Starting game…" } else { "Waiting for the first frame…" };
+            super::draw_launch_screen(painter, rect, &game_name, label, None, alpha, s);
+            return;
+        }
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -2936,7 +2947,7 @@ fn draw_capture(
             gpu_live: view.gpu_cap.is_some(),
             gpu_err: view.gpu_err.as_deref(),
         };
-        crate::emulation::draw_stats_overlay(painter, rect, &mut view.fx, &view.render, source, alpha, s);
+        crate::emulation::draw_stats_overlay(painter, rect, &mut view.fx, &view.render, source, None, None, None, alpha, s);
     }
 
     // Input-tunnel state badge — bottom-right, doubles as the

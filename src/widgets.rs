@@ -389,6 +389,10 @@ impl std::ops::DerefMut for ClockWidget {
 }
 
 impl ClockWidget {
+    pub(crate) fn preview(&self, p: &egui::Painter, rect: Rect) {
+        if self.visible { paint_clock(p, rect, self.have_font); }
+    }
+
     /// `saved` is `(offset, size, visible)` from persisted settings;
     /// `offset` is relative to the content area's top-left corner.
     pub fn new(have_font: bool, saved: Option<(Vec2, Vec2, bool)>) -> Self {
@@ -734,6 +738,15 @@ pub struct PlayerOut {
 }
 
 impl PlayerWidget {
+    /// Paint only. A preview must never update playback, seek, or move the real widget.
+    pub(crate) fn preview(&mut self, p: &egui::Painter, rect: Rect,
+                          cover: Option<&egui::TextureHandle>, position: f64, duration: f64) {
+        if !self.visible { return; }
+        let vinyl = self.vinyl.get_or_insert_with(|| vinyl_texture(p.ctx()));
+        paint_player(p, vinyl.id(), &disc_layout(rect), arm_layout(rect, self.arm_deg),
+            cover, self.rotation_deg, position, duration);
+    }
+
     pub fn new(saved: Option<(Vec2, Vec2, bool)>) -> Self {
         Self {
             frame: WidgetFrame::new(saved, player_default, PLAYER_MIN, "player", |r| {

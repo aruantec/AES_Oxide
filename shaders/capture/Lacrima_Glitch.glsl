@@ -130,8 +130,7 @@ void main()
     color += vec3(0.0, 0.96, 1.0) * dot(cyanGhost, vec3(0.333)) * (0.10 * microBurst + 0.03 * pulse);
     color += vec3(1.0, 0.0, 0.71) * dot(magentaGhost, vec3(0.333)) * (0.09 * microBurst + 0.025 * pulse);
 
-    float scan = sin(uv.y * max(outputHeight, 1.0) * 3.14159265);
-    scan = scan * scan;
+    float scan = 0.5 - 0.5 * sin(vTex.y * outputHeight * 3.14159265);
     color *= 1.0 - scan * (0.05 + 0.07 * microBurst);
 
     float flashBand = step(0.58, hash11(floor(uv.y * 48.0) + cycleIdx + burstFrame));

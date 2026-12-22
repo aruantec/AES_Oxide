@@ -5,7 +5,9 @@
 mod arcade_controls;
 mod arcade_filter;
 mod mapping;
-pub(crate) use mapping::{ice_combo, settings_combo};
+mod capture_panel;
+mod shader_comparison;
+pub(crate) use mapping::{ice_combo, ice_surface, settings_combo, show_combo};
 pub mod cap_shader;
 pub mod catalog;
 pub mod cemu_gpack;
@@ -22,6 +24,8 @@ pub mod n64;
 pub mod nes;
 pub mod gba;
 mod ps2;
+#[cfg(test)]
+mod nr_frames;
 
 pub(crate) fn prepare_ps2(cfg: &crate::settings::Emulation) {
     if cfg.games.get(PS2_SECTION).is_some_and(|games| !games.is_empty())
@@ -35,6 +39,8 @@ mod gcn;
 pub mod genesis;
 pub mod n3ds;
 pub mod snes;
+mod disc_stream;
+mod psx_archive;
 pub mod psx;
 pub mod psx_gpu;
 pub mod retro_layout;
@@ -365,7 +371,6 @@ fn fallback_handler(key: &str) -> Option<&'static str> {
         XBOX_SECTION => XEMU_HANDLER,
         PS3_SECTION => RPCS3_HANDLER,
         PS4_SECTION => SHADPS4_HANDLER,
-        WII_SECTION => DOLPHIN_HANDLER,
         WIIU_SECTION => CEMU_HANDLER,
         SWITCH_SECTION => EDEN_HANDLER,
         SATURN_SECTION => RETROARCH_HANDLER,
@@ -424,19 +429,18 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
         ARCADE_SECTION => Some((ARUANARCADE_HANDLER, "AruanArcade")),
         PS2_SECTION => Some((ARUANPS2_HANDLER, "AruanPS2 (experimental)")),
         PSP_SECTION => Some((ARUANPSP_HANDLER, "AruanPSP (experimental)")),
-        GCN_SECTION => Some((ARUANGCX_HANDLER, "AruanGCX (experimental)")),
+        GCN_SECTION | WII_SECTION => Some((ARUANGCX_HANDLER, "AruanGCX (experimental)")),
         NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION | THREE_DS_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
         GENESIS_SECTION | SEGA32X_SECTION | SEGA_CD_SECTION | DC_SECTION | SATURN_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
         _ => None,
     }
 }
 
-/// An unpinned GameCube launch should surface the core's error. External
-/// GameCube playback is still available through an explicit handler choice.
+/// Surface AruanGCX errors unless the owner explicitly selected another handler.
 fn external_fallback(key: Option<&str>) -> Option<&'static str> {
     match key {
         Some(DC_SECTION) => Some(FLYCAST_HANDLER),
-        Some(GCN_SECTION) => None,
+        Some(GCN_SECTION | WII_SECTION) => None,
         _ => Some(RETROARCH_HANDLER),
     }
 }
@@ -474,6 +478,7 @@ fn card_body_h(key: &str) -> f32 {
 pub trait StateSlots {
     fn slot_path(&self, slot: u8) -> Option<PathBuf>;
     fn quick_slot(&self) -> u8;
+    fn quick_action(&self) -> Option<psx::StateReq>;
     fn set_quick_slot(&self, n: u8);
     /// Age of a slot's file, `None` when empty.
     fn state_age(&self, slot: u8) -> Option<std::time::Duration>;
@@ -487,6 +492,9 @@ macro_rules! state_slots {
         impl StateSlots for $t {
             fn slot_path(&self, slot: u8) -> Option<PathBuf> {
                 ($path)(&self.game, slot)
+            }
+            fn quick_action(&self) -> Option<psx::StateReq> {
+                self.gamepad.router.quick_state
             }
             fn quick_slot(&self) -> u8 {
                 <$t>::quick_slot(self)
@@ -897,10 +905,11 @@ fn section_patterns(key: &str) -> &'static [&'static str] {
         "32X" => &["32x", "zip", "7z"],
         "SEGACD" => &["chd", "cue", "iso"],
         "3DS" => &["3ds", "3dsx", "cci", "cxi", "cia"],
-        "WII" => &["iso", "wbfs", "wad"],
+        "WII" => &["iso", "wbfs", "wad", "ciso", "dol"],
         "WIIU" => &["wud", "wux", "wua", "rpx"],
         "SWITCH" => &["xci", "nsp", "nsz", "nca"],
-        "PSX" => &["cue", "bin", "img", "iso", "chd", "pbp", "m3u"],
+        "PSX" => &["cue", "bin", "img", "ccd", "iso", "chd", "pbp", "m3u",
+            "tar", "tgz", "tbz2", "txz", "tzst", "gz", "bz2", "xz", "zst"],
         "PS2" => &["iso", "cue", "bin", "img", "mdf", "nrg", "chd"],
         "PS3" => &["iso", "pkg", "ps3"],
         "PS4" => &["pkg"],
@@ -1249,9 +1258,8 @@ pub struct EmuView {
     pending_art: std::collections::HashSet<PathBuf>,
     /// The selected section index — drives the item-area header.
     pub active: Option<usize>,
-    /// Settings tab: which console cards are expanded (IsExpanded —
-    /// session-only like Lacrima's view-model state).
-    pub expanded: HashSet<String>,
+    /// Settings-only choice. Never change which library is open from the handler browser.
+    settings_console: Option<String>,
     /// The item list — the same `Carousel` the audio view drives
     /// (carousel default, cover-layout modes, search filter,
     /// hold-to-lift reorder), in ROM mode (Add Roms / Scan Folder /
@@ -1376,6 +1384,9 @@ pub struct EmuView {
     dc_bios_hint: Option<(std::time::Instant, bool)>,
     /// Same for the Saturn boot ROM.
     sat_bios_hint: Option<(std::time::Instant, bool)>,
+    /// Wii key setting the status line was computed for, and the number of
+    /// key candidates AruanGCX finds in it (re-read when the setting changes).
+    wii_key_status: Option<(String, usize)>,
     /// The ROM metadata editor overlay (EmulationMetadataOverlay).
     pub editor: rom_editor::RomEditor,
     /// Xenia per-game Patches overlay (XeniaPatchesOverlay).
@@ -1425,6 +1436,8 @@ pub struct EmuView {
     /// Launch pipeline — config prep + Session::start run on a
     /// worker; the result lands here (Lacrima's LaunchEmulatorAsync
     /// Task.Run shape so template downloads never stall the UI).
+    launch_title: String,
+    launch_progress: Option<Arc<disc_stream::Progress>>,
     pub launch_rx: Option<mpsc::Receiver<Result<Session, String>>>,
     /// ScanFolder — the directory walk runs on a worker (big trees
     /// stall the UI otherwise); found ROMs land here.
@@ -1465,6 +1478,7 @@ pub struct EmuView {
     /// GPU capture-shader pipelines (Lacrima's Shader file ComboBox)
     /// — `None` when the egui backend isn't wgpu.
     pub cap_shader: Option<crate::emulation::cap_shader::CaptureShader>,
+    comparison: shader_comparison::Comparison,
     /// The imported zero-copy ring — frames are sampled straight from
     /// the D3D11 shared textures (Lacrima's GPU interop); `None` puts
     /// us on the CPU-mirror path (same as Lacrima's fallback).
@@ -1553,6 +1567,10 @@ impl EmuView {
     /// its VRAM texture kept the old game's textures/palettes (never
     /// re-seeded: `vram_uploaded` stayed set).
     fn reset_session_frames(&mut self) {
+        self.comparison = Default::default();
+        if let Some(cs) = &mut self.cap_shader {
+            cs.new_session();
+        }
         self.mapping = Default::default();
         self.pad_section = self.loaded_key.clone().unwrap_or_default();
         self.gpu_cap = None;
@@ -1607,7 +1625,7 @@ impl EmuView {
             missing_art: Default::default(),
             pending_art: Default::default(),
             active: None,
-            expanded: HashSet::new(),
+            settings_console: None,
             playlist: None,
             cards: {
                 let mut c = carousel::Carousel::new();
@@ -1654,6 +1672,7 @@ impl EmuView {
             mars_bios_hint: None,
             dc_bios_hint: None,
             sat_bios_hint: None,
+            wii_key_status: None,
             editor: rom_editor::RomEditor::new(),
             patches: xenia_overlay::PatchesOverlay::new(),
             cfg_ov: xenia_overlay::ConfigOverlay::new(),
@@ -1673,6 +1692,8 @@ impl EmuView {
             upd_subtitle: String::new(),
             upd_job: None,
             launch_rx: None,
+            launch_title: String::new(),
+            launch_progress: None,
             scan_rx: None,
             settings_dirty: false,
             render_open: false,
@@ -1689,6 +1710,7 @@ impl EmuView {
             art_dir,
             prev_first_cover: false,
             cap_shader: None,
+            comparison: Default::default(),
             gpu_cap: None,
             psx_hw: None,
             psx_frame: None,
@@ -2299,6 +2321,9 @@ impl EmuView {
     /// `launch` with an explicit handler — the AruanCPSX→RetroArch
     /// fallback relaunches through here.
     fn launch_with(&mut self, cfg: &settings::Emulation, game: &Path, handler: Option<String>) {
+        if self.launch_rx.is_some() { return; }
+        self.launch_title = rom_title(game);
+        self.launch_progress = None;
         self.notice = None;
         self.embedded_fallback = None;
         xenia::session_log(&format!(
@@ -2335,7 +2360,9 @@ impl EmuView {
             // gate is RetroArch's: the built-in start-up needs none).
             let sega_saturn = md && self.loaded_key.as_deref() == Some(SATURN_SECTION);
             let sat_bios = cfg.saturn_real_bios;
-            let gc_bios = cfg.gcn_real_bios.then_some(cfg.gcn_ipl_region);
+            let wii = self.loaded_key.as_deref() == Some(WII_SECTION);
+            let gc_bios = (!wii && cfg.gcn_real_bios).then_some(cfg.gcn_ipl_region);
+            let wii_key = if wii { gcn::wii_key_source(&cfg.wii_key) } else { Vec::new() };
             let pinned = self
                 .loaded_key
                 .as_deref()
@@ -2400,7 +2427,7 @@ impl EmuView {
                 } else if portable {
                     psp::Session::start(&g, None).map(Session::Psp)
                 } else if gamecube {
-                    gcn::Session::start(&g, gcn_device, gc_bios).map(Session::Gcn)
+                    gcn::Session::start(&g, gcn_device, gc_bios, wii, wii_key.clone()).map(Session::Gcn)
                 } else if sega_saturn {
                     saturn::Session::start_with(&g, sat_bios).map(Session::Sat)
                 } else if dreamcast {
@@ -2454,8 +2481,13 @@ impl EmuView {
             }
             let (tx, rx) = mpsc::channel();
             let g = game.to_path_buf();
+            let progress = Arc::new(disc_stream::Progress::default());
+            if game.extension().and_then(|e| e.to_str())
+                .is_some_and(|ext| psx_archive::supported(&ext.to_ascii_lowercase())) {
+                self.launch_progress = Some(progress.clone());
+            }
             std::thread::spawn(move || {
-                let _ = tx.send(psx::Session::start(&bios, &g).map(Session::Psx));
+                let _ = tx.send(psx::Session::start_with_progress(&bios, &g, &progress).map(Session::Psx));
             });
             self.launch_rx = Some(rx);
             self.notice = Some("Preparing AruanPSX…".into());
@@ -2830,6 +2862,7 @@ pub fn view(
             }
             Ok(Err(e)) => {
                 xenia::session_log(&format!("launch failed: {e}"));
+                emu.cap_t = 0.;
                 emu.launch_rx = None;
                 if let Some(game) = emu.embedded_fallback.take() {
                     // Unpinned built-in default: what the embedded core
@@ -2844,6 +2877,7 @@ pub fn view(
             Err(mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
             Err(mpsc::TryRecvError::Disconnected) => {
                 xenia::session_log("launch worker died before producing a session");
+                emu.cap_t = 0.;
                 emu.notice = Some("Launch failed (worker died — see session.log)".into());
                 emu.launch_rx = None;
             }
@@ -2919,6 +2953,21 @@ pub fn view(
             emu.load_failed(cfg, e);
         }
     }
+
+    // Show the viewport while the launcher is still on its worker. Returning
+    // here also keeps library controls from starting a second launch.
+    if emu.launch_rx.is_some() {
+        let bytes = emu.launch_progress.as_ref().map(|p| p.bytes());
+        let stage = match bytes {
+            Some((n, total)) if total > 0 && n >= total => "Opening disc…",
+            Some(_) => "Extracting disc…",
+            None => emu.notice.as_deref().unwrap_or("Starting game…"),
+        };
+        draw_launch_screen(&painter, above_footer, &emu.launch_title, stage, bytes, alpha, s);
+        emu.cap_t = 1.;
+        return;
+    }
+    emu.launch_progress = None;
 
     // The opaque capture layer fades in/out over the carousel —
     // ~0.3s, same duration as Lacrima's transition.
@@ -3115,7 +3164,7 @@ pub fn view(
     // Hide the OS cursor while the game owns the screen — except
     // while the input tunnel owns it, when the cursor is the user's
     // pointer into the emulator's own UI.
-    let want_hidden = fs && !emu.input_tun;
+    let want_hidden = fs && !emu.input_tun && !emu.comparison.enabled();
     if want_hidden {
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
     }
@@ -3124,6 +3173,15 @@ pub fn view(
         ui.ctx()
             .send_viewport_cmd(egui::ViewportCommand::CursorVisible(!want_hidden));
     }
+    if emu.launch_rx.is_some() {
+        // A click in draw_items may have launched after the poll above.
+        draw_launch_screen(&painter, above_footer, &emu.launch_title, "Starting game…", None, alpha, s);
+        emu.cap_t = 1.;
+        return;
+    }
+    let capture = emu.comparison.capture(ui, pres_rect, "emu-capture-layer",
+        emu.tun_map.map(|m| m.0),
+        emu.session.is_some() && cap_a > 0.5 && !emu.mapping.open && !emu.render_open);
     if emu.cap_t > 0.0 {
         // `stable` is the destination the slide is heading TO — the
         // fullscreen content rect, or `upper` at list_t's endpoint.
@@ -3140,7 +3198,13 @@ pub fn view(
             s,
             cfg.back_cover_letterbox_fill,
         );
+        if let (Some(Session::N3ds(ns)), Some((dest, _))) = (emu.session.as_mut(), emu.tun_map) {
+            let layout = ns.layout();
+            ns.overlay.paint(&painter, dest, layout, cfg.three_ds_overlay, alpha * cap_a);
+        }
     }
+    emu.comparison.finish(&painter, emu.tun_map.map(|m| m.0), &emu.render, s, alpha * cap_a);
+    let comparing = emu.comparison.enabled();
     // The input tunnel — while it owns the session, pointer/key
     // events inside the frame rect PostMessage to the hidden
     // emulator window so its own UI is reachable. Esc releases it
@@ -3154,7 +3218,10 @@ pub fn view(
     if let Some(pad) = emu.session.as_mut().and_then(Session::pad_mut) {
         pad.router.configure(cfg.gamepads.get(&emu.pad_section), emu.mapping.open);
     }
-    let playing = interactive && cap_a > 0.5 && !emu.mapping.open;
+    if fs || emu.viewport_dismissed || emu.session.is_none() {
+        emu.render_open = false;
+    }
+    let playing = interactive && cap_a > 0.5 && !emu.mapping.open && !emu.render_open;
     if let Some(Session::Psx(ps)) = emu.session.as_mut() {
         psx_pad_input(
             ui,
@@ -3172,7 +3239,7 @@ pub fn view(
             &mut emu.pad_note,
         );
     } else if let Some(Session::Dos(ds)) = emu.session.as_mut() {
-        ds.input(ui, playing, emu.tun_map.filter(|_| !emu.render_open), &mut emu.pad_note);
+        ds.input(ui, playing, emu.tun_map.filter(|_| !emu.render_open && !comparing), &mut emu.pad_note);
     } else if let Some(Session::Nes(ns)) = emu.session.as_mut() {
         nes_pad_input(
             ui,
@@ -3201,7 +3268,7 @@ pub fn view(
     } else if let Some(Session::N3ds(ns)) = emu.session.as_mut() {
         // The Rendering panel's backdrop takes every click in the game
         // area while it is open, so the stylus waits until it closes.
-        let stylus = emu.tun_map.filter(|_| !emu.render_open);
+        let stylus = emu.tun_map.filter(|_| !emu.render_open && !comparing);
         n3ds_pad_input(
             ui,
             ns,
@@ -3234,7 +3301,7 @@ pub fn view(
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
                 emu.reboot = true;
             }
-            gs.input(ui);
+            gs.input(ui, emu.tun_map.filter(|_| !comparing && !emu.input_tun));
             consume_pad_keys(ui);
         } else {
             gs.release_input();
@@ -3291,6 +3358,7 @@ pub fn view(
             emu.session.as_ref().and_then(Session::external),
             TunIo {
                 on: &mut emu.input_tun,
+                forward_pointer: !comparing,
                 map: emu.tun_map,
                 frame: emu
                     .frame_tex
@@ -3308,15 +3376,15 @@ pub fn view(
     // + double-click): double-click toggles game-fullscreen, right-
     // click opens the session menu. The interact region also stops
     // clicks from reaching the cards underneath.
-    if emu.session.is_some() && cap_a > 0.5 && !emu.mapping.open {
-        let cap = ui.interact(pres_rect, ui.scope_id().with("emu-capture-layer"), Sense::click());
+    if let Some(cap) = capture {
         // On the 3DS touch screen a double tap is game input.
         let on_touch = match (emu.session.as_ref(), cap.interact_pointer_pos(), emu.tun_map) {
+            (Some(Session::Gcn(gs)), Some(p), Some((rect,_))) if gs.is_wii() => rect.contains(p),
             (Some(Session::Dos(_)), Some(p), Some((rect,_))) => rect.contains(p),
-            (Some(Session::N3ds(ns)), Some(p), Some(m)) => n3ds_touch_at(ns.layout(), m, p).is_some(),
+            (Some(Session::N3ds(ns)), Some(p), Some(m)) => ns.overlay.touch_at(ns.layout(), m, p).is_some(),
             _ => false,
         };
-        if cap.double_clicked() && !emu.input_tun && !on_touch {
+        if cap.double_clicked() && !comparing && !emu.input_tun && !on_touch {
             emu.toggle_fullscreen();
         }
         let mut open_editor = false;
@@ -3353,7 +3421,22 @@ pub fn view(
             // The capture shader, switchable while playing (the same
             // choice as the Rendering panel's Shader list, per section).
             let arcade_section = emu.loaded_key.as_deref() == Some(ARCADE_SECTION);
+            let psx = matches!(&emu.session, Some(Session::Psx(p)) if !p.namco);
+            let can_anr = psx || matches!(emu.session, Some(Session::Ps2(_) | Session::Gcn(_)));
+            if can_anr {
+                let ready = emu.cap_shader.as_ref().is_some_and(|cs| {
+                    if psx { cs.psx_anr_ready() } else { cs.anr_support().spatial() }
+                });
+                let mut enabled = ready && emu.render.anr_enabled;
+                if ui.add_enabled(ready, egui::Checkbox::new(&mut enabled, "AruanNR"))
+                    .on_disabled_hover_text("AruanNR is unavailable. See Render Settings for details.")
+                    .on_hover_text("Reconstruct the game image. Temporarily replaces the display shader.").changed() {
+                    emu.render.anr_enabled = enabled;
+                    emu.render_dirty = true;
+                }
+            }
             if shader_menu(ui, emu.cap_shader.as_ref(), &mut emu.render.shader) {
+                if can_anr { emu.render.anr_enabled = false; }
                 if arcade_section {
                     emu.render.arcade_smooth = false;
                 } else if emu.session.as_ref().and_then(Session::dc).is_some() {
@@ -3364,6 +3447,7 @@ pub fn view(
                 }
                 emu.render_dirty = true;
             }
+            emu.comparison.menu(ui);
             if arcade_section {
                 if let Some(Session::Cps(game)) = emu.session.as_ref()
                     && let Some(scale) = game.model3_scale.as_ref()
@@ -3421,7 +3505,7 @@ pub fn view(
                 });
                 ui.menu_button("Internal Resolution", |ui| {
                     let auto = format!("Auto (now {}x)", ps.active_upscale());
-                    for (scale, label) in ps2_upscale_choices(&auto) {
+                    for (scale, label) in upscale_choices_to_eight(&auto) {
                         if ui.add_enabled(scale <= 1 || ps.gpu_active(),
                             egui::Button::selectable(emu.render.ps2_upscale == scale, label)).clicked()
                         {
@@ -3456,22 +3540,33 @@ pub fn view(
                 });
             }
             // Embedded 3DS: the screen layout switches live.
-            if let Some(Session::N3ds(ns)) = emu.session.as_ref() {
+            if let Some(Session::N3ds(ns)) = emu.session.as_mut() {
                 use retro_layout::Layout;
                 let (cur, swapped) = ns.layout();
                 ui.menu_button("Screen Layout", |ui| {
-                    for l in Layout::ALL {
+                    let mut pick = None;
+                    for l in Layout::EMBEDDED {
                         if ui.selectable_label(cur == l, l.label()).clicked() {
-                            ns.set_layout(l, swapped);
-                            cfg.three_ds_layout = n3ds::pack_layout(l, swapped);
-                            ui.close();
+                            pick = Some((l, swapped));
                         }
                     }
                     ui.separator();
                     if ui.selectable_label(swapped, "Swap Screens").clicked() {
-                        ns.set_layout(cur, !swapped);
-                        cfg.three_ds_layout = n3ds::pack_layout(cur, !swapped);
+                        pick = Some((cur, !swapped));
+                    }
+                    if let Some((l, sw)) = pick {
+                        ns.set_layout(l, sw);
+                        cfg.three_ds_layout = n3ds::pack_layout(l, sw);
+                        emu.settings_dirty = true;
                         ui.close();
+                    }
+                    if cur == Layout::Overlay {
+                        ui.separator();
+                        if ui.selectable_label(ns.overlay.enlarged(), "Enlarge overlay (R3)").clicked() {
+                            ns.overlay.toggle();
+                            ui.close();
+                        }
+                        emu.settings_dirty |= n3ds::overlay::controls(ui, &mut cfg.three_ds_overlay, &mut ns.overlay);
                     }
                 });
             }
@@ -3481,13 +3576,7 @@ pub fn view(
                 let now = ns.active_upscale();
                 let auto_label = format!("Auto (now {now}x)");
                 ui.menu_button("Internal Resolution", |ui| {
-                    for (v, label) in [
-                        (0u8, auto_label.as_str()),
-                        (1, "1x — Native"),
-                        (2, "2x"),
-                        (3, "3x"),
-                        (4, "4x"),
-                    ] {
+                    for (v, label) in upscale_choices_to_eight(&auto_label) {
                         if ui
                             .selectable_label(emu.render.n3ds_upscale == v, label)
                             .clicked()
@@ -4132,7 +4221,7 @@ pub fn view(
             } else {
                 ui.interact(rb, ui.scope_id().with("emu-render"), Sense::hover())
             }
-            .on_hover_text("Capture Settings");
+            .on_hover_text("Render Settings");
             if r.clicked() {
                 emu.close_mapping();
                 emu.render_open = !emu.render_open;
@@ -4471,10 +4560,7 @@ pub fn view(
             );
         }
 
-        // The capture render-options panel (Lacrima's
-        // RenderOptionsOverlay) — slides in from the right over the
-        // item area only; the icon band and section strip stay
-        // visible like the global settings overlay keeps its chrome.
+        // Both editors cover the live display, leaving the transport accessible.
         let item_area = upper;
         let n64_rows = matches!(emu.session, Some(Session::N64(_))) && emu.loaded_key.as_deref() == Some(N64_SECTION);
         let dc_rows = matches!(emu.session, Some(Session::Dc(_))) && emu.loaded_key.as_deref() == Some(DC_SECTION);
@@ -4485,13 +4571,36 @@ pub fn view(
             &mut emu.render,
             emu.session.is_some(),
             emu.cap_shader.as_ref(),
-            PanelRows { n64: n64_rows, dc: dc_rows, sat: sat_rows, psp: matches!(emu.session, Some(Session::Psp(_))), gcn: matches!(emu.session, Some(Session::Gcn(_))) },
-            item_area,
+            PanelRows { n64: n64_rows, dc: dc_rows, sat: sat_rows, psp: matches!(emu.session, Some(Session::Psp(_))), gcn: matches!(emu.session, Some(Session::Gcn(_))),
+                ps2: matches!(emu.session, Some(Session::Ps2(_))),
+                psx: matches!(&emu.session, Some(Session::Psx(p)) if !p.namco),
+                hardware_scaling: match &emu.session {
+                    Some(Session::Ps2(ps)) => ps.gpu_active(),
+                    Some(Session::Gcn(gc)) => gc.gpu_active(),
+                    _ => false,
+                },
+                active_scale: match &emu.session {
+                    Some(Session::Ps2(ps)) => ps.active_upscale(),
+                    Some(Session::Gcn(gc)) => gc.active_upscale(),
+                    _ => 0,
+                },
+                frame: emu.direct_size.or_else(|| emu.frame_tex.as_ref().map(|t| {
+                    let [w, h] = t.size();
+                    (w, h)
+                })),
+                paused: emu.session.as_ref().is_some_and(Session::is_paused),
+                output: emu.tun_map.map(|(r, _)| r.size() * ui.ctx().pixels_per_point()),
+            },
+            pres_rect.intersect(item_area),
             alpha,
             interactive,
             s,
         ) {
             emu.render_dirty = true;
+            if let Some(Session::Ps2(ps)) = &emu.session {
+                ps.set_upscale(emu.render.ps2_upscale);
+                ps.set_filters(emu.render.ps2_smooth_textures, emu.render.ps2_aa);
+            }
             // A new section default reaches a game without its own choice.
             if let Some(ns) = emu.session.as_ref().and_then(Session::n64) {
                 ns.set_accessory(n64::accessory_choice(emu_meta::n64_accessory(&ns.game), emu.render.n64_accessory));
@@ -5010,11 +5119,18 @@ pub(crate) fn uv_in_frame(sub: Rect, inner: Rect) -> Rect {
     )
 }
 
+// Keep forwarding keyboard input and releases for buttons held before
+// comparison began. Clicking or dragging the divider belongs to AES.
+fn divider_owns(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::PointerMoved(_) | egui::Event::PointerButton { pressed: true, .. })
+}
+
 /// Per-view tunnel state the shared forwarder reads/writes — the
 /// emulation and re/decomp views carry the same fields, so the
 /// bundle hands them over without duplicating the message plumbing.
 pub(crate) struct TunIo<'a> {
     pub on: &'a mut bool,
+    pub forward_pointer: bool,
     /// `(dest, uv)` — the frame's draw mapping, refreshed per draw.
     pub map: Option<(Rect, Rect)>,
     /// Frame pixel size — the Linux coord space; Windows uses the
@@ -5213,10 +5329,11 @@ fn state_keys(
         session.set_quick_slot(n);
         *note = Some((format!("State slot {n}"), std::time::Instant::now()));
     }
-    if f5 {
+    if let Some(action) = session.quick_action() {
+        session.request_state(action);
+    } else if f5 {
         session.request_state(psx::StateReq::Save(session.quick_slot()));
-    }
-    if f7 {
+    } else if f7 {
         session.request_state(psx::StateReq::Load(session.quick_slot()));
     }
     if let Some(m) = session.take_state_msg() {
@@ -5369,6 +5486,11 @@ fn n3ds_pad_input(
     if let Some(n) = session.gamepad.pump() {
         *note = Some((n, std::time::Instant::now()));
     }
+    let enabled = active && session.layout().0 == retro_layout::Layout::Overlay
+        && !egui::Popup::is_any_open(ui.ctx());
+    if session.overlay.gamepad(enabled, session.gamepad.dualshock_buttons()) {
+        ui.ctx().request_repaint();
+    }
     if !active {
         session.set_pad(0, (0, 0));
         session.set_touch(None);
@@ -5383,7 +5505,7 @@ fn n3ds_pad_input(
     let free = pos.is_some_and(|p| crate::input_gate::pointer_free(ui.ctx(), ui.layer_id(), p));
     let held = crate::input_gate::held_gesture(armed, pressed, down, free);
     let touch = match (held, pos, map) {
-        (true, Some(p), Some(m)) => n3ds_touch_at(session.layout(), m, p),
+        (true, Some(p), Some(m)) => session.overlay.touch_at(session.layout(), m, p),
         _ => None,
     };
     session.set_touch(touch);
@@ -5781,6 +5903,7 @@ pub(crate) fn tunnel_input(
             w
         };
         for ev in &i.events {
+            if !io.forward_pointer && divider_owns(ev) { continue; }
             match ev {
                 egui::Event::PointerMoved(p) => {
                     // Hover feeds the emulator's UI even with no
@@ -6012,6 +6135,7 @@ pub(crate) fn tunnel_input(
     };
     ui.input(|i| {
         for ev in &i.events {
+            if !io.forward_pointer && divider_owns(ev) { continue; }
             match ev {
                 egui::Event::PointerMoved(p) => {
                     if dest.contains(*p) || *btns != 0 {
@@ -6441,8 +6565,27 @@ fn draw_session(
     s: f32,
     letterbox_fill: bool,
 ) {
-    let arcade_smooth = emu.loaded_key.as_deref() == Some(ARCADE_SECTION) && emu.render.arcade_smooth;
-    let presentation_shader = if arcade_smooth {
+    if let Some(cs) = &mut emu.cap_shader { cs.prepare_art(); }
+    let use_art = matches!(emu.render.shader.as_str(), cap_shader::CONTOURS | cap_shader::CURVES);
+    let arcade_smooth = !use_art && emu.loaded_key.as_deref() == Some(ARCADE_SECTION) && emu.render.arcade_smooth;
+    let support = if matches!(emu.session, Some(Session::Ps2(_) | Session::Gcn(_))) {
+        emu.cap_shader.as_mut().map(|cs| cs.prepare_anr()).unwrap_or_default()
+    } else {
+        cap_shader::AnrSupport::Unavailable
+    };
+    let psx_ready = matches!(&emu.session, Some(Session::Psx(p)) if !p.namco)
+        && emu.cap_shader.as_mut().is_some_and(|cs| cs.prepare_psx_anr());
+    let anr = (psx_ready || support.spatial()) && emu.render.anr_enabled && emu.render.anr_strength > 0.0;
+    let temporal = anr && support.temporal() && emu.render.anr_temporal;
+    if !temporal && let Some(cs) = &mut emu.cap_shader {
+        cs.reset_history();
+    }
+    let psx_nr = psx_ready && anr;
+    let presentation_shader = if psx_nr {
+        cap_shader::PSX_ANR
+    } else if anr {
+        cap_shader::ANR
+    } else if arcade_smooth {
         cap_shader::DC_SMOOTH
     } else {
         emu.render.shader.as_str()
@@ -6576,6 +6719,7 @@ fn draw_session(
             }).or_else(|| {
                 let (w, h) = emu.direct_size?;
                 let cs = emu.cap_shader.as_mut()?;
+                let adjust = cs.scanout_adjust(seq, adjust);
                 cs.callback_gpu(presentation_shader, dest, uv, alpha, [w as u32, h as u32],
                     seq as f32, ui.ctx().pixels_per_point(), cs.frame_binding()?, None, adjust)
             });
@@ -6678,8 +6822,11 @@ fn draw_session(
             {
                 let (w, h, seq) = (slot.w, slot.h, slot.seq);
                 emu.frame_aspect = slot.aspect;
+                let fresh = !temporal || cs.begin_scanout(seq, [w, h], slot.history_break, slot.picture_id);
                 drop(slot);
-                cs.display_texture(texture);
+                if fresh {
+                    cs.display_texture(texture);
+                }
                 emu.direct_size = Some((w, h));
                 emu.slot_seq = seq;
                 new_seq = Some(seq);
@@ -6691,6 +6838,9 @@ fn draw_session(
             {
                 let (w, h, seq) = (slot.w, slot.h, slot.seq);
                 emu.frame_aspect = slot.aspect;
+                if temporal {
+                    cs.begin_picture(seq, [w, h], slot.history_break);
+                }
                 drop(slot);
                 cs.display_buffer(&buffer, w as u32, h as u32);
                 emu.direct_size = Some((w, h));
@@ -6709,10 +6859,23 @@ fn draw_session(
                 emu.direct_size = None;
                 std::mem::swap(&mut slot.rgba, &mut emu.frame_buf);
                 let seq = slot.seq;
+                let history_break = slot.history_break;
                 emu.frame_aspect = slot.aspect;
                 drop(slot);
                 emu.slot_seq = seq;
-                if !gpu_live {
+                // Keep one persistent texture for the 3DS as well as PS2
+                // reconstruction. At 8x a second stacked upload costs 42 MiB.
+                if !gpu_live && (matches!(session, Session::N3ds(_)) || (matches!(session, Session::Ps2(_)) && anr))
+                    && let Some(cs) = &mut emu.cap_shader
+                {
+                    // The shader owns this scanout. Uploading the same multi-MB
+                    // frame to egui as well can cost an entire spare refresh.
+                    if temporal { cs.begin_picture(seq, [w, h], history_break); }
+                    cs.upload_frame(seq, &emu.frame_buf, w as u32, h as u32);
+                    emu.direct_size = Some((w, h));
+                    emu.frame_tex = None;
+                    new_seq = Some(seq);
+                } else if !gpu_live {
                     let img = egui::ColorImage {
                         size: [w, h],
                         source_size: Vec2::new(w as f32, h as f32),
@@ -6737,6 +6900,9 @@ fn draw_session(
                     // buffer (dedup'd by seq inside).
                     if !presentation_shader.is_empty() {
                         if let Some(cs) = &mut emu.cap_shader {
+                            if temporal {
+                                cs.begin_picture(seq, [w, h], history_break);
+                            }
                             cs.upload_frame(seq, &emu.frame_buf, w as u32, h as u32);
                         }
                     }
@@ -6773,7 +6939,7 @@ fn draw_session(
             // slot. Its sequence includes frames coalesced between UI draws.
             let arrived = frame_arrivals(
                 &mut emu.fx.stats_seq,
-                matches!(session, Session::Psp(_)).then_some(seq),
+                matches!(session, Session::Psp(_) | Session::Ps2(_) | Session::Gcn(_)).then_some(seq),
                 &session.gpu_state().arrived,
             );
             emu.frame_seq = seq;
@@ -6857,16 +7023,15 @@ fn draw_session(
             fh,
             emu.fx.pillar_cur,
         );
-        let (dest, uv0) = frame_dest_uv(
-            rect,
-            cw,
-            ch,
-            emu.crop_t,
-            emu.render.stretch,
-            pillar,
-            aspect_ratio_of(&emu.render.aspect_key),
-            emu.frame_aspect,
-        );
+        let (dest, uv0) = if matches!(session, Session::N3ds(ns) if ns.layout().0 == retro_layout::Layout::Overlay) {
+            // Fill the viewport with the complete main LCD, including edge HUDs.
+            (rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)))
+        } else {
+            frame_dest_uv(
+                rect, cw, ch, emu.crop_t, emu.render.stretch, pillar,
+                aspect_ratio_of(&emu.render.aspect_key), emu.frame_aspect,
+            )
+        };
         let uv = cu.map(|sub| uv_in_frame(sub, uv0)).unwrap_or(uv0);
         emu.client_uv = cu;
         // The tunnel maps screen → frame → client through this same
@@ -6909,7 +7074,7 @@ fn draw_session(
                     // not a window into VRAM that moves with every
                     // buffer flip (see `HwRenderer::display_view`).
                     // Sizes stay native so tap math steps native px.
-                    let shader_cb = if emu.render.shader.is_empty() {
+                    let shader_cb = if presentation_shader.is_empty() {
                         None
                     } else {
                         let (x0, y0, x1, y1) = frame.crop;
@@ -6926,13 +7091,20 @@ fn draw_session(
                             uv,
                             alpha,
                             [cw, ch],
-                            [cw, ch],
+                            if psx_nr { [cw * want, ch * want] } else { [cw, ch] },
                             frame.seq as f32,
                             ui.ctx().pixels_per_point(),
                             bg,
                             adjust,
-                        )
+                        ).map(|cb| if psx_nr {
+                            cb.with_psx_anr(emu.render.anr_strength, emu.render.psx_nr_profile,
+                                emu.render.psx_nr_text, emu.render.psx_nr_dedither)
+                        } else { cb })
                     };
+                    let mut shader_cb = shader_cb;
+                    if let Some(cb) = &mut shader_cb {
+                        emu.comparison.bind(cs, cb, &emu.render.shader);
+                    }
                     psx_gpu::PsxGpuCallback::new(
                         r,
                         frame,
@@ -6979,19 +7151,20 @@ fn draw_session(
         } _ => {
             emu.cap_shader.as_mut().and_then(|cs| {
                 let sat_filter = session.sat().is_some() && emu.render.saturn_smooth;
-                let shader = if arcade_smooth || sat_filter || (session.dc().is_some() && emu.loaded_key.as_deref() != Some(ARCADE_SECTION) && emu.render.dc_smooth) {
-                    // Also upload on a paused toggle. Unchanged sequences
-                    // are cheap and do not transfer the picture again.
-                    if emu.direct_size.is_none() {
-                        cs.upload_frame(seq, &emu.frame_buf, fw as u32, fh as u32);
-                    }
+                let shader = if !use_art && (arcade_smooth || sat_filter || (session.dc().is_some() && emu.loaded_key.as_deref() != Some(ARCADE_SECTION) && emu.render.dc_smooth)) {
                     if sat_filter { cap_shader::SAT_SMOOTH } else { cap_shader::DC_SMOOTH }
                 } else {
                     presentation_shader
                 };
                 if emu.direct_size.is_some() {
+                    let adjust = cs.scanout_adjust(seq, adjust);
                     return cs.callback_gpu(shader, dest, uv, alpha, [fw as u32, fh as u32],
                         seq as f32, ui.ctx().pixels_per_point(), cs.frame_binding()?, None, adjust);
+                }
+                // A shader can be selected on a paused CPU frame that was
+                // previously only uploaded to egui. Same-sequence uploads are free.
+                if !shader.is_empty() {
+                    cs.upload_frame(seq, &emu.frame_buf, fw as u32, fh as u32);
                 }
                 cs.callback(
                     shader,
@@ -7006,6 +7179,17 @@ fn draw_session(
         }};
         match cb {
             Some(cb) => {
+                let cb = if psx_nr {
+                    cb.with_psx_anr(emu.render.anr_strength, emu.render.psx_nr_profile,
+                        emu.render.psx_nr_text, emu.render.psx_nr_dedither)
+                } else if anr && let Some(cs) = &mut emu.cap_shader {
+                    cs.present_anr(cb, emu.render.anr_strength, matches!(session, Session::Ps2(_)),
+                        temporal && emu.render.anr_generation && !session.is_paused(), ui.ctx())
+                } else { cb };
+                let mut cb = cb;
+                if let Some(cs) = &mut emu.cap_shader {
+                    emu.comparison.bind(cs, &mut cb, &emu.render.shader);
+                }
                 // Must be the egui_wgpu::Callback wrapper — the
                 // renderer downcasts the Arc to that exact type; a
                 // bare PaintCallback shape is silently culled.
@@ -7085,7 +7269,7 @@ fn draw_session(
             if cfg!(windows) {
                 (emu.frame_seq == 0).then(|| format!("Waiting for frames — {game_name}"))
             } else if session.embedded() {
-                (emu.frame_tex.is_none())
+                (frame_dims.is_none())
                     .then(|| format!("Waiting for frames — {game_name}"))
             } else {
                 Some(format!("{game_name} is running in its own window"))
@@ -7093,6 +7277,16 @@ fn draw_session(
         }
     } };
     if let Some(msg) = msg {
+        if matches!(status, xenia::Status::Resolving)
+            || (matches!(status, xenia::Status::Capturing) && (cfg!(windows) || session.embedded())) {
+            let stage = if matches!(session, Session::Ps2(_)) && aruanps2::gs::gpu::warming() {
+                "Preparing PS2 graphics…"
+            } else if matches!(status, xenia::Status::Resolving) {
+                "Starting game…"
+            } else { "Waiting for the first frame…" };
+            draw_launch_screen(painter, rect, &game_name, stage, None, alpha, s);
+            return;
+        }
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -7110,7 +7304,33 @@ fn draw_session(
             Some((core, gpu)) => StatsSource::Builtin { core, gpu },
             None => StatsSource::Capture { gpu_live: emu.gpu_cap.is_some(), gpu_err: emu.gpu_err.as_deref() },
         };
-        draw_stats_overlay(painter, rect, &mut emu.fx, &emu.render, source, alpha, s);
+        // Report the live renderer scale, not a configured Auto ceiling.
+        let scale = match session {
+            Session::Psx(ps) if ps.hw_active() => emu.psx_frame.as_ref().map(|f| f.scale),
+            Session::Psx(_) => Some(1),
+            Session::Ps2(ps) => Some(ps.active_upscale()),
+            Session::Gcn(gc) => Some(gc.active_upscale()),
+            Session::Psp(ps) => Some(ps.active_upscale()),
+            Session::N64(ns) => Some(ns.active_upscale()),
+            Session::N3ds(ds) => Some(ds.active_upscale()),
+            Session::Dc(dc) => Some(dc.active_upscale()),
+            Session::Sat(ss) => Some(ss.active_upscale()),
+            Session::Cps(game) => game.model3_scale.as_ref()
+                .map(|scale| u32::from(scale.active.load(Ordering::Relaxed))),
+            _ => None,
+        }.filter(|&n| n > 0);
+        let nr = if psx_nr {
+            let profile = ["3D", "Pre-rendered", "Pixel Art", "Contours", "Curves"][emu.render.psx_nr_profile.min(4) as usize];
+            Some(format!("AruanNR: {profile}"))
+        } else if temporal && emu.render.anr_generation {
+            emu.cap_shader.as_ref().map(|cs| if session.is_paused() {
+                "Frame generation paused".to_owned()
+            } else { cs.output_status() })
+        } else if anr {
+            emu.cap_shader.as_ref().map(|cs| format!("AruanNR: {}", cs.reconstruction_status(temporal).split(" · ").next().unwrap_or("")))
+        } else { None };
+        let speed = if let Session::Ps2(game) = session { game.speed_percent() } else { None };
+        draw_stats_overlay(painter, rect, &mut emu.fx, &emu.render, source, scale, speed, nr.as_deref(), alpha, s);
     }
 
     // Input-tunnel state badge — bottom-right, doubles as the
@@ -7186,9 +7406,37 @@ fn preparing_card_rects(rect: Rect, s: f32) -> (Rect, Rect) {
     (card, track)
 }
 
-/// Centred card over the game viewport while a session prepares
-/// (QSound key recovery on a set's first launch): title, what is
-/// happening, a progress bar with percentage.
+/// Launch viewport. Use a moving segment until a decoder reports a known size.
+fn draw_launch_screen(painter: &egui::Painter, rect: Rect, game: &str, stage: &str,
+                      bytes: Option<(u64, u64)>, alpha: f32, scale: f32) {
+    let a = |c: Color32| c.gamma_multiply(alpha);
+    let p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    p.rect_filled(rect, 0., a(Color32::BLACK));
+    let s = scale.min(rect.width()/440.).min(rect.height()/180.).max(0.1);
+    let center = rect.center();
+    let w = (rect.width() - 52.*s).min(620.*s);
+    let font = FontId::proportional(27.*s);
+    let mut job = egui::text::LayoutJob::simple_singleline(game.to_string(), font, a(Color32::WHITE));
+    job.wrap.max_width = w;
+    job.wrap.max_rows = 1;
+    let title = p.layout_job(job);
+    p.galley(center - Vec2::new(title.size().x * 0.5, 65.*s), title, a(Color32::WHITE));
+    let track = Rect::from_center_size(center + Vec2::new(0., 34.*s), Vec2::new(360., 5.)*s);
+    p.rect_filled(track, 3.*s, a(Color32::from_rgb(28, 35, 44)));
+    let (label, fraction, start) = if let Some((n, size)) = bytes.filter(|&(_,size)| size > 0) {
+        let f = (n as f64 / size as f64).clamp(0.,1.) as f32;
+        (format!("{stage}  ·  {:.0}%  ·  {} / {} MiB", (f*100.).floor(), n>>20, size>>20), f, 0.)
+    } else {
+        let phase = p.ctx().input(|i| (i.time * 3.2).sin() as f32);
+        (stage.to_owned(), 0.24, 0.38 * (1. + phase))
+    };
+    p.text(center, Align2::CENTER_CENTER, label, FontId::proportional(17.*s), a(Color32::from_gray(195)));
+    let fill = Rect::from_min_size(track.min + Vec2::new(track.width()*start,0.),
+        Vec2::new(track.width()*fraction,track.height()));
+    p.rect_filled(fill, 3.*s, a(Color32::from_rgb(119, 212, 255)));
+    p.ctx().request_repaint();
+}
+
 fn draw_preparing_card(painter: &egui::Painter, rect: Rect, game: &str, what: &str, progress: f32, alpha: f32, s: f32) {
     let (card, track) = preparing_card_rects(rect, s);
     let a = |c: Color32| c.gamma_multiply(alpha);
@@ -7268,10 +7516,18 @@ pub(crate) fn draw_stats_overlay(
     fx: &mut CapFx,
     render: &settings::RenderOpts,
     source: StatsSource,
+    scale: Option<u32>,
+    speed: Option<u32>,
+    nr: Option<&str>,
     alpha: f32,
     s: f32,
 ) {
+    let s = s * f32::from(render.overlay_size.clamp(100, 200)) / 100.0;
     let (fps_label, ft_label, source_label) = source.labels();
+    let scale_label = scale.map(|n| match speed {
+        Some(pct) => format!("Internal scale: {n}× · Speed: {pct}%"),
+        None => format!("Internal scale: {n}×"),
+    });
     let op = (render.overlay_opacity * alpha).clamp(0.0, 1.0);
     if op <= 0.01 {
         return;
@@ -7291,7 +7547,7 @@ pub(crate) fn draw_stats_overlay(
     };
     let fid = FontId::monospace(15.0 * s);
     let line_h = 21.0 * s;
-    let lines = 3 + gpu.is_some() as usize;
+    let lines = 3 + gpu.is_some() as usize + scale_label.is_some() as usize + nr.is_some() as usize;
     let graph = render.frametime_graph;
     let gw = 330.0 * s;
     let gh = 44.0 * s;
@@ -7299,6 +7555,8 @@ pub(crate) fn draw_stats_overlay(
         format!("{fps_label}: {:.1}", fx.stats_fps),
         format!("{ft_label}: {:.2} ms", fx.stats_ft_ms),
         source_label.clone(),
+        scale_label.clone().unwrap_or_default(),
+        nr.unwrap_or_default().to_owned(),
         gpu.map(|g| format!("GPU: {g}")).unwrap_or_default(),
     ];
     let w = stats_panel_width(painter, &texts, &fid, gw, s);
@@ -7323,6 +7581,12 @@ pub(crate) fn draw_stats_overlay(
     };
     line(painter, format!("{fps_label}: {:.1}", fx.stats_fps), white, &mut y);
     line(painter, format!("{ft_label}: {:.2} ms", fx.stats_ft_ms), white, &mut y);
+    if let Some(label) = scale_label {
+        line(painter, label, white, &mut y);
+    }
+    if let Some(label) = nr {
+        line(painter, label.to_owned(), Color32::from_rgb(136,222,255).gamma_multiply(op), &mut y);
+    }
     line(painter, source_label, amber, &mut y);
     if let Some(g) = gpu {
         line(painter, format!("GPU: {g}"), gray, &mut y);
@@ -7760,114 +8024,140 @@ fn scan_claims_by_header(key: &str, p: &Path) -> bool {
         && emu_meta::is_32x_file(p)
 }
 
-/// The Settings-overlay Emulation tab (Lacrima's SettingsOverlay
-/// "Emulation" TabItem): Miscellaneous toggles, the Gameplay
-/// Recording output folder, and the expandable Consoles cards.
-/// Handler controls render as placeholders — wiring lands with the
-/// emulator-session work.
+/// Keep the console choice separate from the library selection. The stable
+/// section key also survives drag-reordering the console shelf.
 pub fn settings_tab(
-    ui: &mut egui::Ui,
-    panel: Rect,
-    t: f32,
-    emu: &mut EmuView,
-    cfg: &mut settings::Emulation,
-    s: f32,
+    ui: &mut egui::Ui, panel: Rect, t: f32, emu: &mut EmuView,
+    cfg: &mut settings::Emulation, s: f32,
 ) {
-    // Same scrollable-body pattern as the Audio tab: paint into the
-    // panel, clip to the band between the tab strip and the footer,
-    // track the offset in persisted data.
-    // Clip ends just above the footer separator (-70s) — content must
-    // never underlap the "Open AES Directory" row.
-    let body = Rect::from_min_max(
-        Pos2::new(panel.min.x, panel.min.y + 78.0 * s),
-        Pos2::new(panel.max.x, panel.max.y - 74.0 * s),
-    );
-    let scroll_id = ui.scope_id().with("emu-scroll");
-    let mut scroll = ui
-        .ctx()
-        .data_mut(|d| d.get_persisted::<f32>(scroll_id).unwrap_or(0.0));
-    let hover = ui.ctx().input(|i| i.pointer.hover_pos());
-    if hover.is_some_and(|p| body.contains(p) && crate::input_gate::pointer_free(ui.ctx(), ui.layer_id(), p)) {
-        let dy = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-        if dy != 0.0 {
-            scroll -= dy;
+    finish_handler_downloads(emu, cfg);
+    if !emu.dl.is_empty() { ui.ctx().request_repaint(); }
+    let area = panel.shrink2(Vec2::new(0., 88. * s));
+    let (rail, detail) = crate::settings_columns(area, s, 0.29, 300., 612.);
+    let accent = ui.visuals().selection.stroke.color;
+    let mut selected = emu.settings_console.as_ref()
+        .and_then(|key| emu.sections.iter().position(|a| section_key(a) == *key))
+        .or(emu.active).filter(|&i| i < emu.sections.len()).unwrap_or(0);
+    let first = emu.settings_console.is_none();
+    let detail = if let Some(detail) = detail {
+        crate::settings_glass(ui, rail, s, t);
+        let at = rail.min + Vec2::new(22., 29.) * s;
+        ui.painter().text(at, Align2::LEFT_CENTER, "Consoles",
+            crate::carousel::oxide::bold(ui.painter(), 23. * s), Color32::WHITE.gamma_multiply(t));
+        ui.painter().text(Pos2::new(rail.right() - 24. * s, at.y), Align2::RIGHT_CENTER,
+            emu.sections.len().to_string(), FontId::proportional(17. * s), accent.gamma_multiply(t));
+        let list = Rect::from_min_max(rail.min + Vec2::new(10., 58.) * s, rail.max - Vec2::splat(10. * s));
+        crate::settings_scroll(ui, list, "console-list", |ui| {
+            let width = ui.available_width() - 9. * s;
+            let p = ui.painter().clone();
+            let start = ui.max_rect().min;
+            for (i, section) in emu.sections.iter().enumerate() {
+                let key = section_key(section);
+                let rect = Rect::from_min_size(start + Vec2::Y * (i as f32 * 67. * s), Vec2::new(width, 62. * s));
+                if first && i == selected { ui.scroll_to_rect(rect, Some(Align::Center)); }
+                if !ui.is_rect_visible(rect) { continue; }
+                let response = ui.interact(rect, ui.scope_id().with(("console", &key)), Sense::click());
+                if response.clicked() {
+                    selected = i;
+                    ui.ctx().request_repaint();
+                }
+                let hot = response.hovered();
+                if hot { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+                if i == selected || hot {
+                    p.rect_filled(rect, 11. * s, accent.gamma_multiply(if i == selected { 0.16 } else { 0.07 } * t));
+                }
+                if i == selected {
+                    p.rect_filled(Rect::from_center_size(rect.left_center() + Vec2::X * (2. * s),
+                        Vec2::new(4., 30.) * s), 2. * s, accent.gamma_multiply(t));
+                }
+                let thumb = Rect::from_min_size(rect.min + Vec2::new(12., 9.) * s, Vec2::new(65., 44.) * s);
+                if let Some(tex) = section.covers.first().and_then(|src| emu.row.cover_tex(ui.ctx(), src)) {
+                    paint::paint_cover(&p, tex.id(), tex.size(), thumb, 7. * s, t);
+                }
+                let font = FontId::proportional(18. * s);
+                let title = crate::ellipsize(&p, &section.title, &font, rect.width() - 111. * s);
+                p.text(thumb.right_center() + Vec2::X * (13. * s), Align2::LEFT_CENTER, &title, font,
+                    if i == selected { accent } else { Color32::from_gray(228) }.gamma_multiply(t));
+                if emu.dl.contains_key(&key) {
+                    p.circle_filled(rect.right_center() - Vec2::X * (12. * s), 4. * s, accent.gamma_multiply(t));
+                }
+                if title != section.title { response.on_hover_text(&section.title); }
+            }
+            ui.set_min_height(emu.sections.len() as f32 * 67. * s);
+        });
+        detail
+    } else {
+        let picker = Rect::from_min_size(area.min, Vec2::new(area.width(), 42. * s));
+        let title = emu.sections.get(selected).map_or("Consoles", |sec| sec.title.as_str());
+        settings_combo(ui, picker, s, "console-picker", title, |ui| {
+            for (i, sec) in emu.sections.iter().enumerate() {
+                ui.selectable_value(&mut selected, i, &sec.title);
+            }
+        });
+        Rect::from_min_max(area.min + Vec2::Y * (54. * s), area.max)
+    };
+    let choice = emu.sections.get(selected).map(|a| (section_key(a), a.title.clone()));
+    emu.settings_console = choice.as_ref().map(|(key, _)| key.clone());
+    let id = format!("handlers-{}", emu.settings_console.as_deref().unwrap_or_default());
+    crate::settings_scroll(ui, detail, &id, |ui| {
+        let mut area = ui.max_rect();
+        area.max.x -= 9. * s;
+        let mut y = area.top();
+        if let Some((key, title)) = choice {
+            let compact = area.width() < 600. * s;
+            let extra = if compact { 42. } else { 0. };
+            let h = (card_body_h(&key) + 101. + extra) * s;
+            let card = Rect::from_min_size(area.min, Vec2::new(area.width(), h));
+            crate::settings_glass(ui, card, s, t);
+            let name = crate::carousel::oxide::bold(ui.painter(), 26. * s);
+            let line = card.min + Vec2::new(25., 31.) * s;
+            ui.painter().text(line, Align2::LEFT_CENTER,
+                crate::ellipsize(ui.painter(), &title, &name, card.width() - 182. * s),
+                name, Color32::WHITE.gamma_multiply(t));
+            ui.painter().text(Pos2::new(card.right() - 24. * s, line.y), Align2::RIGHT_CENTER,
+                "HANDLERS", FontId::proportional(14. * s), accent.gamma_multiply(t));
+            let inner = Rect::from_min_max(card.min + Vec2::new(12., 58.) * s, card.max - Vec2::new(12., 14.) * s);
+            handler_settings(ui, emu, cfg, &key, inner, compact, s, t);
+            y = card.bottom() + 18. * s;
         }
-    }
-    scroll = scroll.max(0.0);
+        let bottom = Rect::from_min_max(Pos2::new(area.left(), y), Pos2::new(area.right(), y + 218. * s));
+        let (options, folder) = crate::settings_columns(bottom, s, 0.54, 433., 322.);
+        let folder = folder.unwrap_or_else(|| options.translate(Vec2::Y * (236. * s)));
+        for (r, recording) in [(options, false), (folder, true)] {
+            crate::settings_glass(ui, r, s, t);
+            library_options(ui, r, cfg, recording, s, t);
+        }
+        ui.set_min_height(folder.bottom() - area.top() + 3. * s);
+    });
+}
 
+fn library_options(ui: &mut egui::Ui, panel: Rect, cfg: &mut settings::Emulation,
+                   recording: bool, s: f32, t: f32) {
     let mut cui = ui.new_child(UiBuilder::new().max_rect(panel));
-    cui.set_clip_rect(body);
+    cui.shrink_clip_rect(panel);
     let painter = cui.painter().clone();
-    let x = panel.min.x + 30.0 * s;
-    let right = panel.max.x - 30.0 * s;
-    let mut y = panel.min.y + 95.0 * s - scroll;
-    let whitesmoke = Color32::from_rgb(0xF5, 0xF5, 0xF5);
-    let darkgray = Color32::from_gray(0xA9);
-
-    let header = |painter: &egui::Painter, y: &mut f32, name: &str| {
-        painter.text(
-            Pos2::new(x, *y),
-            Align2::LEFT_TOP,
-            name,
-            FontId::proportional(30.0 * s),
-            Color32::WHITE.gamma_multiply(t),
-        );
-        *y += 46.0 * s;
-        painter.line_segment(
-            [Pos2::new(x, *y), Pos2::new(right, *y)],
-            Stroke::new(1.0, Color32::from_gray(55).gamma_multiply(t)),
-        );
-        *y += 25.0 * s;
-    };
-    let label = FontId::proportional(20.0 * s);
-    let toggle_row = |ui: &mut egui::Ui, y: f32, name: &str, on: &mut bool, salt: &str| {
-        painter.text(
-            Pos2::new(x, y),
-            Align2::LEFT_TOP,
-            name,
-            label.clone(),
-            whitesmoke.gamma_multiply(t),
-        );
-        let w = painter
-            .layout_no_wrap(name.to_owned(), label.clone(), Color32::WHITE)
-            .rect
-            .width();
-        let sw = Rect::from_min_size(
-            Pos2::new(x + w + 8.0 * s, y - 2.0 * s),
-            Vec2::new(44.0 * s, 22.0 * s),
-        );
-        crate::toggle_switch(ui, sw, salt, on, t);
-    };
-
-    // --- Miscellaneous ------------------------------------------------
-    header(&painter, &mut y, "Miscellaneous");
-    toggle_row(
-        &mut cui,
-        y,
-        "Use first ROM item cover for album tiles",
-        &mut cfg.use_first_item_cover,
-        "emu-first-cover",
-    );
-    y += 40.0 * s;
-    toggle_row(
-        &mut cui,
-        y,
-        "Gameplay Autoplay",
-        &mut cfg.gameplay_autoplay,
-        "emu-autoplay",
-    );
-    y += 40.0 * s;
-    toggle_row(
-        &mut cui,
-        y,
-        "Fill letterbox bars with back cover art",
-        &mut cfg.back_cover_letterbox_fill,
-        "emu-letterbox",
-    );
-    y += 55.0 * s;
-
-    // --- Gameplay Recording -------------------------------------------
-    header(&painter, &mut y, "Gameplay Recording");
+    let x = panel.left() + 22. * s;
+    let right = panel.right() - 22. * s;
+    let mut y = panel.top() + 18. * s;
+    let whitesmoke = Color32::from_gray(235);
+    let label = FontId::proportional(17. * s);
+    painter.text(Pos2::new(x, y), Align2::LEFT_TOP,
+        if recording { "Gameplay recording" } else { "Game library" },
+        crate::carousel::oxide::bold(&painter, 22. * s), whitesmoke.gamma_multiply(t));
+    y += 52. * s;
+    if !recording {
+        for (name, value, salt) in [
+            ("Use the first game cover for tiles", &mut cfg.use_first_item_cover, "emu-first-cover"),
+            ("Autoplay gameplay videos", &mut cfg.gameplay_autoplay, "emu-autoplay"),
+            ("Fill letterbox bars with back cover art", &mut cfg.back_cover_letterbox_fill, "emu-letterbox"),
+        ] {
+            painter.text(Pos2::new(x, y), Align2::LEFT_TOP, name, label.clone(), whitesmoke.gamma_multiply(t));
+            let sw = Rect::from_min_size(Pos2::new(right - 44. * s, y), Vec2::new(44., 22.) * s);
+            crate::toggle_switch(&mut cui, sw, salt, value, t);
+            y += 46. * s;
+        }
+        return;
+    }
     painter.text(
         Pos2::new(x, y),
         Align2::LEFT_TOP,
@@ -7878,7 +8168,7 @@ pub fn settings_tab(
     y += 34.0 * s;
     // TextBox (#2B2B2B fill, DimGray border) + Browse button, Lacrima's
     // "*,Auto" column pair with 10px spacing.
-    let btn_w = 90.0 * s;
+    let btn_w = 98.0 * s;
     let box_rect = Rect::from_min_size(
         Pos2::new(x, y),
         Vec2::new((right - x - btn_w - 10.0 * s).max(60.0 * s), 30.0 * s),
@@ -7913,770 +8203,465 @@ pub fn settings_tab(
             cfg.recording_dir = dir.to_string_lossy().into_owned();
         }
     }
-    y += 62.0 * s;
+}
 
-    // --- Consoles -----------------------------------------------------
-    header(&painter, &mut y, "Consoles");
-    painter.text(
-        Pos2::new(x, y),
-        Align2::LEFT_TOP,
-        "Expand a console section to configure the supported emulator handlers for it.",
-        FontId::proportional(16.0 * s),
-        darkgray.gamma_multiply(t),
-    );
-    y += 40.0 * s;
-
-    // Section cards: #151515 fill, #343434 border, radius 8, 12px gap
-    // — Lacrima's EmulationSectionItem template. The cards mirror the
-    // Emulation view's strip order — both render `emu.sections`, so a
-    // persisted or just-dragged order shows identically here.
-    let ordered: Vec<(String, String, String)> = emu
-        .sections
+/// A download can finish while a different console is selected.
+fn finish_handler_downloads(emu: &mut EmuView, cfg: &mut settings::Emulation) {
+    let finished: Vec<String> = emu
+        .dl
         .iter()
-        .map(|s| {
-            let k = section_key(s);
-            let art = CONSOLES
-                .iter()
-                .find(|(ck, _, _)| *ck == k)
-                .map(|(_, _, a)| (*a).to_string())
-                .unwrap_or_default();
-            (k, s.title.clone(), art)
+        .filter(|(_, job)| {
+            job.shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .done
+                .is_some()
         })
+        .map(|(k, _)| k.clone())
         .collect();
-    for (key, title, art) in &ordered {
-        let key = key.as_str();
-        let open = emu.expanded.contains(key);
-        let head_h = 88.0 * s;
-        // Sections with a wired handler host the handler row — a bit
-        // taller than the empty-state cards. RetroArch cards get one
-        // more row (the core selector pushes the buttons + status
-        // slot down ~32px), so their body grows to match.
-        let body_h = if open {
-            card_body_h(key) * s
-        } else {
-            0.0
-        };
-        let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(right - x, head_h + body_h));
-        painter.rect_filled(
-            card,
-            CornerRadius::same((8.0 * s) as u8),
-            Color32::from_rgb(0x15, 0x15, 0x15).gamma_multiply(t),
-        );
-        painter.rect_stroke(
-            card,
-            CornerRadius::same((8.0 * s) as u8),
-            Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x34).gamma_multiply(t)),
-            StrokeKind::Inside,
-        );
-        let head = Rect::from_min_size(card.min, Vec2::new(card.width(), head_h));
-        let resp = cui.interact(head, cui.scope_id().with(("emu-section", key)), Sense::click());
-        if resp.clicked() {
-            if open {
-                emu.expanded.remove(key);
-            } else {
-                emu.expanded.insert(key.to_string());
-            }
-        }
-        if resp.hovered() {
-            cui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        // 96x60 console-art thumb (border + corner clip), title, then
-        // the +/- expander glyph on the right.
-        let thumb = Rect::from_min_size(
-            card.min + Vec2::new(14.0 * s, 14.0 * s),
-            Vec2::new(96.0 * s, 60.0 * s),
-        );
-        painter.rect_filled(
-            thumb,
-            CornerRadius::same((8.0 * s) as u8),
-            Color32::BLACK.gamma_multiply(t),
-        );
-        if !art.is_empty() {
-            let src = library::CoverSrc::File(
-                settings::data_root()
-                    .map(|d| d.join("Assets").join("Consoles").join(format!("{art}.png")))
-                    .unwrap_or_default(),
-            );
-            if let Some(tex) = emu.row.cover_tex(ui.ctx(), &src) {
-                paint::paint_cover(
-                    &painter,
-                    tex.id(),
-                    tex.size(),
-                    thumb.shrink(1.0),
-                    8.0 * s,
-                    t,
-                );
-            }
-        }
-        painter.rect_stroke(
-            thumb,
-            CornerRadius::same((8.0 * s) as u8),
-            Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x34).gamma_multiply(t)),
-            StrokeKind::Inside,
-        );
-        painter.text(
-            Pos2::new(thumb.max.x + 14.0 * s, head.center().y),
-            Align2::LEFT_CENTER,
-            title,
-            label.clone(),
-            whitesmoke.gamma_multiply(t),
-        );
-        painter.text(
-            Pos2::new(card.max.x - 14.0 * s - 14.0 * s, head.center().y),
-            Align2::CENTER_CENTER,
-            if open { "-" } else { "+" },
-            FontId::proportional(24.0 * s),
-            darkgray.gamma_multiply(t),
-        );
-        if open {
-            let inner = Rect::from_min_size(
-                Pos2::new(card.min.x + 14.0 * s, card.min.y + head_h),
-                Vec2::new(card.width() - 28.0 * s, body_h - 14.0 * s),
-            );
-            painter.rect_filled(
-                inner,
-                CornerRadius::same((8.0 * s) as u8),
-                Color32::from_rgb(0x1D, 0x1D, 0x1D).gamma_multiply(t),
-            );
-            painter.rect_stroke(
-                inner,
-                CornerRadius::same((8.0 * s) as u8),
-                Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x34).gamma_multiply(t)),
-                StrokeKind::Inside,
-            );
-            if let Some(spec) = handler_spec(key) {
-                // Handler row — Lacrima's EmulationHandlerAppItem:
-                // name, launcher path, then the right-aligned
-                // Set-default/Browse/Clear/Download row, with the
-                // download progress block underneath.
-                let m = 12.0 * s;
-                let mut ry = inner.min.y + m;
-                // RetroArch-backed sections (3DS, N64) get a second
-                // row: the core selector beneath the retroarch.exe
-                // path box — listing only THAT section's cores.
-                let core_section = libretro::Section::from_key(key);
-                let core_select = spec.handler == RETROARCH_HANDLER && core_section.is_some();
-                let font14 = FontId::proportional(14.0 * s);
-                let name_font = FontId::proportional(18.0 * s);
-                // The embedded core's row sits above the managed one —
-                // same layout, but the path box holds the core's
-                // firmware image and there's no Download (it ships
-                // inside the app).
-                if let Some((ehandler, ename)) = embedded_handler(key) {
-                    painter.text(
-                        Pos2::new(inner.min.x + m, ry + 2.0 * s),
-                        Align2::LEFT_TOP,
-                        ename,
-                        name_font.clone(),
-                        whitesmoke.gamma_multiply(t),
-                    );
-                    {
-                        let name_w = painter
-                            .layout_no_wrap(ename.to_owned(), name_font.clone(), whitesmoke)
-                            .rect
-                            .width();
-                        painter.text(
-                            Pos2::new(inner.min.x + m + name_w + 10.0 * s, ry + 7.0 * s),
-                            Align2::LEFT_TOP,
-                            "Built-in",
-                            font14.clone(),
-                            darkgray.gamma_multiply(t * 0.8),
-                        );
-                    }
-                    let ebox = Rect::from_min_size(
-                        Pos2::new(inner.min.x + m, ry + 32.0 * s),
-                        Vec2::new(inner.width() - m * 2.0, 26.0 * s),
-                    );
-                    let ps2_bios = ehandler == ARUANPS2_HANDLER;
-                    let firmware = ps2_bios || ehandler == ARUANPSX_HANDLER;
-                    // AruanGEN's 32X runs without a BIOS; Sega's boot
-                    // ROMs are an optional choice on its row.
-                    let mars_bios = ehandler == ARUANGEN_HANDLER && key == SEGA32X_SECTION;
-                    // The Dreamcast likewise: the console's BIOS is an
-                    // optional choice on the same row.
-                    let dc_bios = ehandler == ARUANGEN_HANDLER && key == DC_SECTION;
-                    // And the Saturn: its boot ROM is optional too.
-                    let sat_bios = ehandler == ARUANGEN_HANDLER && key == SATURN_SECTION;
-                    if ehandler == ARUANGCX_HANDLER {
-                        let mut bui = cui.new_child(UiBuilder::new().max_rect(ebox).layout(Layout::left_to_right(Align::Center)));
-                        bui.set_opacity(t);
-                        use crate::settings::GcnIpl;
-                        let current = cfg.gcn_real_bios.then_some(cfg.gcn_ipl_region);
-                        let label = current.map_or("Direct boot", GcnIpl::label);
-                        settings_combo(&mut bui, ebox, s, "gcn-ipl-select", label, |ui| {
-                            let choices = [None, Some(GcnIpl::Auto)].into_iter()
-                                .chain(gcn::installed_ipls().map(Some));
-                            for choice in choices {
-                                let name = choice.map_or("Direct boot", GcnIpl::label);
-                                if ui.selectable_label(current == choice, RichText::new(name).font(font14.clone())).clicked() {
-                                    cfg.gcn_real_bios = choice.is_some();
-                                    if let Some(region) = choice { cfg.gcn_ipl_region = region; }
-                                    emu.settings_dirty = true;
-                                    ui.close();
-                                }
-                            }
-                        }).on_hover_text("Auto matches the disc region. Select an installed 2 MiB IPL.bin to override it. Experimental startup falls back to direct boot if the firmware cannot run.");
-                    } else if mars_bios || dc_bios || sat_bios {
-                        // The Dreamcast row shares its box: BIOS on the
-                        // left, the system language on the right.
-                        let (bbox, lbox) = if dc_bios {
-                            let split = ebox.min.x + ebox.width() * 0.6;
-                            (
-                                Rect::from_min_max(ebox.min, Pos2::new(split - 4.0 * s, ebox.max.y)),
-                                Some(Rect::from_min_max(Pos2::new(split + 4.0 * s, ebox.min.y), ebox.max)),
-                            )
-                        } else {
-                            (ebox, None)
-                        };
-                        let hint = if dc_bios {
-                            &mut emu.dc_bios_hint
-                        } else if sat_bios {
-                            &mut emu.sat_bios_hint
-                        } else {
-                            &mut emu.mars_bios_hint
-                        };
-                        if hint.as_ref().map_or(true, |(at, _)| at.elapsed() > std::time::Duration::from_millis(1500)) {
-                            let present = if dc_bios {
-                                dc::bios_dir().is_some_and(|d| dc::bios_present(&d))
-                            } else if sat_bios {
-                                saturn::bios_dir().is_some_and(|d| saturn::bios_present(&d))
-                            } else {
-                                genesis::bios_32x_dir().is_some_and(|d| genesis::bios_32x_present(&d))
-                            };
-                            *hint = Some((std::time::Instant::now(), present));
-                        }
-                        let present = hint.as_ref().is_some_and(|(_, p)| *p);
-                        let label = if dc_bios {
-                            dc::bios_label(cfg.dc_real_bios, present)
-                        } else if sat_bios {
-                            saturn::bios_label(cfg.saturn_real_bios, present)
-                        } else {
-                            genesis::bios_32x_label(cfg.sega32x_real_bios, present)
-                        };
-                        let choices = if dc_bios {
-                            dc::bios_choices(present)
-                        } else if sat_bios {
-                            saturn::bios_choices(present)
-                        } else {
-                            genesis::bios_32x_choices(present)
-                        };
-                        let mut bui = cui.new_child(UiBuilder::new().max_rect(bbox).layout(Layout::left_to_right(Align::Center)));
-                        bui.set_opacity(t);
-                        let id = if dc_bios { "dc-bios-select" } else if sat_bios { "sat-bios-select" } else { "32x-bios-select" };
-                        settings_combo(&mut bui, bbox, s, id, &format!("BIOS: {label}"), |ui| {
-                            for (l, real) in choices {
-                                if ui
-                                    .selectable_label(l == label, RichText::new(l).font(font14.clone()))
-                                    .clicked()
-                                {
-                                    if dc_bios {
-                                        cfg.dc_real_bios = real;
-                                    } else if sat_bios {
-                                        cfg.saturn_real_bios = real;
-                                    } else {
-                                        cfg.sega32x_real_bios = real;
-                                    }
-                                    emu.settings_dirty = true;
-                                }
-                            }
-                        }).on_hover_text(if sat_bios {
-                            "Runs Saturn discs (cue / ccd / iso / mds, 7z / zip) in-process, no BIOS needed. Put a 512 KiB boot ROM (saturn_bios.bin, sega_101.bin or mpr-17933.bin) in the bios folder to offer the console's own start-up. As the unpinned default, discs it can't run launch through RetroArch."
-                        } else if dc_bios {
-                            "Runs Dreamcast games in-process, no BIOS needed. Put dc_boot.bin (2 MiB) and dc_flash.bin (128 KiB) in the bios folder to offer the console's own BIOS; its settings are kept in a copy of the flash, never in your file. As the unpinned default, games it can't run launch through Flycast."
-                        } else {
-                            "Runs 32X games in-process, no BIOS needed. Put 32X_G_BIOS.BIN, 32X_M_BIOS.BIN and 32X_S_BIOS.BIN in the bios folder to offer Sega's boot ROMs. As the unpinned default, games it can't run launch through RetroArch."
-                        });
-                        if let Some(lbox) = lbox {
-                            let label = dc::language_choices()
-                                .iter()
-                                .find(|c| c.0 == cfg.dc_language)
-                                .map_or("Default", |c| c.1);
-                            let mut lui = cui.new_child(UiBuilder::new().max_rect(lbox).layout(Layout::left_to_right(Align::Center)));
-                            lui.set_opacity(t);
-                            settings_combo(&mut lui, lbox, s, "dc-language-select", &format!("Language: {label}"), |ui| {
-                                for (v, l) in dc::language_choices() {
-                                    if ui
-                                        .selectable_label(v == cfg.dc_language, RichText::new(l).font(font14.clone()))
-                                        .clicked()
-                                    {
-                                        cfg.dc_language = v;
-                                        emu.settings_dirty = true;
-                                    }
-                                }
-                            }).on_hover_text("The console's system language, what games read at start (applied at the next launch). Default: English with the built-in start-up, the BIOS's own setting with the real BIOS.");
-                        }
-                    } else if firmware {
-                        let ebox = if ps2_bios {
-                            let split = ebox.min.x + ebox.width() * 0.57;
-                            let lang = Rect::from_min_max(Pos2::new(split + 4.0 * s, ebox.min.y), ebox.max);
-                            let mut ui = cui.new_child(UiBuilder::new().max_rect(lang).layout(Layout::left_to_right(Align::Center)));
-                            ui.set_opacity(t);
-                            let os = ps2::system_preferences().language() as usize;
-                            let label = |i: usize| if i == 0 {
-                                format!("System ({})", ps2::LANGUAGES[os])
-                            } else {
-                                ps2::LANGUAGES[i].to_owned()
-                            };
-                            let selected = (cfg.ps2_language as usize).min(7);
-                            let response = settings_combo(&mut ui, lang, s, "ps2-language", &label(selected), |ui| {
-                                for i in 0..ps2::LANGUAGES.len() {
-                                    if ui.selectable_label(selected == i, RichText::new(label(i)).font(font14.clone())).clicked() {
-                                        cfg.ps2_language = i as u8;
-                                        emu.settings_dirty = true;
-                                        ui.close();
-                                    }
-                                }
-                            });
-                            response.on_hover_text("PS2 system language at next launch. Unsupported system languages use English.");
-                            Rect::from_min_max(ebox.min, Pos2::new(split - 4.0 * s, ebox.max.y))
-                        } else { ebox };
-                        let cache = if ps2_bios { &mut emu.ps2_bios_hint } else { &mut emu.bios_hint };
-                        if cache.as_ref().map_or(true, |(at, _)| at.elapsed() > std::time::Duration::from_millis(1500)) {
-                            let list = if ps2_bios { ps2::bios_choices() } else { psx::bios_choices(cfg) };
-                            *cache = Some((std::time::Instant::now(), list));
-                        }
-                        let choices = &cache.as_ref().unwrap().1;
-                        let current = if ps2_bios {
-                            cfg.emulators.get(ehandler).cloned().unwrap_or_default()
-                        } else {
-                            match psx::resolve_bios(cfg) {
-                                psx::Bios::Builtin => psx::BUILTIN_BIOS.to_string(),
-                                psx::Bios::File(p) => p.to_string_lossy().into_owned(),
-                            }
-                        };
-                        let label = choices
-                            .iter()
-                            .find(|(_, v)| v.eq_ignore_ascii_case(&current))
-                            .map(|(l, _)| l.clone())
-                            .unwrap_or_else(|| if ps2_bios { "Missing BIOS".into() } else { aruanbx::psx::NAME.to_string() });
-                        let mut bui = cui.new_child(UiBuilder::new().max_rect(ebox).layout(Layout::left_to_right(Align::Center)));
-                        bui.set_opacity(t);
-                        settings_combo(&mut bui, ebox, s, &format!("bios-select-{ehandler}"), &format!("BIOS: {label}"), |ui| {
-                            for (l, v) in choices {
-                                if ui
-                                    .selectable_label(v.eq_ignore_ascii_case(&current), RichText::new(l).font(font14.clone()))
-                                    .on_hover_text(v.as_str())
-                                    .clicked()
-                                {
-                                    if v.is_empty() {
-                                        cfg.emulators.remove(ehandler);
-                                    } else {
-                                        cfg.emulators.insert(ehandler.to_string(), v.clone());
-                                    }
-                                    emu.settings_dirty = true;
-                                }
-                            }
-                        });
-                    } else {
-                        painter.with_clip_rect(ebox).text(
-                            Pos2::new(ebox.min.x, ebox.center().y),
-                            Align2::LEFT_CENTER,
-                            if ehandler == ARUANPSP_HANDLER {
-                                "Native PSP emulation with automatic GPU scaling. No firmware required. Commercial game support is experimental."
-                            } else if ehandler == ARUANARCADE_HANDLER {
-                                "Runs supported arcade boards, including Motor Raid through AruanModelX. Use 5 or Select for credits, Up or the bottom face button to accelerate, and Left/Right or the left stick to steer."
-                            } else if ehandler == ARUANNEX_HANDLER && key == N64_SECTION {
-                                "Runs N64 games in-process. As the unpinned default, games it can't run launch through RetroArch."
-                            } else if ehandler == ARUANNEX_HANDLER && key == THREE_DS_SECTION {
-                                "Runs decrypted 3DS games in-process. As the unpinned default, games it can't run launch through RetroArch."
-                            } else if ehandler == ARUANNEX_HANDLER && key == GBA_SECTION {
-                                "Runs GBA games in-process, no BIOS needed. As the unpinned default, games it can't run launch through RetroArch."
-                            } else if ehandler == ARUANNEX_HANDLER && key == SNES_SECTION {
-                                "Runs SNES games in-process. As the unpinned default, coprocessor carts it can't run yet launch through RetroArch."
-                            } else if ehandler == ARUANGEN_HANDLER && key == DC_SECTION {
-                                "Runs Dreamcast GDI / CDI discs and supported Atomiswave / NAOMI cartridge ZIPs in-process. Hardware is detected automatically. Arcade games use the D-pad or left stick. Insert a coin with Select (Backspace or 5 on the keyboard), then press Start. Start, Enter and 1 always send Start to the game. Click the right stick or press P to pause or resume. No BIOS needed. As the unpinned default, discs it can't run launch through Flycast."
-                            } else if ehandler == ARUANGEN_HANDLER && key == SEGA_CD_SECTION {
-                                "Runs Sega CD / Mega-CD games in-process from CHD, CUE or ISO images. No BIOS required. Game compatibility varies."
-                            } else if ehandler == ARUANGEN_HANDLER {
-                                "Runs Mega Drive / Genesis games in-process. As the unpinned default, 32X / SG-1000 games launch through RetroArch."
-                            } else if ehandler == ARUANNEX_HANDLER {
-                                "Runs NES games in-process. As the unpinned default, games it can't run launch through RetroArch."
-                            } else {
-                                "Runs CPS-1/2/3 sets in-process. Use the D-pad or left stick. Insert a coin with Select, then press Start. Start, Enter and 1 always send Start to the game. Click the right stick or press P to pause or resume. As the unpinned default, other sets launch through RetroArch."
-                            },
-                            font14.clone(),
-                            darkgray.gamma_multiply(t),
-                        );
-                    }
-                    // Right-aligned buttons — Set default | Clear |
-                    // Browse (the managed row minus Download).
-                    let btn_font = FontId::proportional(14.0 * s);
-                    let measure = |p: &egui::Painter, text: &str| {
-                        p.layout_no_wrap(text.to_owned(), btn_font.clone(), Color32::WHITE)
-                            .rect
-                            .width()
-                            + 30.0 * s
-                    };
-                    let eby = ry + 68.0 * s;
-                    let mut bx = inner.max.x - m;
-                    if firmware {
-                        let w = measure(&painter, "Browse");
-                        bx -= w;
-                        let (browse, _) = crate::flat_button(
-                            &mut cui,
-                            Pos2::new(bx, eby),
-                            "Browse",
-                            s,
-                            true,
-                            Color32::from_rgb(0x22, 0x22, 0x22),
-                            Color32::WHITE,
-                            t,
-                        );
-                        if browse {
-                            if ps2_bios {
-                                match ps2::browse_bios() {
-                                    Ok(Some(name)) => {
-                                        cfg.emulators.insert(ehandler.into(), name);
-                                        emu.ps2_bios_hint = None;
-                                        emu.settings_dirty = true;
-                                    }
-                                    Ok(None) => {}
-                                    Err(e) => {
-                                        rfd::MessageDialog::new().set_title("AruanPS2 BIOS")
-                                            .set_description(e).set_level(rfd::MessageLevel::Warning).show();
-                                    }
-                                }
-                            } else if let Some(file) = rfd::FileDialog::new()
-                                .set_title("Locate PSX BIOS")
-                                .add_filter("BIOS", &["bin", "rom", "img"])
-                                .pick_file()
-                            {
-                                cfg.emulators.insert(
-                                    ehandler.into(),
-                                    file.to_string_lossy().into_owned(),
-                                );
-                                emu.settings_dirty = true;
-                            }
-                        }
-                        bx -= 12.0 * s;
-                    }
-                    if firmware
-                        && cfg
-                            .emulators
-                            .get(ehandler)
-                            .is_some_and(|p| !p.trim().is_empty())
-                    {
-                        let w = measure(&painter, "Clear");
-                        bx -= w;
-                        let (clr, _) = crate::flat_button(
-                            &mut cui,
-                            Pos2::new(bx, eby),
-                            "Clear",
-                            s,
-                            true,
-                            Color32::from_rgb(0x3A, 0x20, 0x20),
-                            Color32::WHITE,
-                            t,
-                        );
-                        if clr {
-                            cfg.emulators.remove(ehandler);
-                            emu.settings_dirty = true;
-                        }
-                        bx -= 12.0 * s;
-                    }
-                    let gc_storage = ehandler == ARUANGCX_HANDLER;
-                    if firmware || mars_bios || dc_bios || sat_bios || gc_storage {
-                        let label = if gc_storage { "BIOS folder" } else { "Folder" };
-                        let w = measure(&painter, label);
-                        bx -= w;
-                        let (fol, _) = crate::flat_button(
-                            &mut cui,
-                            Pos2::new(bx, eby),
-                            label,
-                            s,
-                            true,
-                            Color32::from_rgb(0x22, 0x22, 0x22),
-                            Color32::WHITE,
-                            t,
-                        );
-                        if fol {
-                            let dir = if gc_storage {
-                                gcn::bios_dir().map_err(|e| {
-                                    emu.notice = Some(format!("Could not create GameCube BIOS folder — {e}"));
-                                }).ok()
-                            } else if ps2_bios {
-                                ps2::bios_dir()
-                            } else if dc_bios {
-                                dc::bios_dir()
-                            } else if sat_bios {
-                                saturn::bios_dir()
-                            } else if mars_bios {
-                                genesis::bios_32x_dir()
-                            } else {
-                                psx::bios_dir()
-                            };
-                            if let Some(dir) = dir {
-                                let manager = if cfg!(windows) { "explorer.exe" }
-                                    else if cfg!(target_os = "macos") { "open" }
-                                    else { "xdg-open" };
-                                // Use the native absolute path for Explorer, including
-                                // handlers whose data directories contain forward slashes.
-                                let opened = std::path::absolute(&dir).and_then(|path| {
-                                    std::fs::create_dir_all(&path)?;
-                                    std::process::Command::new(manager).arg(path).spawn()
-                                });
-                                if let Err(e) = opened {
-                                    emu.notice = Some(format!("Could not open {} ({e})", dir.display()));
-                                }
-                            }
-                        }
-                        bx -= 12.0 * s;
-                    }
-                    // The pinned choice wins; unpinned, the section's
-                    // fallback IS the default — which for PSX is this
-                    // built-in row.
-                    let eff_default = cfg
-                        .default_handlers
-                        .get(key)
-                        .map(String::as_str)
-                        .or_else(|| fallback_handler(key));
-                    if eff_default == Some(ehandler) {
-                        painter.text(
-                            Pos2::new(bx - 8.0 * s, eby + 15.0 * s),
-                            Align2::RIGHT_CENTER,
-                            "Default",
-                            btn_font.clone(),
-                            Color32::from_rgb(0x7C, 0xFF, 0x7C).gamma_multiply(t),
-                        );
-                    } else {
-                        let w = measure(&painter, "Set default");
-                        bx -= w;
-                        let (set_def, _) = crate::flat_button(
-                            &mut cui,
-                            Pos2::new(bx, eby),
-                            "Set default",
-                            s,
-                            true,
-                            Color32::from_rgb(0x1E, 0x4B, 0x7A),
-                            Color32::WHITE,
-                            t,
-                        );
-                        if set_def {
-                            cfg.default_handlers
-                                .insert(key.to_string(), ehandler.to_string());
-                            emu.settings_dirty = true;
-                        }
-                    }
-                    ry += 104.0 * s;
-                }
-                painter.text(
-                    Pos2::new(inner.min.x + m, ry + 2.0 * s),
-                    Align2::LEFT_TOP,
-                    spec.name,
-                    name_font.clone(),
-                    whitesmoke.gamma_multiply(t),
-                );
-                // Installed/version hint next to the name — offset by
-                // the name's real width (a fixed 64px underlaps
-                // "RetroArch" at 18pt) and clipped to the card so a
-                // long path can't run off the right edge.
-                {
-                    let stale = emu.installed_hint.get(spec.handler).map_or(true, |(t, _)| {
-                        t.elapsed() > std::time::Duration::from_millis(1500)
-                    });
-                    if stale {
-                        let exe = (spec.installed_exe)();
-                        emu.installed_hint
-                            .insert(spec.handler.to_string(), (std::time::Instant::now(), exe));
-                    }
-                    if let Some(Some(exe)) = emu.installed_hint.get(spec.handler).map(|(_, p)| p) {
-                        let name_w = painter
-                            .layout_no_wrap(spec.name.to_owned(), name_font.clone(), whitesmoke)
-                            .rect
-                            .width();
-                        let hint_x = inner.min.x + m + name_w + 10.0 * s;
-                        let hint_clip = Rect::from_min_max(
-                            Pos2::new(hint_x, inner.min.y),
-                            Pos2::new(inner.max.x - m, ry + 30.0 * s),
-                        );
-                        painter.with_clip_rect(hint_clip).text(
-                            Pos2::new(hint_x, ry + 7.0 * s),
-                            Align2::LEFT_TOP,
-                            exe.parent()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default(),
-                            FontId::proportional(12.0 * s),
-                            darkgray.gamma_multiply(t * 0.8),
-                        );
-                    }
-                }
-
-                // Path TextBox — Lacrima shows the launcher path; ours
-                // is directly editable too.
-                let box_rect = Rect::from_min_size(
-                    Pos2::new(inner.min.x + m, ry + 32.0 * s),
-                    Vec2::new(inner.width() - m * 2.0, 26.0 * s),
-                );
-                let entry = cfg.emulators.entry(spec.handler.to_string()).or_default();
-                crate::settings_text_box(
-                    &mut cui,
-                    &painter,
-                    box_rect,
-                    entry,
-                    Some(spec.exe_hint),
-                    font14.clone(),
-                    Some(Color32::from_rgb(0x2B, 0x2B, 0x2B).gamma_multiply(0.4)),
-                    Color32::from_gray(105),
-                    t,
-                    s,
-                );
-                if let Some(core_section) = core_section.filter(|_| core_select) {
-                    let combo_rect = Rect::from_min_size(
-                        Pos2::new(inner.min.x + m, ry + 64.0 * s),
-                        Vec2::new(inner.width() - m * 2.0, 26.0 * s),
-                    );
-                    let mut cui2 = cui.new_child(
-                        UiBuilder::new()
-                            .max_rect(combo_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    cui2.set_opacity(t);
-                    if emu.cores_hint.get(key).map_or(true, |(t, _)| {
-                        t.elapsed() > std::time::Duration::from_secs(1)
-                    }) {
+    for k in finished {
+        if let Some(job) = emu.dl.remove(&k) {
+            let res = job
+                .shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .done
+                .clone()
+                .unwrap_or_else(|| Err("download aborted".to_string()));
+            let msg = match res {
+                Ok(result) => {
+                    if let Some(core_section) = job.cores {
+                        // The core pack returns a summary,
+                        // not a path — re-default the
+                        // selection to the first install
+                        // when the stored id is gone.
+                        let cores = libretro::installed_cores(core_section);
                         emu.cores_hint.insert(
-                            key.to_string(),
-                            (
-                                std::time::Instant::now(),
-                                libretro::installed_cores(core_section),
-                            ),
+                            core_section.key().to_string(),
+                            (std::time::Instant::now(), cores.clone()),
                         );
+                        if let Some(first) = cores.first() {
+                            let sel = selected_core(cfg, core_section);
+                            if !cores.iter().any(|c| c.id.eq_ignore_ascii_case(sel)) {
+                                *sel = first.id.clone();
+                            }
+                        }
+                        emu.settings_dirty = true;
+                        result
+                    } else {
+                        cfg.emulators.insert(job.handler.into(), result);
+                        emu.settings_dirty = true;
+                        emu.installed_hint.remove(job.handler);
+                        format!("{} installed", job.name)
                     }
-                    let cores = emu
-                        .cores_hint
-                        .get(key)
-                        .map(|(_, c)| c.clone())
-                        .unwrap_or_default();
-                    if let Some(first) = cores.first() {
-                        let sel = selected_core(cfg, core_section);
-                        if !cores.iter().any(|c| c.id.eq_ignore_ascii_case(sel)) {
-                            *sel = first.id.clone();
+                }
+                Err(e) => e,
+            };
+            emu.dl_msg.insert(k, msg);
+        }
+    }
+}
+
+fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Emulation,
+                    key: &str, inner: Rect, compact: bool, s: f32, t: f32) {
+    let mut cui = ui.new_child(UiBuilder::new().id_salt(("handlers", key)).max_rect(inner));
+    cui.shrink_clip_rect(inner);
+    let painter = cui.painter().clone();
+    let whitesmoke = Color32::from_gray(245);
+    let darkgray = Color32::from_gray(184);
+    let accent = ui.visuals().selection.stroke.color;
+    painter.hline(inner.x_range(), inner.top(), Stroke::new(1., accent.gamma_multiply(0.20 * t)));
+    if let Some(spec) = handler_spec(key) {
+        // Handler row — Lacrima's EmulationHandlerAppItem:
+        // name, launcher path, then the right-aligned
+        // Set-default/Browse/Clear/Download row, with the
+        // download progress block underneath.
+        let m = 12.0 * s;
+        let mut ry = inner.min.y + m;
+        // RetroArch-backed sections (3DS, N64) get a second
+        // row: the core selector beneath the retroarch.exe
+        // path box — listing only THAT section's cores.
+        let core_section = libretro::Section::from_key(key);
+        let core_select = spec.handler == RETROARCH_HANDLER && core_section.is_some();
+        let font14 = FontId::proportional(14.0 * s);
+        let name_font = crate::carousel::oxide::bold(&painter, 19. * s);
+        // The embedded core's row sits above the managed one —
+        // same layout, but the path box holds the core's
+        // firmware image and there's no Download (it ships
+        // inside the app).
+        if let Some((ehandler, ename)) = embedded_handler(key) {
+            painter.text(
+                Pos2::new(inner.min.x + m, ry + 2.0 * s),
+                Align2::LEFT_TOP,
+                ename,
+                name_font.clone(),
+                whitesmoke.gamma_multiply(t),
+            );
+            {
+                let name_w = painter
+                    .layout_no_wrap(ename.to_owned(), name_font.clone(), whitesmoke)
+                    .rect
+                    .width();
+                painter.text(
+                    Pos2::new(inner.min.x + m + name_w + 10.0 * s, ry + 7.0 * s),
+                    Align2::LEFT_TOP,
+                    "Built-in",
+                    font14.clone(),
+                    darkgray.gamma_multiply(t * 0.8),
+                );
+            }
+            let ebox = Rect::from_min_size(
+                Pos2::new(inner.min.x + m, ry + 32.0 * s),
+                Vec2::new(inner.width() - m * 2.0, 26.0 * s),
+            );
+            let ps2_bios = ehandler == ARUANPS2_HANDLER;
+            let firmware = ps2_bios || ehandler == ARUANPSX_HANDLER;
+            // AruanGEN's 32X runs without a BIOS; Sega's boot
+            // ROMs are an optional choice on its row.
+            let mars_bios = ehandler == ARUANGEN_HANDLER && key == SEGA32X_SECTION;
+            // The Dreamcast likewise: the console's BIOS is an
+            // optional choice on the same row.
+            let dc_bios = ehandler == ARUANGEN_HANDLER && key == DC_SECTION;
+            // And the Saturn: its boot ROM is optional too.
+            let sat_bios = ehandler == ARUANGEN_HANDLER && key == SATURN_SECTION;
+            if ehandler == ARUANGCX_HANDLER && key == WII_SECTION {
+                // Wii common key for retail discs: typed as hex or a key
+                // file path (Load key file below). Masked unless it is a path.
+                let status_w = 170.0 * s;
+                let field = Rect::from_min_max(ebox.min, Pos2::new(ebox.max.x - status_w, ebox.max.y));
+                painter.rect_stroke(
+                    field,
+                    egui::CornerRadius::same(4),
+                    egui::Stroke::new(1.0, Color32::from_gray(90).gamma_multiply(t)),
+                    egui::StrokeKind::Outside,
+                );
+                let line_h = font14.size * 1.4;
+                let text_rect = Rect::from_min_max(
+                    Pos2::new(field.min.x + 8.0 * s, field.center().y - line_h * 0.5),
+                    Pos2::new(field.max.x - 8.0 * s, field.center().y + line_h * 0.5),
+                );
+                let masked = !cfg.wii_key.is_empty() && !cfg.wii_key.contains(['\\', '/', ':']);
+                let mut kui = cui.new_child(UiBuilder::new().max_rect(text_rect).layout(Layout::left_to_right(Align::Center)));
+                kui.set_opacity(t);
+                let edit = egui::TextEdit::singleline(&mut cfg.wii_key)
+                    .desired_width(text_rect.width())
+                    .font(font14.clone())
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::ZERO)
+                    .password(masked)
+                    .hint_text(RichText::new("Wii common key (32 hex digits) or key file path").font(font14.clone()));
+                if kui
+                    .add(edit)
+                    .on_hover_text("Needed for retail Wii discs. Type the common key of your own console or pick a key file with Load key file. It stays in the AES settings and is only handed to AruanGCX when a game starts.")
+                    .changed()
+                {
+                    emu.settings_dirty = true;
+                }
+                if emu.wii_key_status.as_ref().is_none_or(|(text, _)| *text != cfg.wii_key) {
+                    emu.wii_key_status = Some((cfg.wii_key.clone(), gcn::wii_key_count(&cfg.wii_key)));
+                }
+                let found = emu.wii_key_status.as_ref().map_or(0, |(_, n)| *n);
+                let (status, color) = match (cfg.wii_key.trim().is_empty(), found) {
+                    (true, _) => ("No key: homebrew only", Color32::LIGHT_GRAY),
+                    (false, 0) => ("No valid key found", Color32::from_rgb(0xE0, 0x90, 0x60)),
+                    (false, 1) => ("Key ready", Color32::from_rgb(0x8C, 0xD0, 0x8C)),
+                    (false, _) => ("Key list ready", Color32::from_rgb(0x8C, 0xD0, 0x8C)),
+                };
+                painter.text(
+                    Pos2::new(ebox.max.x, ebox.center().y),
+                    Align2::RIGHT_CENTER,
+                    status,
+                    font14.clone(),
+                    color.gamma_multiply(t),
+                );
+            } else if ehandler == ARUANGCX_HANDLER {
+                let mut bui = cui.new_child(UiBuilder::new().max_rect(ebox).layout(Layout::left_to_right(Align::Center)));
+                bui.set_opacity(t);
+                use crate::settings::GcnIpl;
+                let current = cfg.gcn_real_bios.then_some(cfg.gcn_ipl_region);
+                let label = current.map_or("Direct boot", GcnIpl::label);
+                settings_combo(&mut bui, ebox, s, "gcn-ipl-select", label, |ui| {
+                    let choices = [None, Some(GcnIpl::Builtin), Some(GcnIpl::Auto)].into_iter()
+                        .chain(gcn::installed_ipls().map(Some));
+                    for choice in choices {
+                        let name = choice.map_or("Direct boot", GcnIpl::label);
+                        if ui.selectable_label(current == choice, RichText::new(name).font(font14.clone())).clicked() {
+                            cfg.gcn_real_bios = choice.is_some();
+                            if let Some(region) = choice { cfg.gcn_ipl_region = region; }
+                            emu.settings_dirty = true;
+                            ui.close();
+                        }
+                    }
+                }).on_hover_text("AES GCX is the built-in startup. Auto uses the installed 2 MiB IPL.bin of the disc region; a missing dump falls back to AES GCX. Startup falls back to direct boot if the firmware cannot run.");
+            } else if mars_bios || dc_bios || sat_bios {
+                // The Dreamcast row shares its box: BIOS on the
+                // left, the system language on the right.
+                let (bbox, lbox) = if dc_bios {
+                    let split = ebox.min.x + ebox.width() * 0.6;
+                    (
+                        Rect::from_min_max(ebox.min, Pos2::new(split - 4.0 * s, ebox.max.y)),
+                        Some(Rect::from_min_max(Pos2::new(split + 4.0 * s, ebox.min.y), ebox.max)),
+                    )
+                } else {
+                    (ebox, None)
+                };
+                let hint = if dc_bios {
+                    &mut emu.dc_bios_hint
+                } else if sat_bios {
+                    &mut emu.sat_bios_hint
+                } else {
+                    &mut emu.mars_bios_hint
+                };
+                if hint.as_ref().map_or(true, |(at, _)| at.elapsed() > std::time::Duration::from_millis(1500)) {
+                    let present = if dc_bios {
+                        dc::bios_dir().is_some_and(|d| dc::bios_present(&d))
+                    } else if sat_bios {
+                        saturn::bios_dir().is_some_and(|d| saturn::bios_present(&d))
+                    } else {
+                        genesis::bios_32x_dir().is_some_and(|d| genesis::bios_32x_present(&d))
+                    };
+                    *hint = Some((std::time::Instant::now(), present));
+                }
+                let present = hint.as_ref().is_some_and(|(_, p)| *p);
+                let label = if dc_bios {
+                    dc::bios_label(cfg.dc_real_bios, present)
+                } else if sat_bios {
+                    saturn::bios_label(cfg.saturn_real_bios, present)
+                } else {
+                    genesis::bios_32x_label(cfg.sega32x_real_bios, present)
+                };
+                let choices = if dc_bios {
+                    dc::bios_choices(present)
+                } else if sat_bios {
+                    saturn::bios_choices(present)
+                } else {
+                    genesis::bios_32x_choices(present)
+                };
+                let mut bui = cui.new_child(UiBuilder::new().max_rect(bbox).layout(Layout::left_to_right(Align::Center)));
+                bui.set_opacity(t);
+                let id = if dc_bios { "dc-bios-select" } else if sat_bios { "sat-bios-select" } else { "32x-bios-select" };
+                settings_combo(&mut bui, bbox, s, id, &format!("BIOS: {label}"), |ui| {
+                    for &(l, real) in &choices {
+                        if ui
+                            .selectable_label(l == label, RichText::new(l).font(font14.clone()))
+                            .clicked()
+                        {
+                            if dc_bios {
+                                cfg.dc_real_bios = real;
+                            } else if sat_bios {
+                                cfg.saturn_real_bios = real;
+                            } else {
+                                cfg.sega32x_real_bios = real;
+                            }
                             emu.settings_dirty = true;
                         }
                     }
-                    let selected = cores
+                }).on_hover_text(if sat_bios {
+                    "Runs Saturn discs (cue / ccd / iso / mds, 7z / zip) in-process, no BIOS needed. Put a 512 KiB boot ROM (saturn_bios.bin, sega_101.bin or mpr-17933.bin) in the bios folder to offer the console's own start-up. As the unpinned default, discs it can't run launch through RetroArch."
+                } else if dc_bios {
+                    "Runs Dreamcast games in-process, no BIOS needed. Put dc_boot.bin (2 MiB) and dc_flash.bin (128 KiB) in the bios folder to offer the console's own BIOS; its settings are kept in a copy of the flash, never in your file. As the unpinned default, games it can't run launch through Flycast."
+                } else {
+                    "Runs 32X games in-process, no BIOS needed. Put 32X_G_BIOS.BIN, 32X_M_BIOS.BIN and 32X_S_BIOS.BIN in the bios folder to offer Sega's boot ROMs. As the unpinned default, games it can't run launch through RetroArch."
+                });
+                if let Some(lbox) = lbox {
+                    let label = dc::language_choices()
                         .iter()
-                        .find(|c| {
-                            c.id.eq_ignore_ascii_case(selected_core(cfg, core_section).as_str())
-                        })
-                        .or_else(|| cores.first());
-                    let combo_text = selected
-                        .map(|c| c.display_name.clone())
-                        .unwrap_or_else(|| "No cores installed".to_string());
-                    if cores.is_empty() {
-                        cui2.disable();
-                    }
-                    settings_combo(&mut cui2, combo_rect, s, &format!("{key}-libretro-core"), &combo_text, |ui| {
-                        for core in &cores {
-                            let active = selected_core(cfg, core_section).eq_ignore_ascii_case(&core.id);
-                            if ui.selectable_label(active, &core.display_name).clicked() && !active {
-                                *selected_core(cfg, core_section) = core.id.clone();
+                        .find(|c| c.0 == cfg.dc_language)
+                        .map_or("Default", |c| c.1);
+                    let mut lui = cui.new_child(UiBuilder::new().max_rect(lbox).layout(Layout::left_to_right(Align::Center)));
+                    lui.set_opacity(t);
+                    settings_combo(&mut lui, lbox, s, "dc-language-select", &format!("Language: {label}"), |ui| {
+                        for (v, l) in dc::language_choices() {
+                            if ui
+                                .selectable_label(v == cfg.dc_language, RichText::new(l).font(font14.clone()))
+                                .clicked()
+                            {
+                                cfg.dc_language = v;
                                 emu.settings_dirty = true;
                             }
                         }
-                    });
+                    }).on_hover_text("The console's system language, what games read at start (applied at the next launch). Default: English with the built-in start-up, the BIOS's own setting with the real BIOS.");
                 }
-
-                // Right-aligned button row — Lacrima's
-                // Set default | Browse | Clear | Download. A job
-                // under a sibling section's key counts too — shared
-                // handlers (RetroArch, Dolphin) install into one
-                // directory, so only one can run at a time.
-                let downloading = emu.dl.values().any(|j| j.handler == spec.handler);
-                let is_default = cfg
-                    .default_handlers
-                    .get(spec.section)
-                    .is_some_and(|h| h == spec.handler);
-                let has_path = cfg
-                    .emulators
-                    .get(spec.handler)
-                    .is_some_and(|p| !p.trim().is_empty());
-                let btn_font = FontId::proportional(14.0 * s);
-                let measure = |p: &egui::Painter, text: &str| {
-                    p.layout_no_wrap(text.to_owned(), btn_font.clone(), Color32::WHITE)
-                        .rect
-                        .width()
-                        + 30.0 * s
-                };
-                // The extra combo row pushes the buttons down on the
-                // 3DS card.
-                let by = ry + if core_select { 96.0 } else { 68.0 } * s;
-                let mut bx = inner.max.x - m;
-
-                // Download (green #1E6B3A) — reads "Update" once a
-                // managed install exists; the worker path is the same
-                // (fetch newest release → overwrite the managed dir).
-                let dl_label =
-                    if emu.installed_hint.get(spec.handler).is_some_and(|(_, p)| p.is_some()) {
-                        "Update"
+            } else if firmware {
+                let ebox = if ps2_bios {
+                    let split = ebox.min.x + ebox.width() * 0.57;
+                    let lang = Rect::from_min_max(Pos2::new(split + 4.0 * s, ebox.min.y), ebox.max);
+                    let mut ui = cui.new_child(UiBuilder::new().max_rect(lang).layout(Layout::left_to_right(Align::Center)));
+                    ui.set_opacity(t);
+                    let os = ps2::system_preferences().language() as usize;
+                    let label = |i: usize| if i == 0 {
+                        format!("System ({})", ps2::LANGUAGES[os])
                     } else {
-                        "Download"
+                        ps2::LANGUAGES[i].to_owned()
                     };
-                let w = measure(&painter, dl_label);
+                    let selected = (cfg.ps2_language as usize).min(7);
+                    let response = settings_combo(&mut ui, lang, s, "ps2-language", &label(selected), |ui| {
+                        for i in 0..ps2::LANGUAGES.len() {
+                            if ui.selectable_label(selected == i, RichText::new(label(i)).font(font14.clone())).clicked() {
+                                cfg.ps2_language = i as u8;
+                                emu.settings_dirty = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                    response.on_hover_text("PS2 system language at next launch. Unsupported system languages use English.");
+                    Rect::from_min_max(ebox.min, Pos2::new(split - 4.0 * s, ebox.max.y))
+                } else { ebox };
+                let cache = if ps2_bios { &mut emu.ps2_bios_hint } else { &mut emu.bios_hint };
+                if cache.as_ref().map_or(true, |(at, _)| at.elapsed() > std::time::Duration::from_millis(1500)) {
+                    let list = if ps2_bios { ps2::bios_choices() } else { psx::bios_choices(cfg) };
+                    *cache = Some((std::time::Instant::now(), list));
+                }
+                let choices = &cache.as_ref().unwrap().1;
+                let current = if ps2_bios {
+                    cfg.emulators.get(ehandler).cloned().unwrap_or_default()
+                } else {
+                    // The cached list already validated the firmware. Avoid reading
+                    // the selected ROM from disk on every UI frame.
+                    cfg.emulators.get(ehandler)
+                        .filter(|s| choices.iter().any(|(_, id)| id.eq_ignore_ascii_case(s.trim())))
+                        .map(|s| s.trim().to_owned())
+                        .unwrap_or_else(|| psx::BUILTIN_BIOS.to_owned())
+                };
+                let label = choices
+                    .iter()
+                    .find(|(_, v)| v.eq_ignore_ascii_case(&current))
+                    .map(|(l, _)| l.clone())
+                    .unwrap_or_else(|| if ps2_bios { "Missing BIOS".into() } else { aruanbx::psx::NAME.to_string() });
+                let mut bui = cui.new_child(UiBuilder::new().max_rect(ebox).layout(Layout::left_to_right(Align::Center)));
+                bui.set_opacity(t);
+                settings_combo(&mut bui, ebox, s, &format!("bios-select-{ehandler}"), &format!("BIOS: {label}"), |ui| {
+                    for (l, v) in choices {
+                        if ui
+                            .selectable_label(v.eq_ignore_ascii_case(&current), RichText::new(l).font(font14.clone()))
+                            .on_hover_text(v.as_str())
+                            .clicked()
+                        {
+                            if v.is_empty() {
+                                cfg.emulators.remove(ehandler);
+                            } else {
+                                cfg.emulators.insert(ehandler.to_string(), v.clone());
+                            }
+                            emu.settings_dirty = true;
+                        }
+                    }
+                });
+            } else {
+                painter.with_clip_rect(ebox).text(
+                    Pos2::new(ebox.min.x, ebox.center().y),
+                    Align2::LEFT_CENTER,
+                    if ehandler == ARUANPSP_HANDLER {
+                        "Native PSP emulation with automatic GPU scaling. No firmware required. Commercial game support is experimental."
+                    } else if ehandler == ARUANARCADE_HANDLER {
+                        "Runs supported arcade boards, including Motor Raid through AruanModelX. Use 5 or Select for credits, Up or the bottom face button to accelerate, and Left/Right or the left stick to steer."
+                    } else if ehandler == ARUANNEX_HANDLER && key == N64_SECTION {
+                        "Runs N64 games in-process. As the unpinned default, games it can't run launch through RetroArch."
+                    } else if ehandler == ARUANNEX_HANDLER && key == THREE_DS_SECTION {
+                        "Runs decrypted 3DS games in-process. As the unpinned default, games it can't run launch through RetroArch."
+                    } else if ehandler == ARUANNEX_HANDLER && key == GBA_SECTION {
+                        "Runs GBA games in-process, no BIOS needed. As the unpinned default, games it can't run launch through RetroArch."
+                    } else if ehandler == ARUANNEX_HANDLER && key == SNES_SECTION {
+                        "Runs SNES games in-process. As the unpinned default, coprocessor carts it can't run yet launch through RetroArch."
+                    } else if ehandler == ARUANGEN_HANDLER && key == DC_SECTION {
+                        "Runs Dreamcast GDI / CDI discs and supported Atomiswave / NAOMI cartridge ZIPs in-process. Hardware is detected automatically. Arcade games use the D-pad or left stick. Insert a coin with Select (Backspace or 5 on the keyboard), then press Start. Start, Enter and 1 always send Start to the game. Click the right stick or press P to pause or resume. No BIOS needed. As the unpinned default, discs it can't run launch through Flycast."
+                    } else if ehandler == ARUANGEN_HANDLER && key == SEGA_CD_SECTION {
+                        "Runs Sega CD / Mega-CD games in-process from CHD, CUE or ISO images. No BIOS required. Game compatibility varies."
+                    } else if ehandler == ARUANGEN_HANDLER {
+                        "Runs Mega Drive / Genesis games in-process. As the unpinned default, 32X / SG-1000 games launch through RetroArch."
+                    } else if ehandler == ARUANNEX_HANDLER {
+                        "Runs NES games in-process. As the unpinned default, games it can't run launch through RetroArch."
+                    } else {
+                        "Runs CPS-1/2/3 sets in-process. Use the D-pad or left stick. Insert a coin with Select, then press Start. Start, Enter and 1 always send Start to the game. Click the right stick or press P to pause or resume. As the unpinned default, other sets launch through RetroArch."
+                    },
+                    font14.clone(),
+                    darkgray.gamma_multiply(t),
+                );
+            }
+            // Right-aligned buttons — Set default | Clear |
+            // Browse (the managed row minus Download).
+            let btn_font = FontId::proportional(14.0 * s);
+            let measure = |p: &egui::Painter, text: &str| {
+                p.layout_no_wrap(text.to_owned(), btn_font.clone(), Color32::WHITE)
+                    .rect
+                    .width()
+                    + 30.0 * s
+            };
+            let eby = ry + 68.0 * s;
+            let mut bx = inner.max.x - m;
+            if firmware {
+                let w = measure(&painter, "Browse");
                 bx -= w;
-                let (dl_clicked, _) = crate::flat_button(
+                let (browse, _) = crate::flat_button(
                     &mut cui,
-                    Pos2::new(bx, by),
-                    dl_label,
+                    Pos2::new(bx, eby),
+                    "Browse",
                     s,
-                    !downloading,
-                    Color32::from_rgb(0x1E, 0x6B, 0x3A),
+                    true,
+                    Color32::from_rgb(0x22, 0x22, 0x22),
                     Color32::WHITE,
                     t,
                 );
-                if dl_clicked {
-                    emu.dl.insert(
-                        key.to_string(),
-                        DlJob {
-                            handler: spec.handler,
-                            name: spec.name,
-                            cores: None,
-                            shared: (spec.download)(),
-                        },
-                    );
-                    emu.dl_msg.remove(key);
+                if browse {
+                    if ps2_bios {
+                        match ps2::browse_bios() {
+                            Ok(Some(name)) => {
+                                cfg.emulators.insert(ehandler.into(), name);
+                                emu.ps2_bios_hint = None;
+                                emu.settings_dirty = true;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                rfd::MessageDialog::new().set_title("AruanPS2 BIOS")
+                                    .set_description(e).set_level(rfd::MessageLevel::Warning).show();
+                            }
+                        }
+                    } else if let Some(file) = rfd::FileDialog::new()
+                        .set_title("Locate PSX BIOS")
+                        .add_filter("BIOS", &["bin", "rom", "img"])
+                        .pick_file()
+                    {
+                        if psx::valid_bios(&file) {
+                            cfg.emulators.insert(ehandler.into(), file.to_string_lossy().into_owned());
+                            emu.bios_hint = None;
+                            emu.settings_dirty = true;
+                        } else {
+                            emu.notice = Some("Choose a valid 512 KiB PlayStation BIOS.".into());
+                        }
+                    }
                 }
                 bx -= 12.0 * s;
-
-                // RetroArch-backed sections: the Libretro core
-                // packages download separately from the frontend —
-                // and only the cores matching THIS section's filter.
-                if let Some(core_section) = core_section.filter(|_| core_select) {
-                    let w = measure(&painter, "Download all cores");
-                    bx -= w;
-                    let (cores_clicked, _) = crate::flat_button(
-                        &mut cui,
-                        Pos2::new(bx, by),
-                        "Download all cores",
-                        s,
-                        !downloading,
-                        Color32::from_rgb(0x1E, 0x6B, 0x3A),
-                        Color32::WHITE,
-                        t,
-                    );
-                    if cores_clicked {
-                        emu.dl.insert(
-                            key.to_string(),
-                            DlJob {
-                                handler: spec.handler,
-                                name: spec.name,
-                                cores: Some(core_section),
-                                shared: libretro::download_cores(core_section),
-                            },
-                        );
-                        emu.dl_msg.remove(key);
-                    }
-                    bx -= 12.0 * s;
+            }
+            if firmware
+                && cfg
+                    .emulators
+                    .get(ehandler)
+                    .is_some_and(|p| !p.trim().is_empty())
+            {
+                let w = measure(&painter, "Clear");
+                bx -= w;
+                let (clr, _) = crate::flat_button(
+                    &mut cui,
+                    Pos2::new(bx, eby),
+                    "Clear",
+                    s,
+                    true,
+                    Color32::from_rgb(0x3A, 0x20, 0x20),
+                    Color32::WHITE,
+                    t,
+                );
+                if clr {
+                    cfg.emulators.remove(ehandler);
+                    emu.settings_dirty = true;
                 }
-
-                // Clear (dark red #3A2020 — Lacrima shows it only when
-                // a path is set).
-                if has_path {
+                bx -= 12.0 * s;
+            }
+            if ehandler == ARUANGCX_HANDLER && key == WII_SECTION {
+                if !cfg.wii_key.trim().is_empty() {
                     let w = measure(&painter, "Clear");
                     bx -= w;
                     let (clr, _) = crate::flat_button(
                         &mut cui,
-                        Pos2::new(bx, by),
+                        Pos2::new(bx, eby),
                         "Clear",
                         s,
                         true,
@@ -8685,357 +8670,489 @@ pub fn settings_tab(
                         t,
                     );
                     if clr {
-                        cfg.emulators.remove(spec.handler);
+                        cfg.wii_key.clear();
                         emu.settings_dirty = true;
                     }
                     bx -= 12.0 * s;
                 }
-
-                // Browse.
+                let w = measure(&painter, "Load key file");
+                bx -= w;
+                let (load, _) = crate::flat_button(
+                    &mut cui,
+                    Pos2::new(bx, eby),
+                    "Load key file",
+                    s,
+                    true,
+                    Color32::from_rgb(0x22, 0x22, 0x22),
+                    Color32::WHITE,
+                    t,
+                );
+                if load
+                    && let Some(file) = rfd::FileDialog::new()
+                        .set_title("Wii common key file")
+                        .add_filter("Key files", &["txt", "bin", "key"])
+                        .add_filter("All files", &["*"])
+                        .pick_file()
                 {
-                    let w = measure(&painter, "Browse");
-                    bx -= w;
-                    let (browse, _) = crate::flat_button(
-                        &mut cui,
-                        Pos2::new(bx, by),
-                        "Browse",
-                        s,
-                        true,
-                        Color32::from_rgb(0x22, 0x22, 0x22),
-                        Color32::WHITE,
-                        t,
-                    );
-                    if browse {
-                        if let Some(file) = rfd::FileDialog::new()
-                            .set_title(spec.dialog_title)
-                            .add_filter(spec.name, &["exe"])
-                            .pick_file()
-                        {
-                            cfg.emulators
-                                .insert(spec.handler.into(), file.to_string_lossy().into_owned());
-                            emu.settings_dirty = true;
+                    cfg.wii_key = file.to_string_lossy().into_owned();
+                    emu.settings_dirty = true;
+                }
+                bx -= 12.0 * s;
+            }
+            let gc_storage = ehandler == ARUANGCX_HANDLER && key == GCN_SECTION;
+            if firmware || mars_bios || dc_bios || sat_bios || gc_storage {
+                let label = if gc_storage { "BIOS folder" } else { "Folder" };
+                let w = measure(&painter, label);
+                bx -= w;
+                let (fol, _) = crate::flat_button(
+                    &mut cui,
+                    Pos2::new(bx, eby),
+                    label,
+                    s,
+                    true,
+                    Color32::from_rgb(0x22, 0x22, 0x22),
+                    Color32::WHITE,
+                    t,
+                );
+                if fol {
+                    let dir = if gc_storage {
+                        gcn::bios_dir().map_err(|e| {
+                            emu.notice = Some(format!("Could not create GameCube BIOS folder — {e}"));
+                        }).ok()
+                    } else if ps2_bios {
+                        ps2::bios_dir()
+                    } else if dc_bios {
+                        dc::bios_dir()
+                    } else if sat_bios {
+                        saturn::bios_dir()
+                    } else if mars_bios {
+                        genesis::bios_32x_dir()
+                    } else {
+                        psx::bios_dir()
+                    };
+                    if let Some(dir) = dir {
+                        let manager = if cfg!(windows) { "explorer.exe" }
+                            else if cfg!(target_os = "macos") { "open" }
+                            else { "xdg-open" };
+                        // Use the native absolute path for Explorer, including
+                        // handlers whose data directories contain forward slashes.
+                        let opened = std::path::absolute(&dir).and_then(|path| {
+                            std::fs::create_dir_all(&path)?;
+                            std::process::Command::new(manager).arg(path).spawn()
+                        });
+                        if let Err(e) = opened {
+                            emu.notice = Some(format!("Could not open {} ({e})", dir.display()));
                         }
                     }
-                    bx -= 12.0 * s;
                 }
-
-                // Set default (blue #1E4B7A) / Default chip (#7CFF7C).
-                if is_default {
-                    painter.text(
-                        Pos2::new(bx - 8.0 * s, by + 15.0 * s),
-                        Align2::RIGHT_CENTER,
-                        "Default",
-                        btn_font.clone(),
-                        Color32::from_rgb(0x7C, 0xFF, 0x7C).gamma_multiply(t),
-                    );
-                } else {
-                    let w = measure(&painter, "Set default");
-                    bx -= w;
-                    let (set_def, _) = crate::flat_button(
-                        &mut cui,
-                        Pos2::new(bx, by),
-                        "Set default",
-                        s,
-                        true,
-                        Color32::from_rgb(0x1E, 0x4B, 0x7A),
-                        Color32::WHITE,
-                        t,
-                    );
-                    if set_def {
-                        cfg.default_handlers
-                            .insert(spec.section.into(), spec.handler.into());
-                        emu.settings_dirty = true;
-                    }
-                }
-
-                // Progress block (Lacrima's IsDownloading row) + the
-                // last result line. Finished jobs are released by
-                // whichever card renders first — the result is keyed
-                // to the owner so the right card shows the message
-                // and refreshes the right core list.
-                let py = by + 38.0 * s;
-                let finished: Vec<String> = emu
-                    .dl
-                    .iter()
-                    .filter(|(_, job)| {
-                        job.shared
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .done
-                            .is_some()
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for k in finished {
-                    if let Some(job) = emu.dl.remove(&k) {
-                        let res = job
-                            .shared
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .done
-                            .clone()
-                            .unwrap_or_else(|| Err("download aborted".to_string()));
-                        let msg = match res {
-                            Ok(result) => {
-                                if let Some(core_section) = job.cores {
-                                    // The core pack returns a summary,
-                                    // not a path — re-default the
-                                    // selection to the first install
-                                    // when the stored id is gone.
-                                    let cores = libretro::installed_cores(core_section);
-                                    emu.cores_hint.insert(
-                                        core_section.key().to_string(),
-                                        (std::time::Instant::now(), cores.clone()),
-                                    );
-                                    if let Some(first) = cores.first() {
-                                        let sel = selected_core(cfg, core_section);
-                                        if !cores.iter().any(|c| c.id.eq_ignore_ascii_case(sel)) {
-                                            *sel = first.id.clone();
-                                        }
-                                    }
-                                    emu.settings_dirty = true;
-                                    result
-                                } else {
-                                    cfg.emulators.insert(job.handler.into(), result);
-                                    emu.settings_dirty = true;
-                                    emu.installed_hint.remove(job.handler);
-                                    format!("{} installed", job.name)
-                                }
-                            }
-                            Err(e) => e,
-                        };
-                        emu.dl_msg.insert(k, msg);
-                    }
-                }
-                let mut status_line = emu.dl_msg.get(key).cloned();
-                if let Some(job) = emu.dl.get(key) {
-                    let (stage, frac) = {
-                        let p = job.shared.lock().unwrap_or_else(|e| e.into_inner());
-                        (p.stage.clone(), p.frac)
-                    };
-                    // Keep repainting while the download runs —
-                    // egui is reactive, so without this the bar
-                    // only moves on input events.
-                    ui.ctx().request_repaint();
-                    let track = Rect::from_min_size(
-                        Pos2::new(inner.min.x + m, py),
-                        Vec2::new(inner.width() - m * 2.0, 6.0 * s),
-                    );
-                    painter.rect_filled(
-                        track,
-                        CornerRadius::same(3),
-                        Color32::from_gray(50).gamma_multiply(t),
-                    );
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            track.min,
-                            Vec2::new(track.width() * frac, track.height()),
-                        ),
-                        CornerRadius::same(3),
-                        Color32::from_rgb(0x1E, 0x6B, 0x3A).gamma_multiply(t),
-                    );
-                    status_line = Some(stage);
-                }
-                // Status + hint share the card's inner width — clip
-                // both so a long download summary can't spill past
-                // the right edge and over the next card.
-                let foot_clip = Rect::from_min_max(
-                    Pos2::new(inner.min.x + m, inner.min.y),
-                    Pos2::new(inner.max.x - m, inner.max.y),
-                );
-                let foot_painter = painter.with_clip_rect(foot_clip);
-                if let Some(msg) = status_line {
-                    // Fixed slot above the hint — ~14px of clear
-                    // margin between the status and the hint text.
-                    foot_painter.text(
-                        Pos2::new(inner.min.x + m, inner.max.y - 36.0 * s),
-                        Align2::LEFT_BOTTOM,
-                        msg,
-                        FontId::proportional(13.0 * s),
-                        Color32::from_gray(0xCC).gamma_multiply(t),
-                    );
-                }
-                // Launch hint — where games come from.
-                foot_painter.text(
-                    Pos2::new(inner.min.x + 12.0 * s, inner.max.y - 10.0 * s),
-                    Align2::LEFT_BOTTOM,
-                    "Add games in the Emulation view (right-click → Add Roms), then double-click a card to play.",
-                    FontId::proportional(13.0 * s),
-                    darkgray.gamma_multiply(t),
+                bx -= 12.0 * s;
+            }
+            // The pinned choice wins; unpinned, the section's
+            // fallback IS the default — which for PSX is this
+            // built-in row.
+            let eff_default = cfg
+                .default_handlers
+                .get(key)
+                .map(String::as_str)
+                .or_else(|| fallback_handler(key));
+            if eff_default == Some(ehandler) {
+                painter.text(
+                    Pos2::new(bx - 8.0 * s, eby + 15.0 * s),
+                    Align2::RIGHT_CENTER,
+                    "Default",
+                    btn_font.clone(),
+                    accent.gamma_multiply(t),
                 );
             } else {
-                painter.text(
-                    inner.center(),
-                    Align2::CENTER_CENTER,
-                    if key == DOS_SECTION { "AruanBox · Built in · DOS ZIP, COM and EXE (experimental)" } else { "No emulator handlers configured for this section yet" },
-                    FontId::proportional(16.0 * s),
-                    darkgray.gamma_multiply(t),
+                let w = measure(&painter, "Set default");
+                bx -= w;
+                let (set_def, _) = crate::flat_button(
+                    &mut cui,
+                    Pos2::new(bx, eby),
+                    "Set default",
+                    s,
+                    true,
+                    Color32::from_rgb(0x1E, 0x4B, 0x7A),
+                    Color32::WHITE,
+                    t,
+                );
+                if set_def {
+                    cfg.default_handlers
+                        .insert(key.to_string(), ehandler.to_string());
+                    emu.settings_dirty = true;
+                }
+            }
+            ry += 114. * s;
+            painter.hline(inner.x_range(), ry - 2. * s, Stroke::new(1., accent.gamma_multiply(0.20 * t)));
+            ry += 8. * s;
+        }
+        painter.text(
+            Pos2::new(inner.min.x + m, ry + 2.0 * s),
+            Align2::LEFT_TOP,
+            spec.name,
+            name_font.clone(),
+            whitesmoke.gamma_multiply(t),
+        );
+        // Installed/version hint next to the name — offset by
+        // the name's real width (a fixed 64px underlaps
+        // "RetroArch" at 18pt) and clipped to the card so a
+        // long path can't run off the right edge.
+        {
+            let stale = emu.installed_hint.get(spec.handler).map_or(true, |(t, _)| {
+                t.elapsed() > std::time::Duration::from_millis(1500)
+            });
+            if stale {
+                let exe = (spec.installed_exe)();
+                emu.installed_hint
+                    .insert(spec.handler.to_string(), (std::time::Instant::now(), exe));
+            }
+            if let Some(Some(exe)) = emu.installed_hint.get(spec.handler).map(|(_, p)| p) {
+                let name_w = painter
+                    .layout_no_wrap(spec.name.to_owned(), name_font.clone(), whitesmoke)
+                    .rect
+                    .width();
+                let hint_x = inner.min.x + m + name_w + 10.0 * s;
+                let hint_clip = Rect::from_min_max(
+                    Pos2::new(hint_x, inner.min.y),
+                    Pos2::new(inner.max.x - m, ry + 30.0 * s),
+                );
+                painter.with_clip_rect(hint_clip).text(
+                    Pos2::new(hint_x, ry + 7.0 * s),
+                    Align2::LEFT_TOP,
+                    exe.parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    FontId::proportional(12.0 * s),
+                    darkgray.gamma_multiply(t * 0.8),
                 );
             }
         }
-        y += card.height() + 12.0 * s;
-    }
 
-    // Scroll bookkeeping: clamp against the real content height and
-    // show the thin scrollbar thumb when it overflows.
-    let content_h = (y + scroll) - (panel.min.y + 95.0 * s);
-    let max_scroll = (content_h - body.height()).max(0.0);
-    scroll = scroll.min(max_scroll);
-    ui.ctx().data_mut(|d| d.insert_persisted(scroll_id, scroll));
-    if max_scroll > 1.0 {
-        let thumb_h = (body.height() * (body.height() / content_h)).max(24.0);
-        let thumb_y = body.min.y + (body.height() - thumb_h) * (scroll / max_scroll);
-        let thumb = Rect::from_min_size(
-            Pos2::new(body.max.x - 5.0, thumb_y),
-            Vec2::new(3.0, thumb_h),
+        // Path TextBox — Lacrima shows the launcher path; ours
+        // is directly editable too.
+        let box_rect = Rect::from_min_size(
+            Pos2::new(inner.min.x + m, ry + 32.0 * s),
+            Vec2::new(inner.width() - m * 2.0, 26.0 * s),
         );
-        ui.painter().rect_filled(
-            thumb,
-            CornerRadius::same(2),
-            Color32::from_white_alpha(70).gamma_multiply(t),
+        let entry = cfg.emulators.entry(spec.handler.to_string()).or_default();
+        crate::settings_text_box(
+            &mut cui,
+            &painter,
+            box_rect,
+            entry,
+            Some(spec.exe_hint),
+            font14.clone(),
+            Some(Color32::from_rgb(0x2B, 0x2B, 0x2B).gamma_multiply(0.4)),
+            Color32::from_gray(105),
+            t,
+            s,
         );
-    }
-}
-
-/// Lacrima's RenderOptionsOverlay — a right-side panel covering the
-/// item area only (the band and section strip stay visible). Only
-/// the first ("Rendering") tab is implemented; every control writes
-/// the live RenderOpts, which the caller writes through to its
-/// `cfg.render` slot per change — Lacrima's SectionSettings
-/// AutoSave. Shared by the Emulation and Re/Decomp views; returns
-/// true when the opts changed (the caller owns the dirty flag).
-pub(crate) fn render_panel(
-    ui: &mut egui::Ui,
-    open: &mut bool,
-    render: &mut settings::RenderOpts,
-    live: bool,
-    cap_shader: Option<&cap_shader::CaptureShader>,
-    rows: PanelRows,
-    area: Rect,
-    alpha: f32,
-    interactive: bool,
-    s: f32,
-) -> bool {
-    // The panel only exists while a capture runs — a session ending
-    // slides it closed instead of leaving a floating settings slab.
-    if !live {
-        *open = false;
-    }
-    // Same slide as the global settings overlay — 0.3s wall-clock
-    // animate_bool + ease_out_cubic; the panel just slides out and
-    // back over the content.
-    let slide =
-        ui.ctx()
-            .animate_bool_with_time(ui.scope_id().with("render-panel-slide"), *open, 0.3);
-    let t = crate::ease_out_cubic(slide);
-    if t <= 0.001 {
-        return false;
-    }
-    if !area.is_positive() {
-        return false;
-    }
-    let ps = s.clamp(0.56, 0.82);
-    let w = (area.width() * 0.30).max(230.0).min(area.width());
-    let panel = Rect::from_min_max(Pos2::new(area.max.x - w * t, area.min.y), area.max);
-    // Translate the wash with the contents so its shape stays fixed during the slide.
-    let surface = Rect::from_min_size(panel.min, Vec2::new(w, panel.height()));
-    let mut painter = ui.painter().with_clip_rect(panel);
-    painter.multiply_opacity(alpha);
-    let song = crate::song_tint(ui.ctx());
-    let accent = crate::settings_accent(song);
-    crate::settings_backdrop(&painter, surface, s, song, accent);
-    let header = Rect::from_min_size(surface.min, Vec2::new(w, 60. * ps));
-    painter.rect_filled(header, 0., Color32::from_black_alpha(56));
-    painter.hline(header.x_range(), header.bottom(), Stroke::new(1., accent.gamma_multiply(0.21)));
-    // Clicking the exposed content left of the panel closes it —
-    // the panel itself swallows clicks (settings overlay pattern).
-    let outside = Rect::from_min_max(area.min, Pos2::new(panel.min.x, area.max.y));
-    if ui
-        .interact(outside, ui.scope_id().with("render-scrim"), Sense::click())
-        .clicked()
-    {
-        *open = false;
-    }
-    let _ = ui.interact(panel, ui.scope_id().with("render-panel"), Sense::click());
-
-    // Contents live in a FIXED-WIDTH rect anchored at panel.min
-    // and extending past the screen edge (settings-overlay style:
-    // contents are laid out once at full width and translate with
-    // the panel). If `inner` were derived from the visible `panel`
-    // sliver, its width would grow during the slide and egui would
-    // reflow the rows every frame — the "area shrinking" look.
-    let inner = Rect::from_min_max(
-        panel.min + Vec2::new(28.0 * ps, 18.0 * ps),
-        Pos2::new(panel.min.x + w - 28.0 * ps, area.max.y - 18.0 * ps),
-    );
-    let mut pui = ui.new_child(
-        UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::top_down(Align::Min)),
-    );
-    pui.set_clip_rect(inner.intersect(area));
-    pui.multiply_opacity(alpha);
-    pui.visuals_mut().selection.stroke.color = accent;
-    mapping::settings_controls(&mut pui, 8. * ps);
-    if !(interactive && slide > 0.999) {
-        pui.disable();
-    }
-
-    let before = render.clone();
-    settings_header(&mut pui, "Capture Settings", ps, open);
-    pui.add_space(26.0 * ps);
-
-    // Rows — scrollable if the item area is shorter than the list.
-    egui::ScrollArea::vertical()
-        .auto_shrink([false; 2])
-        .show(&mut pui, |pui| {
-            render_panel_rows(pui, render, cap_shader, rows, ps);
-        });
-
-    *render != before
-}
-
-fn settings_header(pui: &mut egui::Ui, title: &str, ps: f32, open: &mut bool) {
-    let accent = pui.visuals().selection.stroke.color;
-    let inner = pui.max_rect();
-    let mut close = false;
-    pui.horizontal(|ui| {
-        let (icon, _) = ui.allocate_exact_size(Vec2::splat(25. * ps), Sense::hover());
-        transport::sliders_with_stroke(ui.painter(), icon, Stroke::new(1.7 * ps, accent));
-        let title_size = (20. * ps).min((inner.width() - 51. * ps - 20.) / 8.8).max(9.);
-        ui.label(RichText::new(title)
-            .font(carousel::oxide::bold(ui.painter(), title_size))
-            .color(Color32::WHITE));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (xr, resp) = ui.allocate_exact_size(Vec2::splat(26.0 * ps), Sense::click());
-            if resp.clicked() {
-                close = true;
-            }
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            let c = xr.center();
-            let k = 5.5 * ps;
-            let stroke = Stroke::new(
-                1.8 * ps,
-                if resp.hovered() { Color32::WHITE } else { accent },
+        if let Some(core_section) = core_section.filter(|_| core_select) {
+            let combo_rect = Rect::from_min_size(
+                Pos2::new(inner.min.x + m, ry + 64.0 * s),
+                Vec2::new(inner.width() - m * 2.0, 26.0 * s),
             );
-            ui.painter()
-                .line_segment([c + Vec2::new(-k, -k), c + Vec2::new(k, k)], stroke);
-            ui.painter()
-                .line_segment([c + Vec2::new(k, -k), c + Vec2::new(-k, k)], stroke);
-        });
-    });
-    if close {
-        *open = false;
+            let mut cui2 = cui.new_child(
+                UiBuilder::new()
+                    .max_rect(combo_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            cui2.set_opacity(t);
+            if emu.cores_hint.get(key).map_or(true, |(t, _)| {
+                t.elapsed() > std::time::Duration::from_secs(1)
+            }) {
+                emu.cores_hint.insert(
+                    key.to_string(),
+                    (
+                        std::time::Instant::now(),
+                        libretro::installed_cores(core_section),
+                    ),
+                );
+            }
+            let cores = emu
+                .cores_hint
+                .get(key)
+                .map(|(_, c)| c.clone())
+                .unwrap_or_default();
+            if let Some(first) = cores.first() {
+                let sel = selected_core(cfg, core_section);
+                if !cores.iter().any(|c| c.id.eq_ignore_ascii_case(sel)) {
+                    *sel = first.id.clone();
+                    emu.settings_dirty = true;
+                }
+            }
+            let selected = cores
+                .iter()
+                .find(|c| {
+                    c.id.eq_ignore_ascii_case(selected_core(cfg, core_section).as_str())
+                })
+                .or_else(|| cores.first());
+            let combo_text = selected
+                .map(|c| c.display_name.clone())
+                .unwrap_or_else(|| "No cores installed".to_string());
+            if cores.is_empty() {
+                cui2.disable();
+            }
+            settings_combo(&mut cui2, combo_rect, s, &format!("{key}-libretro-core"), &combo_text, |ui| {
+                for core in &cores {
+                    let active = selected_core(cfg, core_section).eq_ignore_ascii_case(&core.id);
+                    if ui.selectable_label(active, &core.display_name).clicked() && !active {
+                        *selected_core(cfg, core_section) = core.id.clone();
+                        emu.settings_dirty = true;
+                    }
+                }
+            });
+        }
+
+        // Right-aligned button row — Lacrima's
+        // Set default | Browse | Clear | Download. A job
+        // under a sibling section's key counts too — shared
+        // handlers (RetroArch, Dolphin) install into one
+        // directory, so only one can run at a time.
+        let downloading = emu.dl.values().any(|j| j.handler == spec.handler);
+        let is_default = cfg.default_handlers.get(spec.section).map(String::as_str)
+            .or_else(|| fallback_handler(key)) == Some(spec.handler);
+        let has_path = cfg
+            .emulators
+            .get(spec.handler)
+            .is_some_and(|p| !p.trim().is_empty());
+        let btn_font = FontId::proportional(14.0 * s);
+        let measure = |p: &egui::Painter, text: &str| {
+            p.layout_no_wrap(text.to_owned(), btn_font.clone(), Color32::WHITE)
+                .rect
+                .width()
+                + 30.0 * s
+        };
+        // The extra combo row pushes the buttons down on the
+        // 3DS card.
+        let by = ry + if core_select { 96.0 } else { 68.0 } * s;
+        let mut bx = inner.max.x - m;
+
+        // Download (green #1E6B3A) — reads "Update" once a
+        // managed install exists; the worker path is the same
+        // (fetch newest release → overwrite the managed dir).
+        let dl_label =
+            if emu.installed_hint.get(spec.handler).is_some_and(|(_, p)| p.is_some()) {
+                "Update"
+            } else {
+                "Download"
+            };
+        let w = measure(&painter, dl_label);
+        bx -= w;
+        let (dl_clicked, _) = crate::flat_button(
+            &mut cui,
+            Pos2::new(bx, by),
+            dl_label,
+            s,
+            !downloading,
+            Color32::from_rgb(0x1E, 0x6B, 0x3A),
+            Color32::WHITE,
+            t,
+        );
+        if dl_clicked {
+            emu.dl.insert(
+                key.to_string(),
+                DlJob {
+                    handler: spec.handler,
+                    name: spec.name,
+                    cores: None,
+                    shared: (spec.download)(),
+                },
+            );
+            emu.dl_msg.remove(key);
+        }
+        bx -= 12.0 * s;
+
+        // RetroArch-backed sections: the Libretro core
+        // packages download separately from the frontend —
+        // and only the cores matching THIS section's filter.
+        if let Some(core_section) = core_section.filter(|_| core_select) {
+            let w = measure(&painter, "Download all cores");
+            bx -= w;
+            let (cores_clicked, _) = crate::flat_button(
+                &mut cui,
+                Pos2::new(bx, by),
+                "Download all cores",
+                s,
+                !downloading,
+                Color32::from_rgb(0x1E, 0x6B, 0x3A),
+                Color32::WHITE,
+                t,
+            );
+            if cores_clicked {
+                emu.dl.insert(
+                    key.to_string(),
+                    DlJob {
+                        handler: spec.handler,
+                        name: spec.name,
+                        cores: Some(core_section),
+                        shared: libretro::download_cores(core_section),
+                    },
+                );
+                emu.dl_msg.remove(key);
+            }
+            bx -= 12.0 * s;
+        }
+
+        // Keep the file actions and default selection together on short rows.
+        let by = if compact {
+            bx = inner.right() - m;
+            by + 40. * s
+        } else { by };
+        // Clear (dark red #3A2020 — Lacrima shows it only when
+        // a path is set).
+        if has_path {
+            let w = measure(&painter, "Clear");
+            bx -= w;
+            let (clr, _) = crate::flat_button(
+                &mut cui,
+                Pos2::new(bx, by),
+                "Clear",
+                s,
+                true,
+                Color32::from_rgb(0x3A, 0x20, 0x20),
+                Color32::WHITE,
+                t,
+            );
+            if clr {
+                cfg.emulators.remove(spec.handler);
+                emu.settings_dirty = true;
+            }
+            bx -= 12.0 * s;
+        }
+
+        // Browse.
+        {
+            let w = measure(&painter, "Browse");
+            bx -= w;
+            let (browse, _) = crate::flat_button(
+                &mut cui,
+                Pos2::new(bx, by),
+                "Browse",
+                s,
+                true,
+                Color32::from_rgb(0x22, 0x22, 0x22),
+                Color32::WHITE,
+                t,
+            );
+            if browse {
+                if let Some(file) = rfd::FileDialog::new()
+                    .set_title(spec.dialog_title)
+                    .add_filter(spec.name, &["exe"])
+                    .pick_file()
+                {
+                    cfg.emulators
+                        .insert(spec.handler.into(), file.to_string_lossy().into_owned());
+                    emu.settings_dirty = true;
+                }
+            }
+            bx -= 12.0 * s;
+        }
+
+        // Set default (blue #1E4B7A) / Default chip (#7CFF7C).
+        if is_default {
+            painter.text(
+                Pos2::new(bx - 8.0 * s, by + 15.0 * s),
+                Align2::RIGHT_CENTER,
+                "Default",
+                btn_font.clone(),
+                accent.gamma_multiply(t),
+            );
+        } else {
+            let w = measure(&painter, "Set default");
+            bx -= w;
+            let (set_def, _) = crate::flat_button(
+                &mut cui,
+                Pos2::new(bx, by),
+                "Set default",
+                s,
+                true,
+                Color32::from_rgb(0x1E, 0x4B, 0x7A),
+                Color32::WHITE,
+                t,
+            );
+            if set_def {
+                cfg.default_handlers
+                    .insert(spec.section.into(), spec.handler.into());
+                emu.settings_dirty = true;
+            }
+        }
+
+        let py = by + 38. * s;
+        let mut status_line = emu.dl_msg.get(key).cloned();
+        if let Some(job) = emu.dl.get(key) {
+            let (stage, frac) = {
+                let p = job.shared.lock().unwrap_or_else(|e| e.into_inner());
+                (p.stage.clone(), p.frac)
+            };
+            // Keep repainting while the download runs —
+            // egui is reactive, so without this the bar
+            // only moves on input events.
+            ui.ctx().request_repaint();
+            let track = Rect::from_min_size(
+                Pos2::new(inner.min.x + m, py),
+                Vec2::new(inner.width() - m * 2.0, 6.0 * s),
+            );
+            painter.rect_filled(
+                track,
+                CornerRadius::same(3),
+                Color32::from_gray(50).gamma_multiply(t),
+            );
+            painter.rect_filled(
+                Rect::from_min_size(
+                    track.min,
+                    Vec2::new(track.width() * frac, track.height()),
+                ),
+                CornerRadius::same(3),
+                Color32::from_rgb(0x1E, 0x6B, 0x3A).gamma_multiply(t),
+            );
+            status_line = Some(stage);
+        }
+        // Status + hint share the card's inner width — clip
+        // both so a long download summary can't spill past
+        // the right edge and over the next card.
+        let foot_clip = Rect::from_min_max(
+            Pos2::new(inner.min.x + m, inner.min.y),
+            Pos2::new(inner.max.x - m, inner.max.y),
+        );
+        let foot_painter = painter.with_clip_rect(foot_clip);
+        if let Some(msg) = status_line {
+            // Fixed slot above the hint — ~14px of clear
+            // margin between the status and the hint text.
+            foot_painter.text(
+                Pos2::new(inner.min.x + m, inner.max.y - 36.0 * s),
+                Align2::LEFT_BOTTOM,
+                msg,
+                FontId::proportional(13.0 * s),
+                Color32::from_gray(0xCC).gamma_multiply(t),
+            );
+        }
+        // Launch hint — where games come from.
+        foot_painter.text(
+            Pos2::new(inner.min.x + 12.0 * s, inner.max.y - 10.0 * s),
+            Align2::LEFT_BOTTOM,
+            "Add games from the Emulation view with right-click → Add ROMs.",
+            FontId::proportional(13.0 * s),
+            darkgray.gamma_multiply(t),
+        );
+    } else {
+        painter.text(
+            inner.center(),
+            Align2::CENTER_CENTER,
+            if key == DOS_SECTION { "AruanBox · Built in · DOS ZIP, COM and EXE (experimental)" } else { "No emulator handlers configured for this section yet" },
+            FontId::proportional(16.0 * s),
+            darkgray.gamma_multiply(t),
+        );
     }
 }
+
+pub(crate) use capture_panel::render_panel;
 
 fn capture_combo(ui: &mut egui::Ui, ps: f32, id: &str, current: &str,
-    items: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+    items: impl FnMut(&mut mapping::ComboItems<'_>)) -> egui::Response {
     let width = (228. * ps).min(ui.available_width()).max(1.);
     let (field, _) = ui.allocate_exact_size(Vec2::new(width, 46. * ps), Sense::hover());
-    mapping::settings_combo(ui, field, ps, id, current, items)
+    mapping::ice_combo(ui, field, ps, id, current, items)
 }
 
 /// The section-only rows of the Rendering panel.
@@ -9049,6 +9166,13 @@ pub(crate) struct PanelRows {
     pub sat: bool,
     pub psp: bool,
     pub gcn: bool,
+    pub ps2: bool,
+    pub psx: bool,
+    pub hardware_scaling: bool,
+    pub active_scale: u32,
+    pub paused: bool,
+    pub frame: Option<(usize, usize)>,
+    pub output: Option<Vec2>,
 }
 
 /// The Dreamcast's internal-resolution choices (`RenderOpts::dc_upscale`):
@@ -9057,39 +9181,19 @@ fn dc_upscale_choices(auto_label: &str) -> [(u8, &str); 5] {
     [(0, auto_label), (1, "1x — Native"), (2, "2x"), (3, "3x"), (4, "4x")]
 }
 
-fn ps2_upscale_choices(auto_label: &str) -> [(u8, &str); 9] {
+fn upscale_choices_to_eight(auto_label: &str) -> [(u8, &str); 9] {
     [
         (0, auto_label), (1, "1x — Native"), (2, "2x"), (3, "3x"), (4, "4x"),
         (5, "5x"), (6, "6x"), (7, "7x"), (8, "8x"),
     ]
 }
 
-fn render_panel_rows(
+fn legacy_system_controls(
     pui: &mut egui::Ui,
     render: &mut settings::RenderOpts,
-    cap_shader: Option<&cap_shader::CaptureShader>,
-    PanelRows { n64, dc, sat, psp, gcn }: PanelRows,
+    PanelRows { n64, dc, sat, .. }: PanelRows,
     ps: f32,
 ) {
-    if psp || gcn {
-        let (upscale, id) = if gcn {
-            (&mut render.gcn_upscale, "render-gcn-upscale")
-        } else {
-            (&mut render.psp_upscale, "render-psp-upscale")
-        };
-        pui.horizontal(|ui| {
-            row_label(ui, "Internal Resolution", ps);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let choices = dc_upscale_choices("Auto");
-                let current = choices.iter().find(|c| c.0 == *upscale).map_or("Auto", |c| c.1);
-                capture_combo(ui, ps, id, current, |ui| {
-                    for (v, label) in choices {
-                        ui.selectable_value(upscale, v, label);
-                    }
-                });
-            });
-        });
-    }
     // Saturn section: VDP1 / VDP2's internal resolution on the GPU (also
     // in the capture menu).
     if sat {
@@ -9145,106 +9249,6 @@ fn render_panel_rows(
         render_toggle(pui, "Rumble", &mut render.n64_rumble, ps);
         render_slider(pui, "Rumble Strength", &mut render.n64_rumble_strength, 0.0, 1.0, 1.0, ps);
         pui.add_space(6.0 * ps);
-    }
-    // SelectedStretch — Uniform / UniformToFill / Fill.
-    pui.horizontal(|ui| {
-        row_label(ui, "Stretch", ps);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            capture_combo(ui, ps, "render-stretch", ["Uniform", "Uniform to Fill", "Fill"][render.stretch.min(2) as usize], |ui| {
-                for (i, n) in ["Uniform", "Uniform to Fill", "Fill"].iter().enumerate() {
-                    ui.selectable_value(&mut render.stretch, i as u8, *n);
-                }
-            });
-        });
-    });
-    pui.add_space(10.0 * ps);
-
-    render_slider(
-        pui,
-        "Brightness",
-        &mut render.brightness,
-        0.25,
-        2.0,
-        1.0,
-        ps,
-    );
-    render_slider(
-        pui,
-        "Saturation",
-        &mut render.saturation,
-        0.0,
-        2.0,
-        1.0,
-        ps,
-    );
-    render_slider(
-        pui,
-        "Overlay Opacity",
-        &mut render.overlay_opacity,
-        0.05,
-        1.0,
-        0.55,
-        ps,
-    );
-
-    render_toggle(pui, "Disable VSync", &mut render.disable_vsync, ps);
-    render_toggle(
-        pui,
-        "Remove side pillars",
-        &mut render.remove_pillars,
-        ps,
-    );
-    pui.add_space(6.0 * ps);
-    render_toggle(pui, "Show Stats Overlay", &mut render.stats_overlay, ps);
-    render_toggle(
-        pui,
-        "Show Frametime Graph",
-        &mut render.frametime_graph,
-        ps,
-    );
-    render_toggle(pui, "Show GPU Info", &mut render.gpu_info, ps);
-    pui.add_space(6.0 * ps);
-
-    // PortalCaptureTint — an RGB multiply over the capture.
-    pui.horizontal(|ui| {
-        row_label(ui, "Color Tint", ps);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(egui::Button::new(RichText::new("Reset").size(12.0 * ps)).frame(true))
-                .on_hover_text("Reset to white (no tint)")
-                .clicked()
-            {
-                render.tint = [255, 255, 255];
-            }
-            let [r, g, b] = render.tint;
-            let mut c = Color32::from_rgb(r, g, b);
-            if ui.color_edit_button_srgba(&mut c).changed() {
-                render.tint = [c.r(), c.g(), c.b()];
-            }
-        });
-    });
-    pui.add_space(6.0 * ps);
-
-    // SelectedShaderPath — the bundled capture post-process shaders
-    // (Lacrima's "Shader file" ComboBox); hidden when the GPU path
-    // isn't available.
-    if let Some(cs) = cap_shader {
-        pui.horizontal(|ui| {
-            row_label(ui, "Shader", ps);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let selected = if render.shader.is_empty() {
-                    "None".to_string()
-                } else {
-                    render.shader.clone()
-                };
-                capture_combo(ui, ps, "render-shader", &selected, |ui| {
-                    ui.selectable_value(&mut render.shader, String::new(), "None");
-                    for n in cs.names() {
-                        ui.selectable_value(&mut render.shader, n.clone(), n.clone());
-                    }
-                });
-            });
-        });
     }
 }
 
@@ -9332,36 +9336,6 @@ mod tests {
             });
             out.textures_delta.clear();
         }
-    }
-
-    #[test]
-    fn capture_panel_matches_settings_and_resets_after_playback() {
-        let ctx = egui::Context::default();
-        let area = Rect::from_min_size(Pos2::new(12., 22.), Vec2::new(1200., 700.));
-        let panel = Rect::from_min_max(Pos2::new(852., 22.), area.max);
-        let mut open = true;
-        let mut opts = settings::RenderOpts::default();
-        for tint in [None, Some(Color32::GOLD), None] {
-            crate::set_song_tint(&ctx, tint);
-            let mut out = ctx.run_ui(Default::default(), |ui| {
-                assert!(!render_panel(ui, &mut open, &mut opts, true, None,
-                    PanelRows::default(), area, 1., true, 1.));
-            });
-            out.textures_delta.clear();
-            let top = out.shapes.iter().find_map(|s| match &s.shape {
-                egui::Shape::Mesh(mesh) if mesh.calc_bounds() == panel => {
-                    assert!(panel.contains_rect(s.clip_rect));
-                    Some(mesh.vertices[0].color)
-                }
-                _ => None,
-            }).expect("right-side capture panel");
-            assert_eq!(top.r() > top.b(), tint.is_some());
-            assert!(top.r() < 50 && top.a() > 230);
-            let accent = crate::settings_accent(tint);
-            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
-                egui::Shape::LineSegment { stroke, .. } if stroke.color == accent)));
-        }
-        assert!(open);
     }
 
     #[test]
@@ -9989,6 +9963,7 @@ mod tests {
         let mut cfg = settings::Emulation::default();
         let mut a = settings::RenderOpts::default();
         a.stats_overlay = true;
+        a.overlay_size = 175;
         a.frametime_graph = true;
         a.brightness = 1.5;
         cfg.render.insert("PSX".into(), a.clone());
@@ -9999,6 +9974,7 @@ mod tests {
         cfg.render.insert("GBA".into(), b);
         let r = section_render(&cfg, "GBA");
         assert!(r.stats_overlay && r.frametime_graph, "overlay kept");
+        assert_eq!(r.overlay_size, 175);
         assert_eq!(r.brightness, 0.8, "the section's own picture options stay");
         // A section never opened before gets it too.
         assert!(section_render(&cfg, "N64").stats_overlay);
@@ -10035,6 +10011,32 @@ mod tests {
         EmuView::prepare_dos(&mut cfg, &path);
         assert!(cfg.games["DOS"].is_empty());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn handler_browser_switches_panels_without_switching_games() {
+        let ctx = egui::Context::default();
+        let mut emu = EmuView::new();
+        let mut cfg = settings::Emulation::default();
+        emu.active = Some(0);
+        let next = section_key(&emu.sections[1]);
+        let panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(1330., 900.));
+        let pos = Pos2::new(110., 88. + 58. + 67. + 31.);
+        for press in [None, None, Some(true), Some(false)] {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = press {
+                events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed,
+                    modifiers: Default::default() });
+            }
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(panel), events, ..Default::default() }, |ui| {
+                settings_tab(ui, panel, 1., &mut emu, &mut cfg, 1.);
+            });
+        }
+        assert_eq!(emu.settings_console.as_deref(), Some(next.as_str()));
+        assert_eq!(emu.active, Some(0));
+        emu.sections.swap(0, 1);
+        let _ = ctx.run_ui(Default::default(), |ui| settings_tab(ui, panel, 1., &mut emu, &mut cfg, 1.));
+        assert_eq!(emu.settings_console.as_deref(), Some(next.as_str()));
     }
 
     #[test]
@@ -10292,7 +10294,7 @@ mod tests {
     }
 
     #[test]
-    fn gamecube_default_and_wii_share_only_the_dolphin_install() {
+    fn gamecube_and_wii_default_to_gcx_and_keep_independent_overrides() {
         let mut cfg = settings::Emulation::default();
         let mut emu = EmuView::new();
         emu.loaded_key = Some(GCN_SECTION.into());
@@ -10300,12 +10302,17 @@ mod tests {
         assert!(is_builtin_handler(ARUANGCX_HANDLER));
         assert_eq!(emu.setup_exe(&cfg), None);
         assert_eq!(external_fallback(Some(GCN_SECTION)), None);
-        assert_eq!(fallback_handler(WII_SECTION), Some(DOLPHIN_HANDLER));
+        assert_eq!(external_fallback(Some(WII_SECTION)), None);
+        emu.loaded_key = Some(WII_SECTION.into());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGCX_HANDLER));
+        assert_eq!(emu.setup_exe(&cfg), None);
         for key in [WII_SECTION, GCN_SECTION] {
             let spec = handler_spec(key).unwrap();
             assert_eq!(spec.section, key);
             assert_eq!(spec.handler, DOLPHIN_HANDLER);
             cfg.default_handlers.insert(spec.section.into(), spec.handler.into());
+            assert_eq!(emu.active_handler(&cfg).as_deref(), Some(DOLPHIN_HANDLER));
+            emu.loaded_key = Some(GCN_SECTION.into());
             let expected = if key == WII_SECTION { ARUANGCX_HANDLER } else { DOLPHIN_HANDLER };
             assert_eq!(emu.active_handler(&cfg).as_deref(), Some(expected));
         }
@@ -10646,11 +10653,12 @@ mod tests {
     /// The Rendering panel's Internal Resolution row offers Auto and 1x-4x
     /// (the same values the capture menu writes into `dc_upscale`).
     #[test]
-    fn ps2_upscale_choices_cover_auto_through_eight() {
-        let c = ps2_upscale_choices("Auto (now 3x)");
+    fn ps2_and_3ds_upscale_choices_cover_auto_through_eight() {
+        let c = upscale_choices_to_eight("Auto (now 3x)");
         assert_eq!(c[0], (0, "Auto (now 3x)"));
         assert_eq!(c.map(|(k, _)| k), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(c[8].1, "8x");
+        assert_eq!(c[8].0 as u32, n3ds::MAX_UPSCALE);
     }
 
     #[test]
@@ -10659,7 +10667,7 @@ mod tests {
         assert_eq!(c.map(|x| x.0), [0, 1, 2, 3, 4]);
         assert_eq!(c[0].1, "Auto");
         assert_eq!(c[1].1, "1x — Native");
-        assert!(c.iter().all(|x| x.0 as u32 <= n3ds::MAX_UPSCALE));
+        assert!(c.iter().all(|x| x.0 as u32 <= n3ds::DEFAULT_MAX_UPSCALE));
     }
 
     /// N64 defaults to AruanNEX too (the section picks the N64 core);

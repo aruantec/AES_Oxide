@@ -39,8 +39,10 @@ out vec4 fragColor;
 
 vec3 ApplyDisplayScanlines(vec3 color, float pixelY, float strength)
 {
-    float scan = sin(pixelY * 3.14159265);
-    scan = scan * scan;
+    // Anchor the beam to the visible display. At half-pixel centres
+    // sin(pi*y) squared would dim every row by the same amount.
+    float pitch = max(2.0, floor(outputHeight / 240.0 + 0.5));
+    float scan = 0.5 - 0.5 * cos((pixelY - 0.5) * 6.2831853 / pitch);
     return color * (1.0 - scan * strength);
 }
 
@@ -54,12 +56,7 @@ void main()
     vec2 sourceSize = vec2(max(sourceWidth, 1.0), max(sourceHeight, 1.0));
     vec2 texel = 1.0 / sourceSize;
     vec2 uv = vTex;
-    float chroma = 2.0 / sourceSize.x;
-
-    vec3 color;
-    color.r = SampleColor(uv + vec2(chroma, 0.0)).r;
-    color.g = SampleColor(uv).g;
-    color.b = SampleColor(uv - vec2(chroma, 0.0)).b;
+    vec3 color = SampleColor(uv);
 
     vec3 blur =
         SampleColor(uv + vec2(texel.x, 0.0)) +
@@ -72,10 +69,10 @@ void main()
     vec3 glow = max(blur - 0.38, 0.0);
     color += highlights * 0.35 + glow * 0.28;
 
-    float slot = 0.90 + 0.10 * sin(gl_FragCoord.x * 3.14159265);
+    float slot = 0.90 + 0.10 * sin(vTex.x * outputWidth * 3.14159265);
     color *= slot;
 
-    color = ApplyDisplayScanlines(color, gl_FragCoord.y, 0.26);
+    color = ApplyDisplayScanlines(color, vTex.y * outputHeight, 0.26);
 
     vec2 dist = uv - 0.5;
     float vignette = clamp(1.0 - dot(dist, dist) * 0.55, 0.0, 1.0);

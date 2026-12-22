@@ -306,13 +306,15 @@ fn filtered_texel(
         // discard, so no amount of radius-2 spill is a real pixel —
         // and with no valid taps nearby total≈0 makes rgb/total
         // amplify residue into specks.
-        if !found { return vec4<f32>(0.0, 0.0, 0.0, -1.0); }
+        // Renormalise colour only after testing coverage. Otherwise even
+        // a 1% contribution fills a transparent glyph counter at full opacity.
+        if !found || vote_total < 0.425 { return vec4<f32>(0.0, 0.0, 0.0, -1.0); }
         // Radial 4x4 gather — the negative side lobes keep edge
         // contrast (readable text) where bilinear's tent smears it.
         for (var j = -1i; j <= 2i; j += 1i) {
             for (var i = -1i; i <= 2i; i += 1i) {
                 let c = base + vec2<i32>(i, j);
-                let d = length(fc - vec2<f32>(c) - vec2<f32>(0.5));
+                let d = length(fc - vec2<f32>(c));
                 if d >= 2.0 { continue; }
                 let p = clamp(c, bounds.xy, bounds.zw);
                 let t = texel(p.x, p.y, tpage, clut, texwin);
@@ -362,7 +364,7 @@ fn filtered_texel(
             }
         }
     }
-    if abs(total) < 0.0001 { return vec4<f32>(0.0, 0.0, 0.0, -1.0); }
+    if abs(total) < 0.0001 || (!use_jinc && total < 0.425) { return vec4<f32>(0.0, 0.0, 0.0, -1.0); }
     let c = clamp(rgb / total, range_lo, range_hi);
     if !use_jinc {
         vote_semi = semi_weight;
@@ -441,7 +443,7 @@ fn filtered_texel(
             for (var j = -1i; j <= 2i; j += 1i) {
                 for (var i = -1i; i <= 2i; i += 1i) {
                     let c = base + vec2<i32>(i, j);
-                    let d = length(fc - vec2<f32>(c) - vec2<f32>(0.5));
+                    let d = length(fc - vec2<f32>(c));
                     if d >= 2.0 { continue; }
                     let p = clamp(c, lo, hi);
                     let t = vram_px(p.x, p.y);
@@ -484,7 +486,9 @@ fn filtered_texel(
             f32(hi16(in.p3)),
             f32(hi16(in.p4)),
         );
-        let uv = clamp(in.uv, bounds.xy, bounds.zw);
+        // The last texel's centre lies half a step past its integer index.
+        // Taps are clamped separately, including at atlas boundaries.
+        let uv = clamp(in.uv, bounds.xy, bounds.zw + vec2<f32>(0.5));
         let t = filtered_texel(sharp, uv, tpage, clut, texwin, vec4<i32>(bounds));
         if t.a < 0.0 { discard; }
         if (flags & F_ONLY_OPAQUE) != 0u && t.a > 0.5 { discard; }
@@ -1390,6 +1394,10 @@ impl HwRenderer {
         self.stage_bytes.clear();
         self.seg_start = 0;
         let mut segs = vec![HwSeg::default()];
+        // Each resolve samples only its own rectangle. Consecutive
+        // top-to-bottom strips can share a render pass because later
+        // copies cannot overwrite any texels sampled by earlier strips.
+        let mut strip_end = None;
         for op in ops {
             match op {
                 HwOp::Upload { x0, y0, x1, y1, data } | HwOp::Resolve { x0, y0, x1, y1, data } => {
@@ -1402,7 +1410,10 @@ impl HwRenderer {
                     if data.len() != (w * h) as usize {
                         continue;
                     }
-                    if !segs.last().unwrap().draws.is_empty() {
+                    let resolve = matches!(op, HwOp::Resolve { .. });
+                    let independent = resolve && strip_end.is_some_and(|end| y0 >= end);
+                    strip_end = resolve.then_some(y1);
+                    if !independent && !segs.last().unwrap().draws.is_empty() {
                         let n = self.draws.len();
                         self.seg_start = n;
                         segs.push(HwSeg {
@@ -1421,11 +1432,14 @@ impl HwRenderer {
                             .copy_from_slice(bytemuck::cast_slice(src));
                     }
                     segs.last_mut().unwrap().copies.push((x0, y0, w, h, off, stride));
-                    if matches!(op, HwOp::Resolve { .. }) {
+                    if resolve {
                         self.emit_resolve(x0, y0, x1, y1);
                     }
                 }
-                HwOp::Prim(p) => self.emit_prim(p),
+                HwOp::Prim(p) => {
+                    strip_end = None;
+                    self.emit_prim(p);
+                }
             }
             segs.last_mut().unwrap().draws.end = self.draws.len();
         }
@@ -2503,6 +2517,11 @@ mod tests {
         // Nearest keeps every output px of a native column identical.
         let nearest = render(&mut r, 0);
         assert_eq!(px(&nearest, 4, 8), px(&nearest, 7, 8));
+        // With Jinc the black/green transition is centred between x=7
+        // and x=8. A second half-texel offset moves it four pixels at 8x.
+        let jinc = render(&mut r, 2);
+        let edge = px(&jinc, 7, 8)[1];
+        assert!((60..=160).contains(&edge), "Jinc shifted the edge: {edge}");
         let filtered = render(&mut r, 1);
         let mid = px(&filtered, 12, 8);
         assert!(mid[1] > 200, "green column must stay green: {mid:?}");
@@ -2645,6 +2664,19 @@ mod tests {
         let env_f = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok());
         let secs = env_f("PSX_LIVE_SECS").unwrap_or(20.0);
         let start_at = env_f("PSX_LIVE_START_AT");
+        let filter = env_f("PSX_LIVE_FILTER").unwrap_or(0.0) as u8;
+        let true_color = std::env::var_os("PSX_LIVE_TRUE_COLOR").is_some();
+        let buttons = std::env::var("PSX_LIVE_BUTTONS").unwrap_or_default();
+        let presses: Vec<_> = buttons.split(',').filter_map(|s| {
+            let (time, button) = s.split_once(':')?;
+            let bits = match button {
+                "cross" => aruanpsx::buttons::CROSS,
+                "start" => aruanpsx::buttons::START,
+                "circle" => aruanpsx::buttons::CIRCLE,
+                _ => return None,
+            };
+            Some((time.parse::<f64>().ok()?, bits))
+        }).collect();
         let slot = std::env::var("PSX_LIVE_SLOT").ok().and_then(|v| v.parse::<u8>().ok());
         let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
         let inst =
@@ -2656,7 +2688,7 @@ mod tests {
                 .expect("no wgpu device");
         let mut scale = env_f("PSX_LIVE_SCALE").unwrap_or(2.0) as u32;
         let path = std::path::Path::new(&game);
-        let arcade = path.extension().is_some_and(|x| x == "zip");
+        let arcade = path.extension().is_some_and(|x| x == "zip") && std::env::var_os("PSX_LIVE_DISC").is_none();
         let rows = if arcade { 1024 } else { 512 };
         let mut r = HwRenderer::with_rows(&device, &queue, scale, wgpu::TextureFormat::Bgra8UnormSrgb, rows);
         let s = if arcade {
@@ -2691,7 +2723,10 @@ mod tests {
                     n if n > 1650 && n % 30 < 12 => aruanpsx::buttons::CROSS,
                     _ => 0,
                 }
-            } else if press { aruanpsx::buttons::START } else { 0 });
+            } else if press { aruanpsx::buttons::START } else {
+                presses.iter().find(|(a,_)| loaded && (0.0..0.15).contains(&(t-load_t-a)))
+                    .map_or(0, |(_,bits)| *bits)
+            });
             if let Some(f) = s.take_hw_frame() {
                 if f.scale != scale {
                     scale = f.scale;
@@ -2705,7 +2740,7 @@ mod tests {
                 crop = f.crop;
                 if r.rendered_seq != f.seq {
                     let mut enc = device.create_command_encoder(&Default::default());
-                    r.replay(&queue, &mut enc, &f.ops, &f.vram, 0, false);
+                    r.replay(&queue, &mut enc, &f.ops, &f.vram, filter, true_color);
                     r.rendered_seq = f.seq;
                     queue.submit([enc.finish()]);
                 }

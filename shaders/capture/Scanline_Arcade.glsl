@@ -39,37 +39,24 @@ out vec4 fragColor;
 
 vec3 ApplyDisplayScanlines(vec3 color, float pixelY, float strength)
 {
-    float scan = sin(pixelY * 3.14159265);
-    scan = scan * scan;
+    // Anchor the beam to the visible display. At half-pixel centres
+    // sin(pi*y) squared would dim every row by the same amount.
+    float pitch = max(2.0, floor(outputHeight / 240.0 + 0.5));
+    float scan = 0.5 - 0.5 * cos((pixelY - 0.5) * 6.2831853 / pitch);
     return color * (1.0 - scan * strength);
 }
 
 void main()
 {
-    vec2 sourceSize = vec2(max(sourceWidth, 1.0), max(sourceHeight, 1.0));
-    vec2 uv = vTex;
-    float chroma = 1.5 / sourceSize.x;
-
-    vec3 color;
-    color.r = texture(Texture, uv + vec2(chroma, 0.0)).r;
-    color.g = texture(Texture, uv).g;
-    color.b = texture(Texture, uv - vec2(chroma, 0.0)).b;
-
-    color = ApplyDisplayScanlines(color, gl_FragCoord.y, 0.24);
-
-    float slot = 0.94 + 0.06 * sin(gl_FragCoord.x * 3.14159265);
-    color *= slot;
-
-    vec2 dist = uv - 0.5;
-    float vignette = clamp(1.0 - dot(dist, dist) * 0.35, 0.0, 1.0);
-    color *= vignette;
-
+    // One beam per line, RGB in registration even at 8x internal scale.
+    vec3 color = texture(Texture, vTex).rgb;
     float luma = dot(color, vec3(0.299, 0.587, 0.114));
-    color = mix(vec3(luma, luma, luma), color, saturation * 1.08);
-    color *= brightness;
-    color *= tint.rgb;
-
-    fragColor = vec4(color, tint.a);
+    float strength = mix(0.34, 0.20, smoothstep(0.08, 0.90, luma));
+    color = ApplyDisplayScanlines(color, vTex.y * outputHeight, strength);
+    color *= 1.10 - 0.16 * dot(vTex - 0.5, vTex - 0.5);
+    float beam = dot(color, vec3(0.299, 0.587, 0.114));
+    color = mix(vec3(beam), color, saturation);
+    fragColor = vec4(clamp(color * brightness * tint.rgb, 0.0, 1.0), tint.a);
 }
 
 #endif

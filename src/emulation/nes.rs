@@ -349,9 +349,9 @@ fn handle_state(emu: &mut Nes, game: &Path, req: StateReq, saves: &mut psx::Stat
             saves.save(game, n, move || (px, nes::SCREEN_WIDTH, VIS_H, state)).err()
         }
         StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
-            Err(_) => format!("Slot {n} is empty"),
+            Err(_) => super::psx::state_empty(n),
             Ok(bytes) => match emu.load_state(psx::unpack_state(&bytes).1) {
-                Ok(()) => format!("State loaded from slot {n}"),
+                Ok(()) => super::psx::state_loaded(n),
                 Err(e) => format!("Load state failed: {e}"),
             },
         }),

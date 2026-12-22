@@ -520,10 +520,8 @@ impl CemuGraphicPacksOverlay {
                 .selected
                 .min(names.len().saturating_sub(1));
             let mut picked = sel;
-            egui::ComboBox::from_id_salt(("cemu_gpack", i, gi))
-                .width(combo_w - 4.0 * s)
-                .selected_text(names.get(sel).cloned().unwrap_or_default())
-                .show_ui(&mut child, |ui| {
+            crate::emulation::show_combo(&mut child, ("cemu_gpack", i, gi),
+                |combo| combo.width(combo_w - 4.0 * s).selected_text(names.get(sel).cloned().unwrap_or_default()), |ui| {
                     for (ni, n) in names.iter().enumerate() {
                         if ui.selectable_label(ni == sel, n).clicked() {
                             picked = ni;

@@ -39,8 +39,10 @@ out vec4 fragColor;
 
 vec3 ApplyDisplayScanlines(vec3 color, float pixelY, float strength)
 {
-    float scan = sin(pixelY * 3.14159265);
-    scan = scan * scan;
+    // Anchor the beam to the visible display. At half-pixel centres
+    // sin(pi*y) squared would dim every row by the same amount.
+    float pitch = max(2.0, floor(outputHeight / 240.0 + 0.5));
+    float scan = 0.5 - 0.5 * cos((pixelY - 0.5) * 6.2831853 / pitch);
     return color * (1.0 - scan * strength);
 }
 
@@ -79,9 +81,9 @@ void main()
     color = mix(color, graded, 0.35);
 
     float shadowLift = smoothstep(0.0, 0.28, dot(color, vec3(0.333, 0.333, 0.333)));
-    color += vec3(0.012, 0.010, 0.008) * (1.0 - shadowLift);
+    color *= 1.0 + 0.05 * (1.0 - shadowLift);
 
-    color = ApplyDisplayScanlines(color, gl_FragCoord.y, 0.08);
+    color = ApplyDisplayScanlines(color, vTex.y * outputHeight, 0.08);
 
     vec2 dist = uv - 0.5;
     color *= clamp(1.0 - dot(dist, dist) * 0.22, 0.0, 1.0);

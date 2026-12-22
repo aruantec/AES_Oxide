@@ -355,9 +355,8 @@ pub struct ShadertoyCallback {
     shared: Arc<Shared>,
     uniforms: Uniforms,
     spectrum: Vec<u16>,
-    /// Whether this frame re-renders the shader into the offscreen
-    /// texture; otherwise `paint` just re-blits the last render.
-    render_now: bool,
+    // A standalone Settings preview only needs its own physical pixel size.
+    preview_size: Option<[u32; 2]>,
     blit_pipe: Arc<wgpu::RenderPipeline>,
     blit_bgl: Arc<wgpu::BindGroupLayout>,
     sampler: wgpu::Sampler,
@@ -583,7 +582,7 @@ impl Shadertoy {
         // the set is editable in place.
         let mut order: Vec<String> = EMBEDDED.iter().map(|(n, _)| n.to_string()).collect();
         let mut disk = BTreeMap::new();
-        if let Some(dir) = shaders_dir() {
+        if !cfg!(test) && let Some(dir) = shaders_dir() {
             seed_shader_dir(&dir);
             if let Ok(rd) = std::fs::read_dir(&dir) {
                 for e in rd.flatten() {
@@ -828,7 +827,6 @@ impl Shadertoy {
         let palette = if song_tint { self.palette } else { DEFAULT_PALETTE };
         // The shader re-renders every frame — iFrame counts rendered
         // frames, iTime stays real elapsed.
-        let render_now = true;
         self.frame = self.frame.wrapping_add(1);
         let pipeline = self.pipeline_for(&self.current.clone());
         // Fade the pipeline in over 0.4s when it changes — a worker-built
@@ -881,11 +879,43 @@ impl Shadertoy {
                 .iter()
                 .map(|&v| f16_bits(v.clamp(0.0, 1.0)))
                 .collect(),
-            render_now,
+            preview_size: None,
             blit_pipe: self.blit_pipe.clone(),
             blit_bgl: self.blit_bgl.clone(),
             sampler: self.sampler.clone(),
         }
+    }
+
+    /// The home renderer can fall back to another working shader on a compile
+    /// error. Never present that fallback as the user's selected effect.
+    pub fn selection_failed(&self) -> bool {
+        matches!(self.pipelines.get(&self.current), Some(None))
+    }
+
+    /// A visible home screen already owns this frame's uniform buffer and render
+    /// pass. In that case the thumbnail is only a second viewport on its texture.
+    pub fn preview(&mut self, p: &eframe::egui::Painter, rect: eframe::egui::Rect,
+                   mirror: bool, fade: f32, tint: bool, disc: Option<crate::widgets::DiscLayout>) -> bool {
+        let scale = p.ctx().pixels_per_point();
+        if mirror {
+            if self.shown.is_none() { return false; }
+            p.add(egui_wgpu::Callback::new_paint_callback(rect, PreviewBlit(self.blit_pipe.clone())));
+        } else {
+            let mut cb = self.callback(0., fade, tint);
+            if cb.pipeline.is_none() { return false; }
+            let size = (rect.size() * scale).round();
+            cb.preview_size = Some([size.x.max(1.) as u32, size.y.max(1.) as u32]);
+            cb.uniforms.disc = disc.map_or([0.; 4], |d| [
+                (d.center.x - rect.left()) * scale, (rect.bottom() - d.center.y) * scale,
+                d.ring_radius * scale, 1.,
+            ]);
+            let mouse = p.ctx().input(|i| i.pointer.latest_pos()).filter(|pos| rect.contains(*pos));
+            cb.uniforms.mouse = mouse.map_or([0.; 4], |pos| [
+                (pos.x - rect.left()) * scale, (rect.bottom() - pos.y) * scale, 0., 0.,
+            ]);
+            p.add(egui_wgpu::Callback::new_paint_callback(rect, cb));
+        }
+        true
     }
 
     /// Lazily translate+build the pipeline for `name` on a worker
@@ -1123,11 +1153,8 @@ impl egui_wgpu::CallbackTrait for ShadertoyCallback {
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let mut uniforms = self.uniforms;
-        uniforms.resolution = [
-            screen_descriptor.size_in_pixels[0] as f32,
-            screen_descriptor.size_in_pixels[1] as f32,
-            1.0,
-        ];
+        let size = self.preview_size.unwrap_or(screen_descriptor.size_in_pixels).map(|v| v.max(1));
+        uniforms.resolution = [size[0] as f32, size[1] as f32, 1.];
         queue.write_buffer(&self.shared.uniforms, 0, bytemuck::bytes_of(&uniforms));
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -1149,11 +1176,6 @@ impl egui_wgpu::CallbackTrait for ShadertoyCallback {
             },
         );
 
-        // Offscreen target matching the surface (recreated on resize).
-        let size = [
-            screen_descriptor.size_in_pixels[0].max(1),
-            screen_descriptor.size_in_pixels[1].max(1),
-        ];
         let recreate = callback_resources
             .get::<OffscreenRes>()
             .map(|r| r.size != size)
@@ -1198,39 +1220,31 @@ impl egui_wgpu::CallbackTrait for ShadertoyCallback {
             });
         }
 
-        // The heavy fragment pass re-renders on the ~30fps tick (and
-        // always right after a resize, so the blit never samples a
-        // fresh empty target).
+        let res = callback_resources.get_mut::<OffscreenRes>().unwrap();
+        // Clear readiness while a new selection compiles so the old frame
+        // cannot masquerade as the newly selected effect.
+        res.has_frame = self.pipeline.is_some();
         if let Some(pipeline) = &self.pipeline {
-            if self.render_now || recreate {
-                {
-                    let res = callback_resources.get_mut::<OffscreenRes>().unwrap();
-                    let mut pass =
-                        egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("shadertoy_offscreen_pass"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &res.view,
-                                resolve_target: None,
-                                depth_slice: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: None,
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        });
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &self.shared.bind_group, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                callback_resources
-                    .get_mut::<OffscreenRes>()
-                    .unwrap()
-                    .has_frame = true;
-            }
+            let mut pass =
+                egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shadertoy_offscreen_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &res.view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.shared.bind_group, &[]);
+            pass.draw(0..3, 0..1);
         }
         Vec::new()
     }
@@ -1241,13 +1255,25 @@ impl egui_wgpu::CallbackTrait for ShadertoyCallback {
         render_pass: &mut wgpu::RenderPass<'static>,
         callback_resources: &egui_wgpu::CallbackResources,
     ) {
-        if let Some(res) = callback_resources.get::<OffscreenRes>() {
-            if res.has_frame {
-                render_pass.set_pipeline(&self.blit_pipe);
-                render_pass.set_bind_group(0, &res.bind_group, &[]);
-                render_pass.draw(0..3, 0..1);
-            }
-        }
+        blit(&self.blit_pipe, render_pass, callback_resources);
+    }
+}
+
+struct PreviewBlit(Arc<wgpu::RenderPipeline>);
+
+impl egui_wgpu::CallbackTrait for PreviewBlit {
+    fn paint(&self, _: PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>,
+             resources: &egui_wgpu::CallbackResources) {
+        blit(&self.0, pass, resources);
+    }
+}
+
+fn blit(pipe: &wgpu::RenderPipeline, pass: &mut wgpu::RenderPass<'static>,
+        resources: &egui_wgpu::CallbackResources) {
+    if let Some(res) = resources.get::<OffscreenRes>().filter(|r| r.has_frame) {
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &res.bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 }
 

@@ -28,6 +28,8 @@ const STICK_MAX: f32 = 80.0;
 /// Highest internal resolution the menu offers (the core goes to 8x,
 /// but past 4x the extra detail costs more than it shows at 1080p-4K).
 pub const MAX_UPSCALE: u32 = 4;
+/// The highest ceiling any core may give `AutoScale` (`set_max`).
+pub const SCALE_LIMIT: u32 = 8;
 /// `set_upscale(AUTO)`: the worker picks the scale from its own load.
 pub const AUTO: u32 = 0;
 /// Radial dead zone of a host stick, as a fraction of full travel.
@@ -146,8 +148,8 @@ pub struct AutoScale {
     ceiling: Option<(u32, u32)>,
     /// The load last measured at each scale (NaN = never there), and how
     /// often each scale overloaded (its hold doubles each time).
-    seen: [f64; MAX_UPSCALE as usize + 1],
-    fails: [u32; MAX_UPSCALE as usize + 1],
+    seen: [f64; SCALE_LIMIT as usize + 1],
+    fails: [u32; SCALE_LIMIT as usize + 1],
     /// The step down being verified, if any.
     probe: Option<Probe>,
     /// Step downs in a row that didn't help, and frames left during which
@@ -162,6 +164,9 @@ pub struct AutoScale {
     /// Climb only while the next scale's predicted load stays under this
     /// (`TARGET` for the pixel-bound model).
     target: f64,
+    /// Highest scale Auto may climb to (`MAX_UPSCALE` unless a core with
+    /// more headroom raises it, up to `SCALE_LIMIT`).
+    max: u32,
 }
 
 /// A step down under verification: did lowering the scale cut the
@@ -261,13 +266,23 @@ impl AutoScale {
             grace: 0,
             settle: Self::SETTLE_FRAMES,
             ceiling: None,
-            seen: [f64::NAN; MAX_UPSCALE as usize + 1],
-            fails: [0; MAX_UPSCALE as usize + 1],
+            seen: [f64::NAN; SCALE_LIMIT as usize + 1],
+            fails: [0; SCALE_LIMIT as usize + 1],
             probe: None,
             futile: 0,
             tolerant: 0,
             share: share.clamp(0.0, 1.0),
             target: target.clamp(0.1, 0.95),
+            max: MAX_UPSCALE,
+        }
+    }
+
+    /// Lets Auto climb up to `max` (clamped to 1..=`SCALE_LIMIT`) for a
+    /// core that renders beyond 4x. A lower ceiling also lowers the scale.
+    pub(crate) fn set_max(&mut self, max: u32) {
+        self.max = max.clamp(1, SCALE_LIMIT);
+        if self.scale > self.max {
+            self.change(self.max);
         }
     }
 
@@ -427,7 +442,7 @@ impl AutoScale {
         self.cool = if calm { self.cool + 1 } else { 0 };
         if self.hot >= Self::HOT_FRAMES && self.scale > 1 && self.tolerant == 0 && self.probe.is_none() {
             self.step_down();
-        } else if self.cool >= Self::COOL_FRAMES && self.scale < MAX_UPSCALE && self.probe.is_none() {
+        } else if self.cool >= Self::COOL_FRAMES && self.scale < self.max && self.probe.is_none() {
             let next = self.scale + 1;
             if self.ceiling.is_none_or(|(c, _)| next < c) {
                 self.change(next);
@@ -1040,9 +1055,9 @@ fn handle_state(emu: &mut N64, game: &Path, req: StateReq, saves: &mut psx::Stat
             saves.save(game, n, move || (px, w, h, state)).err()
         }
         StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
-            Err(_) => format!("Slot {n} is empty"),
+            Err(_) => super::psx::state_empty(n),
             Ok(bytes) => match emu.load_state(psx::unpack_state(&bytes).1) {
-                Ok(()) => format!("State loaded from slot {n}"),
+                Ok(()) => super::psx::state_loaded(n),
                 Err(e) => format!("Load state failed: {e}"),
             },
         }),
@@ -1788,6 +1803,26 @@ mod tests {
         assert!(!a.helped(&p(4, 0.67), 0.66));
         assert!(a.helped(&p(4, 1.84), 1.09));
         assert!(a.helped(&p(2, 1.0), 0.6));
+    }
+
+    /// A core rendering beyond 4x raises the ceiling: light frames climb
+    /// past 4x up to it, and a lower ceiling brings the scale down at once.
+    #[test]
+    fn auto_scale_ceiling_rises_to_eight_and_falls_back() {
+        let budget = Duration::from_secs_f64(1.0 / 60.0);
+        let mut a = AutoScale::with_cost(2, 0.05, 0.75);
+        a.set_max(8);
+        for _ in 0..4000 {
+            a.frame(budget.mul_f64(0.2), budget, false, Duration::ZERO);
+        }
+        assert_eq!(a.scale(), 8);
+        a.set_max(5);
+        assert_eq!(a.scale(), 5);
+        let mut d = AutoScale::with_cost(2, 0.05, 0.75);
+        for _ in 0..4000 {
+            d.frame(budget.mul_f64(0.2), budget, false, Duration::ZERO);
+        }
+        assert_eq!(d.scale(), MAX_UPSCALE, "the default ceiling stays 4x");
     }
 
     /// A core whose drawing is on the host GPU (`with_cost`, a small

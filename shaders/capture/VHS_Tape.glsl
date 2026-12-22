@@ -82,8 +82,10 @@ vec3 ApplyVhsSignalNoise(vec3 color, vec2 uv, vec2 outputSize, float t, float he
 
 vec3 ApplyDisplayScanlines(vec3 color, float pixelY, float strength)
 {
-    float scan = sin(pixelY * 3.14159265);
-    scan = scan * scan;
+    // Anchor the beam to the visible display. At half-pixel centres
+    // sin(pi*y) squared would dim every row by the same amount.
+    float pitch = max(2.0, floor(outputHeight / 240.0 + 0.5));
+    float scan = 0.5 - 0.5 * cos((pixelY - 0.5) * 6.2831853 / pitch);
     return color * (1.0 - scan * strength);
 }
 
@@ -279,7 +281,7 @@ void main()
     float bandSpeed = 0.06 + 0.04 * sin(iTime * 0.4);
     float bandPos = fract(-iTime * bandSpeed);
     float bandDist = abs(uv.y - bandPos);
-    float bandIntensity = smoothstep(0.12, 0.0, bandDist);
+    float bandIntensity = (1.0 - smoothstep(0.0, 0.12, bandDist));
 
     float tear = (rand(vec2(iTime, uv.y * 0.2)) - 0.5) * 0.05 * bandIntensity;
     uv.x += tear;
@@ -288,7 +290,7 @@ void main()
     uv.x += wobble;
 
     float headArea = 0.08;
-    float headMask = smoothstep(headArea, 0.0, uv.y);
+    float headMask = (1.0 - smoothstep(0.0, headArea, uv.y));
     float headSwirl = sin(uv.y * 40.0 - iTime * 6.0) * 0.015 * headMask;
     uv.x += headSwirl;
     float headNoise = (rand(vec2(iTime * 1.0, uv.y)) - 0.5) * 0.04 * headMask;
@@ -308,7 +310,7 @@ void main()
     color = ApplyFilmGrain(color, sampledUv, outputSize, iTime);
     color = ApplyVhsSignalNoise(color, sampledUv, outputSize, iTime, headMask, bandIntensity);
 
-    color = ApplyDisplayScanlines(color, gl_FragCoord.y, 0.12);
+    color = ApplyDisplayScanlines(color, vTex.y * outputHeight, 0.12);
 
     float postGrain = (rand(vTex * outputSize * 2.4 + iTime * 5.5) - 0.5) * 0.030;
     color += postGrain;

@@ -1254,10 +1254,8 @@ impl ConfigOverlay {
                         .position(|v| v.eq_ignore_ascii_case(fs.val.trim()))
                         .unwrap_or(0);
                     let mut sel = cur;
-                    egui::ComboBox::from_id_salt(egui::Id::unique("xenia_cfg_choice").with(i))
-                        .selected_text(labels.get(sel).copied().unwrap_or(""))
-                        .width(ctrl.width())
-                        .show_ui(ui, |ui| {
+                    crate::emulation::show_combo(ui, egui::Id::unique("xenia_cfg_choice").with(i),
+                        |combo| combo.selected_text(labels.get(cur).copied().unwrap_or("")).width(ctrl.width()), |ui| {
                             for (j, l) in labels.iter().enumerate() {
                                 ui.selectable_value(&mut sel, j, *l);
                             }
@@ -1272,10 +1270,8 @@ impl ConfigOverlay {
                     let cur = gpus.iter().position(|(id, _)| *id == cur_id).unwrap_or(0);
                     let mut sel = cur;
                     let cur_label = gpus.get(cur).map(|(_, l)| l.clone()).unwrap_or_default();
-                    egui::ComboBox::from_id_salt(egui::Id::unique("xenia_cfg_gpu").with(i))
-                        .selected_text(cur_label)
-                        .width(ctrl.width())
-                        .show_ui(ui, |ui| {
+                    crate::emulation::show_combo(ui, egui::Id::unique("xenia_cfg_gpu").with(i),
+                        |combo| combo.selected_text(cur_label).width(ctrl.width()), |ui| {
                             for (j, (_, l)) in gpus.iter().enumerate() {
                                 ui.selectable_value(&mut sel, j, l);
                             }

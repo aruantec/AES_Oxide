@@ -583,10 +583,9 @@ impl TagEditor {
             w.hovered.bg_stroke.color = TEXTBOX_FOCUS;
             w.open.bg_stroke.color = TEXTBOX_FOCUS;
             let mut changed = false;
-            egui::ComboBox::from_id_salt(salt)
-                .selected_text(egui::RichText::new(kind_label(*kind)).size(14.0 * s))
-                .width(width)
-                .show_ui(ui, |ui| {
+            let current = kind_label(*kind);
+            crate::emulation::show_combo(ui, salt,
+                |combo| combo.selected_text(egui::RichText::new(current).size(14.0 * s)).width(width), |ui| {
                     for (k, l) in KINDS {
                         if ui
                             .selectable_label(*kind == *k, egui::RichText::new(*l).size(14.0 * s))

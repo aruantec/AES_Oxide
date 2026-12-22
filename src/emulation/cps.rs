@@ -688,13 +688,13 @@ fn handle_state(emu: &mut Machine, game: &Path, req: StateReq, saves: &mut psx::
             saves.save(game, n, move || (px, cps1::video::WIDTH, cps1::video::HEIGHT, state)).err()
         }
         StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
-            Err(_) => format!("Slot {n} is empty"),
+            Err(_) => super::psx::state_empty(n),
             Ok(bytes) => {
                 // A failed load can leave the machine half-written —
                 // keep the running state to roll back to.
                 let backup = emu.save_state();
                 match emu.load_state(psx::unpack_state(&bytes).1) {
-                    Ok(()) => format!("State loaded from slot {n}"),
+                    Ok(()) => super::psx::state_loaded(n),
                     Err(e) => {
                         let _ = emu.load_state(&backup);
                         format!("Load state failed: {e}")
@@ -883,6 +883,9 @@ fn run_native_panel<B: aruanarcade::NativeBoard>(
                     message(e);
                 }
             }
+            Some(StateReq::Load(slot)) if psx::quick_missing(&w.game, slot) => {
+                message(psx::state_empty(slot))
+            }
             Some(StateReq::Load(slot)) => {
                 match std::fs::read(psx::state_path(&w.game, slot))
                     .map_err(|e| e.to_string())
@@ -892,7 +895,7 @@ fn run_native_panel<B: aruanarcade::NativeBoard>(
                         audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
                         pacer.restart();
                         present(&machine);
-                        message(format!("State loaded from slot {slot}"));
+                        message(super::psx::state_loaded(slot));
                     }
                     Err(e) => message(format!("Load state failed: {e}")),
                 }

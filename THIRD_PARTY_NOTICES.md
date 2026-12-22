@@ -14,6 +14,15 @@ third-party components retain their own terms.
 
 Copyright (c) 2026 aruantec
 
+### AruanNR 0.4.0
+
+The bundled AruanNR model and shaders in src/emulation/anr.wgsl,
+src/emulation/anr_psx.wgsl, src/emulation/anr_pixel.wgsl, src/emulation/anr_generate.wgsl
+and src/emulation/anr_temporal.wgsl
+are Copyright (c) 2026 aruantec, licensed separately under
+[PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0).
+The network was trained on procedurally generated patterns.
+
 ### MIT terms for the frontend and MIT-licensed core revisions
 
 The following terms apply to the AES Oxide frontend and to earlier core

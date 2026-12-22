@@ -67,6 +67,11 @@ pub struct FrameSlot {
     pub h: usize,
     pub rgba: Vec<u8>,
     pub seq: u64,
+    /// Last sequence before a successful savestate restore. The display must
+    /// never use that picture as history for the newly restored timeline.
+    pub history_break: u64,
+    /// GameCube direct scanout generation, unchanged on repeated fields.
+    pub picture_id: Option<u64>,
     /// Display aspect of the FULL frame for non-square-pixel sources
     /// (embedded cores whose native resolutions stretch to a fixed
     /// display shape — PSX modes are all 4:3 CRT). `0.0` = square

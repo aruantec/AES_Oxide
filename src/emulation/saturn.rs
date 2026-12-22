@@ -30,7 +30,7 @@ use aruangen::saturn::smpc::pad as button;
 use aruangen::saturn::{self, Bios, Inputs, Saturn};
 use aruanpsx::buttons as b;
 
-use crate::emulation::n3ds::{AUTO, MAX_UPSCALE, ScaleCtl, catching_up};
+use crate::emulation::n3ds::{AUTO, DEFAULT_MAX_UPSCALE as MAX_UPSCALE, ScaleCtl, catching_up};
 use crate::emulation::psx::{self, AudioQueue, StateReq};
 use crate::emulation::{emu_meta, wgc, xenia};
 
@@ -646,11 +646,11 @@ fn handle_state(emu: &mut Saturn, game: &Path, req: StateReq, saves: &mut psx::S
             }).err()
         }
         StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
-            Err(_) => format!("Slot {n} is empty"),
+            Err(_) => super::psx::state_empty(n),
             Ok(bytes) => {
                 let backup = emu.save_state();
                 match emu.load_state(psx::unpack_state(&bytes).1) {
-                    Ok(()) => format!("State loaded from slot {n}"),
+                    Ok(()) => super::psx::state_loaded(n),
                     Err(e) => {
                         let _ = emu.load_state(&backup);
                         format!("Load state failed: {e}")

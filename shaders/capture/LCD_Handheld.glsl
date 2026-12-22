@@ -47,7 +47,8 @@ void main()
 
     float rowMask = mix(0.88, 1.04, smoothstep(0.10, 0.55, sin(cell.y * 3.14159)));
     float columnMask = 0.92 + 0.08 * sin(cell.x * 3.14159 * 3.0);
-    color *= rowMask * columnMask;
+    vec2 ratio = OutputSize / texSize;
+    color *= mix(1.0, rowMask * columnMask, smoothstep(1.5, 3.5, min(ratio.x, ratio.y)));
 
     vec3 lcdTint = vec3(0.90, 1.02, 0.86);
     color *= lcdTint;

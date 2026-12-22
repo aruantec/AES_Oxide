@@ -1,12 +1,12 @@
-//! Embedded AruanNEX Nintendo 3DS core — 3DS games run in-process. The
-//! two screens are combined into one picture by the session's screen
-//! layout (the same choices the RetroArch 3DS cores offer: top / bottom,
-//! single screen, large + small, side by side, swappable), chosen per
-//! game from the capture context menu and kept in the game's metadata.
+//! Embedded AruanNEX Nintendo 3DS core. The 3DS section remembers the
+//! chosen layout and screen order across games. Subtle Overlay keeps
+//! the secondary screen separate for live scaling and stylus input.
 //!
 //! The core loads decrypted images (.3ds / .cci / .cxi / .cia / .3dsx);
 //! a file it refuses ends the session with `load_error`, which an
 //! unpinned launch turns into a RetroArch launch.
+
+pub(super) mod overlay;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -26,9 +26,10 @@ use crate::emulation::{psx, wgc, xenia};
 /// The 3DS refresh rate (one top-screen V-blank).
 const REFRESH_HZ: f64 = 59.831;
 
-/// Highest internal resolution the menu offers (the core draws the 3D
-/// at up to 8x; past 4x the cost far outgrows what a display shows).
-pub const MAX_UPSCALE: u32 = 4;
+/// Both the fixed menu and Auto follow the embedded 3DS renderer.
+pub const MAX_UPSCALE: u32 = aruannex::n3ds::gpu::hires::MAX_SCALE;
+/// Default for the other cores that share ScaleCtl.
+pub(crate) const DEFAULT_MAX_UPSCALE: u32 = 4;
 /// `set_upscale(AUTO)`: the worker picks the scale from its own load.
 pub const AUTO: u32 = 0;
 
@@ -67,33 +68,24 @@ pub fn load(game: &Path) -> Result<N3ds, String> {
 /// Layout + swap packed in one byte (bit 7 = swapped) — the form
 /// `settings::Emulation::three_ds_layout` keeps it in.
 pub fn pack_layout(l: Layout, swapped: bool) -> u8 {
-    Layout::ALL.iter().position(|&x| x == l).unwrap_or(0) as u8 | (swapped as u8) << 7
+    Layout::EMBEDDED.iter().position(|&x| x == l).unwrap_or(0) as u8 | (swapped as u8) << 7
 }
 
 pub fn unpack_layout(v: u8) -> (Layout, bool) {
-    (Layout::ALL[((v & 0x7F) as usize).min(3)], v & 0x80 != 0)
+    (Layout::EMBEDDED.get((v & 0x7F) as usize).copied().unwrap_or(Layout::SideBySide), v & 0x80 != 0)
 }
 
 /// A screen's spot in the composed picture: x, y, width, height.
 type Spot = (usize, usize, usize, usize);
 
-/// Size of the composed picture relative to the native one for screens
-/// drawn at internal scale `k`. Every layout but Large shows the screens
-/// at their own pixels (k). Large keeps its proportions (the small screen
-/// a third of the large one's height) at the smallest size where the
-/// small screen is a whole-pixel box average of its own pixels — `k / d`
-/// with d the largest of 1, 2, 3 dividing k — so a one-pixel stroke of
-/// the native screen still covers whole output pixels at full strength,
-/// and the large screen is never shrunk: 1x, 2x, 3x -> the native size
-/// (large screen 3x, 1.5x, 1x of its pixels; small 1:1, 2:1, 3:1 boxes),
-/// 4x -> twice it (large 1.5x, small 2:1).
+/// In Large the main rectangle is already three times native size.
+/// Choose the smallest whole canvas multiplier that retains all its
+/// detail. Whole native pixels on the inset stay aligned, even at 5x
+/// and 7x, where a divisor-only canvas would balloon to 7600 or 10640
+/// pixels wide. draw_screen area-averages the fractional ratios.
 pub fn canvas_scale(layout: Layout, k: usize) -> usize {
     let k = k.max(1);
-    if layout != Layout::Large {
-        return k;
-    }
-    let d = [3, 2, 1].into_iter().find(|d| k % d == 0).unwrap_or(1);
-    k / d
+    if layout == Layout::Large { k.div_ceil(3) } else { k }
 }
 
 /// The composed picture's size and where each screen lands (None when the
@@ -122,7 +114,9 @@ fn native_places(layout: Layout, swapped: bool) -> (usize, usize, Option<Spot>, 
     let (main, sub) = if swapped { (BOTTOM, TOP) } else { (TOP, BOTTOM) };
     let (w, h, m, s): (usize, usize, Spot, Option<Spot>) = match layout {
         Layout::Default => (400, 480, ((400 - main.0) / 2, 0, main.0, 240), Some(((400 - sub.0) / 2, 240, sub.0, 240))),
-        Layout::Single => (main.0, 240, (0, 0, main.0, 240), None),
+        // Overlay uses the whole frame for the primary screen. Its inset
+        // is drawn in viewport coordinates, after the main game shader.
+        Layout::Single | Layout::Overlay => (main.0, 240, (0, 0, main.0, 240), None),
         Layout::Large => {
             let (mw, mh) = (main.0 * 3, main.1 * 3);
             let (sw, sh) = sub;
@@ -365,6 +359,7 @@ pub struct Session {
     on_gpu: Arc<AtomicBool>,
     quick_slot: AtomicU8,
     pub gamepad: psx::Gamepad,
+    pub(super) overlay: overlay::Overlay,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -382,6 +377,7 @@ impl Session {
         let pad = Arc::new(AtomicU64::new(0));
         let turbo = Arc::new(AtomicBool::new(false));
         let layout = Arc::new(AtomicU8::new(layout));
+        let overlay = overlay::Overlay::default();
         let touch = Arc::new(AtomicU32::new(0));
         let state_req: Arc<Mutex<Option<StateReq>>> = Arc::new(Mutex::new(None));
         let state_msg: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -415,6 +411,7 @@ impl Session {
             pad: pad.clone(),
             turbo: turbo.clone(),
             layout: layout.clone(),
+            inset: overlay.inset.clone(),
             touch: touch.clone(),
             state_req: state_req.clone(),
             state_msg: state_msg.clone(),
@@ -441,6 +438,7 @@ impl Session {
             pad,
             turbo,
             layout,
+            overlay,
             touch,
             state_req,
             state_msg,
@@ -597,6 +595,7 @@ struct Worker {
     pad: Arc<AtomicU64>,
     turbo: Arc<AtomicBool>,
     layout: Arc<AtomicU8>,
+    inset: overlay::Inbox,
     touch: Arc<AtomicU32>,
     state_req: Arc<Mutex<Option<StateReq>>>,
     state_msg: Arc<Mutex<Option<String>>>,
@@ -633,6 +632,20 @@ pub(crate) fn catching_up(show: bool, lag: Duration, budget: Duration) -> bool {
     !show && lag > budget / 2
 }
 
+/// A slow first GPU frame can put the clock well behind before the
+/// audio device even starts draining its prefill. Once the queue holds
+/// the full 100 ms lead plus a frame, catching up any further would
+/// discard playable audio at the 150 ms cap. Keep normal catch-up when
+/// a hitch has actually depleted the queue.
+fn pace_with_audio(pacer: &mut psx::Pacer, pace: psx::Pace, queued: usize) -> psx::Pace {
+    let high = aruannex::n3ds::console::AUDIO_HZ as usize * 12 / 100;
+    if queued >= high && pace.lag >= Duration::from_secs_f64(1.0 / REFRESH_HZ) {
+        pacer.restart();
+        return pacer.next_at(Duration::ZERO, REFRESH_HZ);
+    }
+    pace
+}
+
 /// Share of the 3DS's frame work that grows with the internal scale, per
 /// renderer (`AutoScale::with_cost`). Software: the drawing, ~3.5-4x per
 /// step from 1x to 2x. GPU: measured flat in all six local games from 1x
@@ -661,13 +674,35 @@ pub(crate) struct ScaleCtl {
     /// Another core's GPU model (start scale, draw share, target)
     /// instead of the 3DS's.
     gpu_model: Option<(u32, f64, f64)>,
+    /// Zero uses the shared default for both Auto and fixed choices.
+    max: u32,
 }
 
 impl ScaleCtl {
+    fn for_3ds() -> Self {
+        Self { max: MAX_UPSCALE, ..Self::default() }
+    }
+
     /// Auto for a core whose GPU renderer costs differently from the
     /// 3DS's (`AutoScale::with_cost`; the software side is unchanged).
     pub(crate) fn with_gpu_model(start: u32, share: f64, target: f64) -> ScaleCtl {
-        ScaleCtl { auto: None, gpu: false, gpu_model: Some((start, share, target)) }
+        ScaleCtl { auto: None, gpu: false, gpu_model: Some((start, share, target)), max: 0 }
+    }
+
+    /// A core that renders beyond 4x raises the ceiling (up to
+    /// `n64::SCALE_LIMIT`); its device limit can lower it again.
+    pub(crate) fn set_max(&mut self, max: u32) {
+        let max = max.clamp(1, super::n64::SCALE_LIMIT);
+        if self.max != max {
+            self.max = max;
+            if let Some(a) = self.auto.as_mut() {
+                a.set_max(max);
+            }
+        }
+    }
+
+    fn limit(&self) -> u32 {
+        if self.max == 0 { DEFAULT_MAX_UPSCALE } else { self.max }
     }
 
     /// The scale to draw the next frame at for `setting`, drawing on the
@@ -683,10 +718,17 @@ impl ScaleCtl {
                 (true, None) => (1, GPU_DRAW_SHARE, GPU_TARGET),
                 (false, _) => (1, SOFTWARE_DRAW_SHARE, SOFTWARE_TARGET),
             };
-            self.auto.get_or_insert_with(|| AutoScale::with_cost(start, share, target)).scale()
+            let max = self.limit();
+            self.auto
+                .get_or_insert_with(|| {
+                    let mut a = AutoScale::with_cost(start, share, target);
+                    a.set_max(max);
+                    a
+                })
+                .scale()
         } else {
             self.auto = None;
-            setting.clamp(1, MAX_UPSCALE)
+            setting.clamp(1, self.limit())
         }
     }
 
@@ -761,33 +803,82 @@ fn handle_state(emu: &mut N3ds, game: &Path, req: StateReq, layout: (Layout, boo
             }).err()
         }
         StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
-            Err(_) => format!("Slot {n} is empty"),
+            Err(_) => super::psx::state_empty(n),
             Ok(bytes) => match emu.load_state(psx::unpack_state(&bytes).1) {
-                Ok(()) => format!("State loaded from slot {n}"),
+                Ok(()) => super::psx::state_loaded(n),
                 Err(e) => format!("Load state failed: {e}"),
             },
         }),
     }
 }
 
-/// Composes the screens into the layout's picture and hands it to the
-/// view, on its own thread: at 4x that is ~3 ms a frame (a 1600x1920
-/// picture built and converted) the emulation thread no longer waits
-/// for — the next frame is emulated meanwhile. Latest frame wins: a
-/// frame that arrives while the previous one is still being composed
-/// replaces any waiting one.
+/// The GPU can finish an LCD pair on the display thread, while the
+/// emulation thread starts the next frame and keeps supplying the DSP.
+enum DisplayFrame {
+    Pending(aruannex::n3ds::gpu::host::PendingScreens),
+    Ready(aruannex::n3ds::gpu::Screens),
+}
+
+impl DisplayFrame {
+    fn with_pixels(self, draw: impl FnOnce(usize, &[u32], &[u32])) {
+        match self {
+            Self::Pending(p) => p.with_pixels(|k, top, bottom| draw(k as usize, top, bottom)),
+            Self::Ready(s) => draw(s.scale as usize, &s.top, &s.bottom),
+        }
+    }
+}
+
+/// All but Large have a 1:1 mapping. Copy each LCD straight into the
+/// reusable upload buffer, keeping its channel order and making it opaque.
+fn pack_rgba(out: &mut Vec<u8>, top: &[u32], bottom: &[u32], k: usize,
+             layout: Layout, swapped: bool) -> (usize, usize) {
+    let (w, h, top_at, bottom_at) = places(layout, swapped, k);
+    out.resize(w * h * 4, 0);
+    let dst: &mut [u32] = bytemuck::cast_slice_mut(out);
+    for (src, at) in [(top, top_at), (bottom, bottom_at)] {
+        let Some((x, y, width, height)) = at else { continue };
+        let target = &mut dst[y * w..(y + height) * w];
+        if src.len() != width * height {
+            for row in target.chunks_exact_mut(w) {
+                if layout == Layout::SideBySide {
+                    row[x..x + width].fill(0xff00_0000);
+                } else {
+                    row.fill(0xff00_0000);
+                }
+            }
+            continue;
+        }
+        // Only the narrower LCD in the stacked layout has side bars.
+        for (row, input) in target.chunks_exact_mut(w).zip(src.chunks_exact(width)) {
+            if layout == Layout::Default && width < w {
+                row[..x].fill(0xff00_0000);
+                row[x + width..].fill(0xff00_0000);
+            }
+            for (p, value) in row[x..x + width].iter_mut().zip(input) {
+                *p = *value | 0xff00_0000;
+            }
+        }
+    }
+    (w, h)
+}
+
+type Mailbox = Arc<(Mutex<Option<DisplayFrame>>, std::sync::Condvar)>;
+
+/// Latest frame wins. A superseded frame releases its mapping without
+/// blocking emulation on an LCD transfer that won't be displayed.
 struct Publisher {
-    mailbox: Arc<(Mutex<Option<aruannex::n3ds::gpu::Screens>>, std::sync::Condvar)>,
+    mailbox: Mailbox,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Publisher {
     fn new(w: &Worker) -> Publisher {
-        let mailbox: Arc<(Mutex<Option<aruannex::n3ds::gpu::Screens>>, std::sync::Condvar)> = Arc::default();
+        let mailbox: Mailbox = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let (mb, st) = (mailbox.clone(), stop.clone());
         let (frames, render, layout, gpu) = (w.frames.clone(), w.render.clone(), w.layout.clone(), w.gpu.clone());
+        let inset = w.inset.clone();
         let thread = std::thread::Builder::new()
             .name("aes-3ds-publish".into())
             .spawn(move || {
@@ -806,8 +897,18 @@ impl Publisher {
                         }
                     };
                     let (l, sw) = unpack_layout(layout.load(Ordering::Relaxed));
-                    let (px, w, h) = compose(&s.top, &s.bottom, s.scale as usize, l, sw);
-                    psx::publish_frame(&frames, &render, &px, w, h, &mut scratch, w as f32 / h as f32);
+                    s.with_pixels(|k, top, bottom| {
+                        if l == Layout::Overlay {
+                            overlay::publish(&inset, top, bottom, k, sw);
+                        }
+                        if l != Layout::Large && !psx::needs_color_adjustment(&render) {
+                            let (w, h) = pack_rgba(&mut scratch, top, bottom, k, l, sw);
+                            psx::publish_rgba(&frames, w, h, &mut scratch, w as f32 / h as f32);
+                        } else {
+                            let (px, w, h) = compose(top, bottom, k, l, sw);
+                            psx::publish_frame(&frames, &render, &px, w, h, &mut scratch, w as f32 / h as f32);
+                        }
+                    });
                     gpu.arrived.fetch_add(1, Ordering::Relaxed);
                 }
             })
@@ -815,10 +916,16 @@ impl Publisher {
         Publisher { mailbox, stop, thread }
     }
 
-    /// Hands a frame over (replacing one still waiting).
-    fn send(&self, s: aruannex::n3ds::gpu::Screens) {
-        *self.mailbox.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(s);
+    /// A frame still waiting means composition is falling behind even
+    /// if the emulation thread is meeting its own frame budget.
+    fn send(&self, emu: &N3ds) -> bool {
+        let s = match emu.sys.gx.pica.take_prefetched_screens() {
+            Some(p) => DisplayFrame::Pending(p),
+            None => DisplayFrame::Ready(emu.screens()),
+        };
+        let replaced = self.mailbox.0.lock().unwrap_or_else(|p| p.into_inner()).replace(s);
         self.mailbox.1.notify_one();
+        replaced.is_some()
     }
 }
 
@@ -928,7 +1035,10 @@ fn run(mut emu: N3ds, w: Worker) {
         emu.load_state(psx::unpack_state(&bytes).1).expect("AES_3DS_STATE loads");
     }
     let audio: psx::AudioQueue = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(16384)));
-    let _stream = psx::start_audio(audio.clone(), aruannex::n3ds::console::AUDIO_HZ as f64);
+    // Build the lead from actual DSP samples. During startup and after
+    // turbo, wait for the queue instead of injecting silence into it.
+    let rate = aruannex::n3ds::console::AUDIO_HZ;
+    let stream = psx::start_buffered_audio(audio.clone(), rate as f64, rate as usize / 10);
     // ~150ms of stereo pairs at the DSP's output rate.
     let max_q = aruannex::n3ds::console::AUDIO_HZ as usize * 15 / 100;
     {
@@ -938,7 +1048,7 @@ fn run(mut emu: N3ds, w: Worker) {
     }
     let publisher = Publisher::new(&w);
     let mut pacer = psx::Pacer::new();
-    let mut scale = ScaleCtl::default();
+    let mut scale = ScaleCtl::for_3ds();
     let budget = Duration::from_secs_f64(1.0 / REFRESH_HZ);
     let mut aq = AqLog::new();
     let mut frame_no = 0u64;
@@ -952,7 +1062,7 @@ fn run(mut emu: N3ds, w: Worker) {
                 audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
                 pacer.restart();
                 // The state carries the picture: show it even while paused.
-                publisher.send(emu.screens());
+                publisher.send(&emu);
             }
             if let Some(msg) = msg {
                 *w.state_msg.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
@@ -985,7 +1095,7 @@ fn run(mut emu: N3ds, w: Worker) {
         if w.paused.load(Ordering::Relaxed) {
             pacer.restart();
             // The layout can change while paused: show it.
-            publisher.send(emu.screens());
+            publisher.send(&emu);
             std::thread::sleep(Duration::from_millis(30));
             continue;
         }
@@ -1003,9 +1113,8 @@ fn run(mut emu: N3ds, w: Worker) {
             audio.lock().unwrap_or_else(|p| p.into_inner()).clear();
             pacer.restart();
         } else {
-            {
+            let queued = {
                 let mut q = audio.lock().unwrap_or_else(|p| p.into_inner());
-                pacer.prime_audio(&mut q, aruannex::n3ds::console::AUDIO_HZ);
                 aq.qmin = aq.qmin.min(q.len());
                 for s in samples.chunks_exact(2) {
                     q.push_back((s[0], s[1]));
@@ -1015,8 +1124,10 @@ fn run(mut emu: N3ds, w: Worker) {
                     q.pop_front();
                     aq.trimmed += 1;
                 }
-            }
+                q.len()
+            };
             let pace = pacer.next(REFRESH_HZ);
+            let pace = if stream.is_some() { pace_with_audio(&mut pacer, pace, queued) } else { pace };
             if !pace.wait.is_zero() {
                 let t = std::time::Instant::now();
                 std::thread::sleep(pace.wait);
@@ -1025,15 +1136,16 @@ fn run(mut emu: N3ds, w: Worker) {
             show = pace.show;
             lag = pace.lag;
         }
+        let mut dropped = false;
         if show {
             let t = std::time::Instant::now();
-            publisher.send(emu.screens());
+            dropped = publisher.send(&emu);
             aq.publish += t.elapsed();
         }
         // Auto judges the pacing outcome; fast-forward has none.
         if !turbo {
             let work = work_start.elapsed().saturating_sub(slept);
-            scale.frame(work, budget, catching_up(show, lag, budget), lag);
+            scale.frame(work, budget, dropped || catching_up(show, lag, budget), lag);
             aq.wmax = aq.wmax.max(work);
             aq.load = scale.auto.as_ref().map_or(f64::NAN, |a| a.load());
             aq.skipped += !show as u32;
@@ -1049,6 +1161,67 @@ fn run(mut emu: N3ds, w: Worker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A per-core ceiling bounds both fixed choices and Auto; without one
+    /// the shared 4x limit applies as before.
+    #[test]
+    fn scale_ctl_ceiling_bounds_fixed_and_auto_scales() {
+        let mut shared = ScaleCtl::default();
+        assert_eq!(shared.pick(8, true), DEFAULT_MAX_UPSCALE);
+        let mut c = ScaleCtl::with_gpu_model(2, 0.05, 0.75);
+        c.set_max(8);
+        assert_eq!(c.pick(6, true), 6);
+        assert_eq!(c.pick(9, true), 8);
+        c.set_max(5);
+        assert_eq!(c.pick(8, true), 5);
+        let budget = Duration::from_secs_f64(1.0 / 60.0);
+        c.set_max(8);
+        assert_eq!(c.pick(AUTO, true), 2);
+        for _ in 0..4000 {
+            c.frame(budget.mul_f64(0.2), budget, false, Duration::ZERO);
+            c.pick(AUTO, true);
+        }
+        assert_eq!(c.pick(AUTO, true), 8);
+    }
+
+    #[test]
+    fn catch_up_stops_before_it_discards_startup_audio() {
+        let rate = aruannex::n3ds::console::AUDIO_HZ as usize;
+        let mut pacer = psx::Pacer::new();
+        // Simulate a 200 ms startup stall, then fast frames while the
+        // device primes. Catch-up must stop before the 150 ms trim cap.
+        let mut queued = 0;
+        loop {
+            let late = pacer.next_at(Duration::from_millis(200), REFRESH_HZ);
+            queued += (rate as f64 / REFRESH_HZ).ceil() as usize;
+            let pace = pace_with_audio(&mut pacer, late, queued);
+            assert!(queued < rate * 15 / 100);
+            if !pace.wait.is_zero() {
+                assert!(queued >= rate / 10 && pace.show && pace.lag.is_zero());
+                break;
+            }
+        }
+        let late = pacer.next_at(Duration::from_millis(110), REFRESH_HZ);
+        assert!(pace_with_audio(&mut pacer, late, rate / 20).wait.is_zero());
+    }
+
+    #[test]
+    fn direct_upload_matches_composition_and_clears_old_pixels() {
+        let mut upload = Vec::new();
+        for k in [1, 2, 8] {
+            let top: Vec<u32> = (0..400*240*k*k).map(|p| p as u32 * 133).collect();
+            let bottom: Vec<u32> = (0..320*240*k*k).map(|p| !(p as u32 * 77)).collect();
+            for layout in [Layout::SideBySide, Layout::Default, Layout::Single, Layout::Overlay] {
+                for swapped in [true, false] {
+                    let (rgb, w, h) = compose(&top, &bottom, k, layout, swapped);
+                    assert_eq!(pack_rgba(&mut upload, &top, &bottom, k, layout, swapped), (w, h));
+                    assert_eq!(upload.len(), w*h*4);
+                    assert!(upload.chunks_exact(4).zip(rgb).all(|(p, v)|
+                        p == [(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]));
+                }
+            }
+        }
+    }
 
     /// The touch mapping must agree with where `compose` puts the bottom
     /// screen, for every layout and swap: a marked bottom pixel maps back
@@ -1069,7 +1242,7 @@ mod tests {
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 bottom[(by + dy) * 320 + bx + dx] = 0xFF;
             }
-            for l in Layout::ALL {
+            for l in Layout::EMBEDDED {
                 for sw in [false, true] {
                     let (px, w, h) = compose(&top, &bottom, 1, l, sw);
                     let Some(i) = px.iter().position(|&p| p != 0) else {
@@ -1146,7 +1319,7 @@ mod tests {
         for k in 1..=MAX_UPSCALE as usize {
             let top = vec![0xFF00_00FFu32; 400 * 240 * k * k];
             let bottom = vec![0xFFFF_0000u32; 320 * 240 * k * k];
-            for l in Layout::ALL {
+            for l in Layout::EMBEDDED {
                 for sw in [false, true] {
                     let (px, w, h) = compose(&top, &bottom, k, l, sw);
                     let (nw, nh, nt, nb) = places(l, sw, 1);
@@ -1170,8 +1343,7 @@ mod tests {
             assert_eq!(h * 3, 720 * 3 * canvas_scale(Layout::Large, k));
             assert_eq!(w, (1200 + 320) * canvas_scale(Layout::Large, k));
         }
-        // 1x-3x stay at the native Large size; 4x doubles it.
-        assert_eq!([1, 2, 3, 4].map(|k| canvas_scale(Layout::Large, k)), [1, 1, 1, 2]);
+        assert_eq!([1, 2, 3, 4, 5, 6, 7, 8].map(|k| canvas_scale(Layout::Large, k)), [1, 1, 1, 2, 2, 2, 3, 3]);
         assert_eq!(canvas_scale(Layout::Default, 3), 3);
     }
 
@@ -1188,7 +1360,7 @@ mod tests {
                     bottom[y * 320 * k + x] = 0xFF;
                 }
             }
-            for l in Layout::ALL {
+            for l in Layout::EMBEDDED {
                 for sw in [false, true] {
                     let (px, w, h) = compose(&top, &bottom, k, l, sw);
                     let Some(i) = px.iter().position(|&p| p != 0) else {
@@ -1229,7 +1401,7 @@ mod tests {
     fn auto_scale_steps_for_the_3ds_worker() {
         let budget = Duration::from_secs_f64(1.0 / REFRESH_HZ);
         let light = budget.mul_f64(0.12);
-        let mut c = ScaleCtl::default();
+        let mut c = ScaleCtl::for_3ds();
         assert_eq!(c.pick(AUTO, false), 1, "Auto starts at native");
         let mut k = 1;
         for _ in 0..400 {
@@ -1256,7 +1428,15 @@ mod tests {
             k = c.pick(AUTO, true);
             c.frame(light, budget, false, Duration::ZERO);
         }
-        assert_eq!(k, MAX_UPSCALE);
+        assert_eq!(k, 8);
+        // A slow frame publisher must also be able to back off from 8x.
+        for _ in 0..60 {
+            c.frame(light, budget, true, Duration::ZERO);
+        }
+        assert!(c.pick(AUTO, true) < 8);
+        for fixed in 5..=8 {
+            assert_eq!(c.pick(fixed, true), fixed);
+        }
         assert_eq!(c.pick(AUTO, false), 1);
     }
 
@@ -1269,7 +1449,7 @@ mod tests {
         assert!(!catching_up(false, budget.mul_f64(0.26), budget), "4.3 ms behind after a 21 ms frame");
         assert!(catching_up(false, budget * 2, budget));
         assert!(!catching_up(true, budget * 2, budget), "shown frames never count");
-        let mut c = ScaleCtl::default();
+        let mut c = ScaleCtl::for_3ds();
         for _ in 0..2000 {
             c.pick(AUTO, true);
             c.frame(budget.mul_f64(0.4), budget, false, Duration::ZERO);
@@ -1280,7 +1460,7 @@ mod tests {
             let (work, lag) = if heavy { (budget.mul_f64(1.26), budget.mul_f64(0.26)) } else { (budget.mul_f64(0.21), Duration::ZERO) };
             c.frame(work, budget, catching_up(heavy, lag, budget), lag);
         }
-        assert_eq!(c.pick(AUTO, true), MAX_UPSCALE, "the hangar keeps 4x");
+        assert_eq!(c.pick(AUTO, true), MAX_UPSCALE, "the hangar keeps 8x");
     }
 
     #[test]
@@ -1288,7 +1468,7 @@ mod tests {
         let i = unpack_pad(pack_pad(button::A | button::L, -0x9C, 0x50));
         assert_eq!((i.buttons, i.circle), (button::A | button::L, (-0x9C, 0x50)));
         assert_eq!(pad_buttons(b::CIRCLE | b::SQUARE | b::START), button::A | button::Y | button::START);
-        for l in Layout::ALL {
+        for l in Layout::EMBEDDED {
             for sw in [false, true] {
                 assert_eq!(unpack_layout(pack_layout(l, sw)), (l, sw));
             }
@@ -1388,7 +1568,8 @@ mod tests {
         }
         let secs: u64 = std::env::var("AES_3DS_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
         let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
-        let s = Session::start(&game, 0).unwrap();
+        let layout = if std::env::var_os("AES_3DS_OVERLAY").is_some() { Layout::Overlay } else { Layout::Default };
+        let s = Session::start(&game, pack_layout(layout, false)).unwrap();
         s.set_upscale(AUTO);
         let mut seen = Vec::new();
         for t in 0..secs {
@@ -1404,6 +1585,23 @@ mod tests {
         assert!(seen.iter().all(|&k| (1..=MAX_UPSCALE).contains(&k)));
         let f = s.frames().lock().unwrap();
         assert!(f.seq > secs * 30, "frames are published ({})", f.seq);
+        drop(f);
+        // Verify the published pixels, not just the requested scale.
+        for k in 5..=MAX_UPSCALE {
+            s.set_upscale(k);
+            let start = std::time::Instant::now();
+            let (w, h, _, _) = places(layout, false, k as usize);
+            loop {
+                assert!(start.elapsed() < Duration::from_secs(10), "no {k}x picture");
+                std::thread::sleep(Duration::from_millis(25));
+                let f = s.frames().lock().unwrap();
+                if (f.w, f.h) != (w, h) { continue; }
+                assert_eq!(f.rgba.len(), w * h * 4);
+                assert_eq!(s.active_upscale(), k);
+                eprintln!("Fixed {k}x on {layout:?}: {w}x{h}, GPU {}", s.gpu_active());
+                break;
+            }
+        }
     }
 
     /// Pacing, audio and the front end's responsiveness while a real game
@@ -1436,7 +1634,8 @@ mod tests {
             std::env::set_var("AES_MUTE_AUDIO", "1");
         }
         let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
-        let s = Session::start(&game, 0).unwrap();
+        let layout = if std::env::var_os("AES_3DS_OVERLAY").is_some() { Layout::Overlay } else { Layout::Default };
+        let s = Session::start(&game, pack_layout(layout, false)).unwrap();
         s.set_upscale(setting);
         // The UI stand-in: wakes every 1/60 s at normal priority and
         // records how late it ran.
@@ -1460,7 +1659,7 @@ mod tests {
             })
         };
         let mut last = 0;
-        // `AES_3DS_SWITCH=1`: a fixed scale stepping 1x..4x every 5 s.
+        // `AES_3DS_SWITCH=1`: a fixed scale stepping 1x..8x every 5 s.
         let switch = std::env::var_os("AES_3DS_SWITCH").is_some();
         for t in 0..secs {
             if switch && t % 5 == 0 {

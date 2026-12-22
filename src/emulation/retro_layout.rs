@@ -21,10 +21,15 @@ pub enum Layout {
     /// The main screen large, the other small beside it.
     Large,
     SideBySide,
+    /// AES composites the second screen independently of the main picture.
+    Overlay,
 }
 
 impl Layout {
     pub const ALL: [Layout; 4] = [Layout::Default, Layout::Single, Layout::Large, Layout::SideBySide];
+
+    // Keep the four RetroArch option indices stable in saved settings.
+    pub const EMBEDDED: [Layout; 5] = [Layout::Default, Layout::Single, Layout::Large, Layout::SideBySide, Layout::Overlay];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -32,6 +37,7 @@ impl Layout {
             Layout::Single => "Single Screen",
             Layout::Large => "Large + Small Screen",
             Layout::SideBySide => "Side by Side",
+            Layout::Overlay => "Subtle Overlay",
         }
     }
 }
@@ -132,6 +138,8 @@ fn set(text: &str, key: &str, value: &str) -> String {
 /// options (the player's other settings carry over).
 pub fn write(core: &CoreLayout, game_opt: &Path, core_opt: &Path, layout: Layout, swapped: bool) -> std::io::Result<()> {
     let base = std::fs::read_to_string(game_opt).or_else(|_| std::fs::read_to_string(core_opt)).unwrap_or_default();
+    // External cores have no floating screen. Keep both screens visible.
+    let layout = if layout == Layout::Overlay { Layout::Large } else { layout };
     let i = Layout::ALL.iter().position(|&l| l == layout).unwrap_or(0);
     let text = set(&base, core.layout_key, core.values[i]);
     let text = set(&text, core.swap_key, if swapped { "Bottom" } else { "Top" });

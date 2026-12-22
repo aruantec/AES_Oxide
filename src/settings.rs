@@ -39,11 +39,6 @@ pub struct Settings {
     /// dismissed (a newer tag still re-prompts).
     pub updates: Updates,
     pub ui: Ui,
-    /// Whether `Ui.ScaleFactor` was actually present in the loaded JSON —
-    /// Lacrima's `HasPersistedScaleFactor`. When false, the app picks the
-    /// first-run default (display DPI, clamped 1..=2) instead of 1.0.
-    #[serde(skip)]
-    pub scale_factor_persisted: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -453,14 +448,17 @@ impl Default for Audio {
     }
 }
 
-/// Optional GameCube IPL preference when firmware startup is enabled.
+/// GameCube IPL preference when firmware startup is enabled. The built-in
+/// AES GCX startup is the default; a chosen regional dump that is missing
+/// falls back to it at launch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum GcnIpl {
+    #[default]
+    Builtin,
     Usa,
     Eur,
     Jap,
-    #[default]
     #[serde(other)]
     Auto,
 }
@@ -510,6 +508,7 @@ pub struct Emulation {
     /// swapped). Once picked it stays — it used to be per game and
     /// looked reset whenever another game started.
     pub three_ds_layout: u8,
+    pub three_ds_overlay: ThreeDsOverlay,
     /// Selected 3DS Libretro core id — handed to RetroArch via `-L`.
     /// Empty means the first installed core by display name is the
     /// default.
@@ -541,6 +540,11 @@ pub struct Emulation {
     /// Attempt the disc region's optional GameCube startup ROM.
     pub gcn_real_bios: bool,
     pub gcn_ipl_region: GcnIpl,
+    /// Wii common key for retail Wii discs: typed as 32 hex digits, or the
+    /// path of a key file (raw 16 bytes or text holding hex keys, such as a
+    /// BootMii keys list). Empty leaves retail discs locked. Only handed to
+    /// AruanGCX at launch, never logged.
+    pub wii_key: String,
     /// The Dreamcast's system language (what games read from the
     /// console's settings): 0 = Default (English with the built-in
     /// start-up, the BIOS's own setting with the real BIOS), 1-6 =
@@ -582,6 +586,30 @@ pub struct Emulation {
     /// play exe and an optional setup launcher, paths relative to
     /// the install dir so they survive a moved tree.
     pub decomp_bins: std::collections::BTreeMap<String, DecompBins>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OverlayCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct ThreeDsOverlay {
+    /// Percent of the game viewport width.
+    pub width: u8,
+    pub opacity: u8,
+    pub corner: OverlayCorner,
+}
+
+impl Default for ThreeDsOverlay {
+    fn default() -> Self {
+        Self { width: 18, opacity: 35, corner: OverlayCorner::BottomRight }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -676,6 +704,7 @@ pub struct StatsOpts {
     pub frametime_graph: bool,
     pub gpu_info: bool,
     pub overlay_opacity: f32,
+    pub overlay_size: u8,
 }
 
 impl Default for StatsOpts {
@@ -692,6 +721,7 @@ impl RenderOpts {
             frametime_graph: self.frametime_graph,
             gpu_info: self.gpu_info,
             overlay_opacity: self.overlay_opacity,
+            overlay_size: self.overlay_size,
         }
     }
 
@@ -701,6 +731,7 @@ impl RenderOpts {
         self.frametime_graph = s.frametime_graph;
         self.gpu_info = s.gpu_info;
         self.overlay_opacity = s.overlay_opacity;
+        self.overlay_size = s.overlay_size;
     }
 }
 
@@ -718,6 +749,7 @@ pub struct RenderOpts {
     pub saturation: f32,
     /// RenderOverlayOpacity — stats-overlay panel alpha.
     pub overlay_opacity: f32,
+    pub overlay_size: u8,
     /// DisableVSync — applied to the app's present mode at startup.
     pub disable_vsync: bool,
     /// LowLatencyCapture — single-buffered WGC frame pool; applies
@@ -768,7 +800,7 @@ pub struct RenderOpts {
     /// is the PSX host-GPU scale.
     pub n64_upscale: u8,
     /// Nintendo 3DS internal resolution (embedded AruanNEX): 0 = Auto
-    /// (the default — the highest scale the load allows), 1..=4 fixed
+    /// (the default — the highest scale the load allows), 1..=8 fixed
     /// (the 3DS "Internal Resolution" context menu).
     pub n3ds_upscale: u8,
     /// Dreamcast internal resolution (embedded AruanGEN, GPU renderer):
@@ -794,6 +826,16 @@ pub struct RenderOpts {
     pub ps2_smooth_textures: bool,
     /// Contrast-sensitive smoothing on the final PS2 picture.
     pub ps2_aa: bool,
+    /// Optional per-section AruanNR pass for built-in PS2 and GameCube.
+    pub anr_enabled: bool,
+    pub anr_temporal: bool,
+    pub anr_generation: bool,
+    /// Blend from normal linear sampling (0) to full reconstruction (1).
+    pub anr_strength: f32,
+    /// PSX display profile: 0 = 3D, 1 = pre-rendered backgrounds, 2 = pixel art.
+    pub psx_nr_profile: u8,
+    pub psx_nr_text: bool,
+    pub psx_nr_dedither: bool,
     /// PSP GPU resolution, 0 for automatic or 1 through 4 for fixed.
     pub psp_upscale: u8,
     /// Bilinear filtering for PSP sprites and pretransformed 2D textures.
@@ -825,6 +867,7 @@ impl Default for RenderOpts {
             brightness: 1.0,
             saturation: 1.0,
             overlay_opacity: 0.55,
+            overlay_size: 100,
             disable_vsync: false,
             low_latency: true,
             remove_pillars: false,
@@ -852,6 +895,13 @@ impl Default for RenderOpts {
             ps2_upscale: 0,
             ps2_smooth_textures: false,
             ps2_aa: false,
+            anr_enabled: false,
+            anr_temporal: true,
+            anr_generation: false,
+            anr_strength: 1.0,
+            psx_nr_profile: 0,
+            psx_nr_text: true,
+            psx_nr_dedither: true,
             psp_upscale: 0,
             psp_smooth_2d: false,
             gcn_upscale: 0,
@@ -889,6 +939,7 @@ impl Default for Emulation {
             section_order: Default::default(),
             default_handlers: Default::default(),
             three_ds_layout: 0,
+            three_ds_overlay: ThreeDsOverlay::default(),
             selected_3ds_core: String::new(),
             selected_n64_core: String::new(),
             selected_nes_core: String::new(),
@@ -899,7 +950,8 @@ impl Default for Emulation {
             dc_real_bios: false,
             saturn_real_bios: false,
             gcn_real_bios: true,
-            gcn_ipl_region: GcnIpl::Auto,
+            gcn_ipl_region: GcnIpl::Builtin,
+            wii_key: String::new(),
             dc_language: 0,
             ps2_language: 0,
             selected_snes_core: String::new(),
@@ -919,7 +971,6 @@ impl Default for Emulation {
     }
 }
 
-/// Global UI scale (Lacrima's ScaleFactor — the "Scaling" slider in the
 /// 10-band equalizer gains in dB (ISO centers 31Hz..16kHz, ±12dB) —
 /// the mini-player style EQ drawer between transport and waveform.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -955,16 +1006,17 @@ impl Default for Updates {
     }
 }
 
-/// UI tab, 1.0..=3.0). Zooms all chrome uniformly.
+/// Global appearance and scaling preferences.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Ui {
-    /// Last effective factor (monitor base x manual) — a readable
-    /// cache and the migration source for `scale_manual`.
-    pub scale_factor: f32,
-    /// Manual offset from the monitor's auto DPI scale — None until
-    /// migrated/first slider touch. The effective factor recomputes
-    /// each frame, so the UI follows DPI across monitors.
+    /// None follows the window. Only an explicit user choice pins the size.
+    pub scale_percent: Option<f32>,
+    // Read the old inverse zoom fields once. Do not write a computed Auto
+    // value back to disk or it would become a manual override on restart.
+    #[serde(skip_serializing)]
+    pub scale_factor: Option<f32>,
+    #[serde(skip_serializing)]
     pub scale_manual: Option<f32>,
     /// "Show knob" (UI tab) — the grab-knob affordance on the pill
     /// progress bars (carousel + mini seek/volume). Off keeps the
@@ -982,7 +1034,8 @@ pub struct Ui {
 impl Default for Ui {
     fn default() -> Self {
         Self {
-            scale_factor: 1.0,
+            scale_percent: None,
+            scale_factor: None,
             scale_manual: None,
             progress_knob: false,
             custom_cursor: true,
@@ -1008,7 +1061,6 @@ impl Default for Settings {
             emulation: Emulation::default(),
             updates: Updates::default(),
             ui: Ui::default(),
-            scale_factor_persisted: false,
         }
     }
 }
@@ -1083,10 +1135,6 @@ pub fn load() -> Settings {
         }
     };
     unset_shadertoy_to_default(&mut settings.effects);
-    settings.scale_factor_persisted = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|v| v.get("Ui")?.get("ScaleFactor").cloned())
-        .is_some();
     // The shared RetroArch frontend moved Emulators/3DS/RetroArch →
     // Emulators/RetroArch — repoint a saved path still aimed at the
     // migrated tree so the settings card shows the live install.
@@ -1188,11 +1236,13 @@ mod tests {
         assert_eq!(RenderOpts::default().n3ds_upscale, 0);
         let old: RenderOpts = serde_json::from_str(r#"{"N64Upscale": 3}"#).unwrap();
         assert_eq!((old.n3ds_upscale, old.n64_upscale), (0, 3));
-        let mut r = RenderOpts::default();
-        r.n3ds_upscale = 2;
-        let back: RenderOpts = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
-        assert_eq!(back.n3ds_upscale, 2);
-        assert!(serde_json::to_string(&r).unwrap().contains("\"N3dsUpscale\":2"));
+        for scale in [2, 8] {
+            let r = RenderOpts { n3ds_upscale: scale, ..Default::default() };
+            let json = serde_json::to_value(&r).unwrap();
+            assert_eq!(json["N3dsUpscale"], scale);
+            let back: RenderOpts = serde_json::from_value(json).unwrap();
+            assert_eq!(back.n3ds_upscale, scale);
+        }
     }
 
     /// Saturn internal resolution: Auto by default and for files written
@@ -1226,14 +1276,23 @@ mod tests {
     fn gamecube_boot_preference_keeps_legacy_direct_boot() {
         let mut e: Emulation = serde_json::from_str(r#"{"GcnRealBios":false}"#).unwrap();
         assert!(!e.gcn_real_bios);
-        assert_eq!(e.gcn_ipl_region, GcnIpl::Auto);
+        assert_eq!(e.gcn_ipl_region, GcnIpl::Builtin, "the built-in startup is the default");
         e.gcn_real_bios = true;
-        for region in [GcnIpl::Usa, GcnIpl::Eur, GcnIpl::Jap, GcnIpl::Auto] {
+        for region in [GcnIpl::Builtin, GcnIpl::Usa, GcnIpl::Eur, GcnIpl::Jap, GcnIpl::Auto] {
             e.gcn_ipl_region = region;
             let stored: Emulation = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
             assert!(stored.gcn_real_bios);
             assert_eq!(stored.gcn_ipl_region, region);
         }
+    }
+
+    #[test]
+    fn wii_key_defaults_empty_and_round_trips() {
+        let mut e: Emulation = serde_json::from_str(r#"{"GcnRealBios":true}"#).unwrap();
+        assert!(e.wii_key.is_empty());
+        e.wii_key = r"C:\keys\keys.txt".into();
+        let stored: Emulation = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert_eq!(stored.wii_key, e.wii_key);
     }
 
     #[test]

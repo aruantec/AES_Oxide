@@ -76,25 +76,38 @@ impl Resolution {
     }
 }
 
-fn is_bios_sized(p: &Path) -> bool {
-    p.is_file() && p.metadata().is_ok_and(|m| m.len() == BIOS_LEN)
+// Other systems (notably Saturn and Amiga) also use 512 KiB images.
+// Require PS1 ROM metadata even for a hand-picked or renamed file.
+fn read_psx_bios(path: &Path) -> Option<Vec<u8>> {
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() || meta.len() != BIOS_LEN { return None; }
+    let bytes = std::fs::read(path).ok()?;
+    const VERSION: &[u8] = b"System ROM Version ";
+    const MAKER: &[u8] = b"Sony Computer Entertainment";
+    if bytes.len() != BIOS_LEN as usize || bytes == aruanbx::psx::IMAGE { return None; }
+    let version = bytes.windows(VERSION.len() + 3).any(|s| {
+        s.strip_prefix(VERSION).is_some_and(|v| v[0].is_ascii_digit() && v[1] == b'.' && v[2].is_ascii_digit())
+    });
+    (version && bytes.windows(MAKER.len()).any(|s| s == MAKER)).then_some(bytes)
 }
 
-/// Every BIOS-looking file in `dir` — flat 512 KiB images, scph*/bios*
-/// names first.
-fn list_bios(dir: &Path) -> Vec<PathBuf> {
-    let mut hits: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| is_bios_sized(p))
-        .collect();
+pub(super) fn valid_bios(path: &Path) -> bool {
+    read_psx_bios(path).is_some()
+}
+
+fn bios_folders() -> impl Iterator<Item = PathBuf> {
+    [bios_dir(), emu_dl::duckstation_dir().map(|d| d.join("bios")),
+        emu_dl::retroarch_dir().map(|d| d.join("system"))].into_iter().flatten()
+}
+
+fn list_bios(dir: &Path) -> impl Iterator<Item = (PathBuf, Vec<u8>)> + use<> {
+    let mut hits: Vec<_> = std::fs::read_dir(dir).into_iter().flatten()
+        .flatten().map(|entry| entry.path()).collect();
     hits.sort_by_key(|p| {
         let n = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-        (!(n.contains("scph") || n.contains("bios")) as u8, n)
+        (!n.starts_with("scph"), n)
     });
-    hits
+    hits.into_iter().filter_map(|path| read_psx_bios(&path).map(|rom| (path, rom)))
 }
 
 /// The selector value of the built-in AES-PSX BIOS (also what an empty
@@ -114,13 +127,7 @@ impl Bios {
     pub fn bytes(&self) -> Result<Vec<u8>, String> {
         match self {
             Bios::Builtin => Ok(aruanbx::psx::IMAGE.to_vec()),
-            Bios::File(p) => {
-                let b = std::fs::read(p).map_err(|e| format!("BIOS read failed: {e}"))?;
-                if b.len() != BIOS_LEN as usize {
-                    return Err("PSX BIOS must be a raw 512 KiB dump".into());
-                }
-                Ok(b)
-            }
+            Bios::File(p) => read_psx_bios(p).ok_or_else(|| "Choose a valid 512 KiB PlayStation BIOS.".to_owned()),
         }
     }
 }
@@ -130,7 +137,7 @@ impl Bios {
 /// built-in one instead of blocking the launch).
 pub fn resolve_bios(cfg: &settings::Emulation) -> Bios {
     match cfg.emulators.get(super::ARUANPSX_HANDLER).map(|p| p.trim()) {
-        Some(p) if !p.is_empty() && p != BUILTIN_BIOS && is_bios_sized(Path::new(p)) => Bios::File(PathBuf::from(p)),
+        Some(p) if !p.is_empty() && p != BUILTIN_BIOS && valid_bios(Path::new(p)) => Bios::File(PathBuf::from(p)),
         _ => Bios::Builtin,
     }
 }
@@ -141,21 +148,29 @@ pub fn resolve_bios(cfg: &settings::Emulation) -> Bios {
 /// (DuckStation's `bios/`, RetroArch's `system/`), then a configured
 /// file found nowhere else.
 pub fn bios_choices(cfg: &settings::Emulation) -> Vec<(String, String)> {
+    bios_choices_in(cfg, bios_folders())
+}
+
+fn bios_choices_in(cfg: &settings::Emulation, dirs: impl Iterator<Item = PathBuf>) -> Vec<(String, String)> {
     let mut out = vec![(aruanbx::psx::NAME.to_string(), BUILTIN_BIOS.to_string())];
-    let dirs = [bios_dir(), emu_dl::duckstation_dir().map(|d| d.join("bios")), emu_dl::retroarch_dir().map(|d| d.join("system"))];
+    // Keep the discovery order across refreshes, even if a duplicate copy
+    // of a ROM is selected. Otherwise the next arrow can revisit a row.
+    let mut chosen = cfg.emulators.get(super::ARUANPSX_HANDLER)
+        .filter(|s| !s.is_empty() && *s != BUILTIN_BIOS)
+        .map(|s| PathBuf::from(s.trim()))
+        .and_then(|p| read_psx_bios(&p).map(|rom| (p, rom)));
+    let mut seen = HashSet::new();
     let mut add = |p: PathBuf| {
-        let v = p.to_string_lossy().into_owned();
-        if !out.iter().any(|(_, o)| o.eq_ignore_ascii_case(&v)) {
-            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            out.push((name, v));
-        }
+        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        out.push((name, p.to_string_lossy().into_owned()));
     };
-    for d in dirs.iter().flatten() {
-        list_bios(d).into_iter().for_each(&mut add);
+    for (path, rom) in dirs.flat_map(|d| list_bios(&d)) {
+        let preferred = chosen.take_if(|(_, bytes)| *bytes == rom);
+        if seen.insert(rom) {
+            add(preferred.map_or(path, |(p, _)| p));
+        }
     }
-    if let Bios::File(p) = resolve_bios(cfg) {
-        add(p);
-    }
+    if let Some((path, _)) = chosen { add(path); }
     out
 }
 
@@ -314,13 +329,18 @@ pub struct Session {
 
 /// Disc extensions the embedded core opens (`aruanpsx::disc::Disc::load`).
 fn accepts_disc(ext: &str) -> bool {
-    matches!(ext, "cue" | "bin" | "img" | "ccd" | "pbp")
+    matches!(ext, "cue" | "bin" | "img" | "ccd" | "pbp") || super::psx_archive::supported(ext)
 }
 
 impl Session {
     /// Load the disc and start the emulation worker with `bios`
     /// (`resolve_bios`).
+    #[cfg(test)]
     pub fn start(bios: &Bios, game: &Path) -> Result<Self, String> {
+        Self::start_with_progress(bios, game, &Default::default())
+    }
+
+    pub(super) fn start_with_progress(bios: &Bios, game: &Path, progress: &super::disc_stream::Progress) -> Result<Self, String> {
         // AruanPSX loads .cue/.bin, CloneCD .img/.ccd and PS1
         // EBOOT.PBP packages — chd/ecm are DuckStation territory; say so
         // instead of dying on a cue parse of an unrelated binary.
@@ -331,18 +351,20 @@ impl Session {
             .to_ascii_lowercase();
         if !accepts_disc(&ext) {
             return Err(format!(
-                "AruanPSX loads .cue/.bin/.img/.pbp discs — set DuckStation as the PSX default for .{ext}"
+                "AruanPSX cannot open .{ext}. Choose a CUE, BIN, IMG, CCD, PBP or a supported disc archive."
             ));
         }
+        let custom = matches!(bios, Bios::Builtin);
         let bios = bios.bytes()?;
-        let disc = Disc::load(game).map_err(|e| format!("Disc load failed: {e}"))?;
+        let (source, archive) = super::psx_archive::open(game, &ext, progress)?;
+        let disc = Disc::load(&source).map_err(|e| format!("Disc load failed: {e}"))?;
         // Give the BIOS drop-in folder a concrete existence so the
         // launch notice points at a real directory.
         if let Some(d) = bios_dir() {
             let _ = std::fs::create_dir_all(&d);
         }
 
-        Self::spawn(game, false, move || {
+        Self::spawn(game, false, archive, custom.then_some(source), move || {
             let mut emu = Emulator::new(bios);
             emu.insert_disc(disc);
             emu
@@ -350,10 +372,10 @@ impl Session {
     }
 
     pub(super) fn start_namco(game: &Path, roms: aruanarcade::namco::Roms) -> Result<Self, String> {
-        Self::spawn(game, true, move || aruanarcade::namco::boot(roms))
+        Self::spawn(game, true, None, None, move || aruanarcade::namco::boot(roms))
     }
 
-    fn spawn(game: &Path, namco: bool, create: impl FnOnce() -> Emulator + Send + 'static) -> Result<Self, String> {
+    fn spawn(game: &Path, namco: bool, archive: Option<super::psx_archive::DiscDir>, custom_disc: Option<PathBuf>, create: impl FnOnce() -> Emulator + Send + 'static) -> Result<Self, String> {
         let status = Arc::new(Mutex::new(Shared {
             status: xenia::Status::Resolving,
         }));
@@ -393,8 +415,9 @@ impl Session {
             std::thread::Builder::new()
                 .name("aes-psx".into())
                 .spawn(move || {
+                    let _disc_dir = archive;
                     run(
-                        g, create(), status, frames, gpu, render, stop, paused, pad, turbo, hw,
+                        g, create(), custom_disc, status, frames, gpu, render, stop, paused, pad, turbo, hw,
                         kind, hw_scale, pgxp, state_req_w, state_msg_w,
                     )
                 })
@@ -858,6 +881,26 @@ impl Gamepad {
     }
 }
 
+// Save states are tied to the exact firmware revision. Try the matching
+// alternate AES release on a separate machine and keep the live card.
+fn restore_session(emu: &mut Emulator, source: Option<&Path>, state: &[u8]) -> Result<(), &'static str> {
+    let Err(original) = emu.load_state(state) else { return Ok(()); };
+    let Some(source) = source else { return Err(original); };
+    let alternate = if emu.bus.bios == aruanbx::psx::IMAGE {
+        aruanbx::psx::CLASSIC
+    } else {
+        aruanbx::psx::IMAGE
+    };
+    let mut next = Emulator::new(alternate.to_vec());
+    next.insert_disc(Disc::load(source).map_err(|_| original)?);
+    next.load_state(state).map_err(|_| original)?;
+    for slot in 0..2 {
+        next.bus.sio.set_card_image(slot, emu.bus.sio.card_image(slot));
+    }
+    *emu = next;
+    Ok(())
+}
+
 /// The emulation worker — one `run_frame` per paced tick, frames
 /// packed into the shared slot (or recorded as GPU ops when the
 /// host-GPU backend is engaged), SPU output pushed to the audio
@@ -866,6 +909,7 @@ impl Gamepad {
 fn run(
     game: PathBuf,
     mut emu: Emulator,
+    custom_disc: Option<PathBuf>,
     status: Arc<Mutex<Shared>>,
     frames: Arc<Mutex<wgc::FrameSlot>>,
     gpu: Arc<wgc::GpuState>,
@@ -922,10 +966,11 @@ fn run(
                     saves.save(&game, n, move || (px, w, h, state)).err()
                 }
                 StateReq::Load(n) => Some(match std::fs::read(state_path(&game, n)) {
-                    Err(_) => format!("Slot {n} is empty"),
-                    Ok(bytes) => match emu.load_state(unpack_state(&bytes).1) {
+                    Err(_) => state_empty(n),
+                    Ok(bytes) => match restore_session(&mut emu, custom_disc.as_deref(), unpack_state(&bytes).1) {
                         Err(e) => format!("Load state failed: {e}"),
                         Ok(()) => {
+                            cur_scale = 0;
                             // Renderer: drop queued frames, rebuild its
                             // VRAM + target from the restored machine.
                             hw.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -940,7 +985,7 @@ fn run(
                             publish_frame(&frames, &render, &fb[..w * h], w, h, &mut scratch, PSX_DISPLAY_ASPECT);
                             kind.store(0, Ordering::Release);
                             gpu.arrived.fetch_add(1, Ordering::Relaxed);
-                            format!("State loaded from slot {n}")
+                            state_loaded(n)
                         }
                     },
                 }),
@@ -983,6 +1028,7 @@ fn run(
         let rf_t = Instant::now();
         emu.run_frame();
         let work = rf_t.elapsed();
+        let samples = emu.take_audio();
         let mut timing = None;
         if aq_log {
             rf_max = rf_max.max(work);
@@ -995,7 +1041,7 @@ fn run(
             {
                 let mut q = audio.lock().unwrap_or_else(|p| p.into_inner());
                 pacer.prime_audio(&mut q, SRC_RATE as u32);
-                for s in emu.take_audio().chunks_exact(2) {
+                for s in samples.chunks_exact(2) {
                     q.push_back((s[0], s[1]));
                 }
                 // Cap latency at ~150 ms — drop the oldest pairs.
@@ -1035,7 +1081,16 @@ fn run(
             // Frames drained while the display was 24bpp (FMV) or a
             // state load took their ops with them — push the whole
             // mirror once on the next presentable frame.
-            if std::mem::take(&mut hw_resync) != 0 {
+            // Some high-resolution interlaced screens rewrite hundreds of
+            // strips per field. Replaying a render pass per strip causes
+            // the mailbox to grow faster than the GPU can drain it.
+            // A complete synchronized snapshot supersedes all prior ops.
+            let dense = emu.bus.gpu.interlaced() && ops.len() >= 64
+                && ops.iter().filter(|op| matches!(op, HwOp::Resolve { .. })).nth(63).is_some();
+            if dense {
+                ops.clear();
+            }
+            if std::mem::take(&mut hw_resync) != 0 || dense {
                 emu.bus.gpu.sync_native_vram();
                 ops.insert(0, resync_op(Arc::new(emu.bus.gpu.vram.clone())));
             }
@@ -1064,7 +1119,17 @@ fn run(
             if let Some((budget, lag)) = timing && frame.display_on {
                 resolution.frame(work, budget, slot.is_some(), lag);
             }
-            psx_gpu::merge_frame(&mut slot, frame);
+            if dense {
+                *slot = Some(frame);
+            } else if slot.as_ref().is_some_and(|old| old.ops.len() + frame.ops.len() > 16384) {
+                // A long view stall must not grow the op list without bound.
+                // Re-seed from the exact console image, including pending draws.
+                emu.bus.gpu.sync_native_vram();
+                let snapshot = Arc::new(emu.bus.gpu.vram.clone());
+                *slot = Some(HwFrame { ops: vec![resync_op(snapshot.clone())], vram: snapshot, ..frame });
+            } else {
+                psx_gpu::merge_frame(&mut slot, frame);
+            }
             kind.store(1, Ordering::Release);
         } else {
             // 24bpp frame — the ops exist but are unpresentable;
@@ -1150,6 +1215,7 @@ impl StateWriter {
             let png = encode_png(&px, w, h).unwrap_or_default();
             let header = pack_state(&png, &[]);
             match write_atomic_parts(&path, &header, &core) {
+                Ok(()) if n == QUICK_STATE => "Quick state saved".into(),
                 Ok(()) => format!("State saved to slot {n}"),
                 Err(e) => format!("Save state failed: {e}"),
             }
@@ -1165,13 +1231,32 @@ impl Drop for StateWriter {
     }
 }
 
+/// Internal request ID only. This file is outside the numbered slot menu.
+pub(super) const QUICK_STATE: u8 = 0;
+
+pub(super) fn state_loaded(n: u8) -> String {
+    if n == QUICK_STATE { "Quick state loaded".into() } else { format!("State loaded from slot {n}") }
+}
+
+pub(super) fn quick_missing(game: &Path, n: u8) -> bool {
+    n == QUICK_STATE && matches!(state_path(game, n).try_exists(), Ok(false))
+}
+
+pub(super) fn state_empty(n: u8) -> String {
+    if n == QUICK_STATE { "No quick save yet".into() } else { format!("Slot {n} is empty") }
+}
+
 /// Number of savestate slots offered by the menu.
 pub const STATE_SLOTS: u8 = 9;
 
 /// `<disc image>.state<N>` next to the game, like the `.mcd` card.
 pub fn state_path(game: &Path, slot: u8) -> PathBuf {
     let mut n = game.as_os_str().to_owned();
-    n.push(format!(".state{slot}"));
+    if slot == QUICK_STATE {
+        n.push(".quickstate");
+    } else {
+        n.push(format!(".state{slot}"));
+    }
     PathBuf::from(n)
 }
 
@@ -1373,11 +1458,7 @@ pub(crate) fn publish_frame(
     scratch: &mut Vec<u8>,
     aspect: f32,
 ) {
-    let bright = f32::from_bits(render.brightness.load(Ordering::Relaxed));
-    let sat = f32::from_bits(render.saturation.load(Ordering::Relaxed));
-    let tint = render.tint.load(Ordering::Relaxed);
-    let adjust =
-        (bright - 1.0).abs() > 0.001 || (sat - 1.0).abs() > 0.001 || tint != 0xFF_FF_FF;
+    let (bright, sat, tint, adjust) = color_adjustment(render);
     scratch.clear();
     scratch.resize(w * h * 4, 0);
     let dst: &mut [u32] = bytemuck::cast_slice_mut(scratch);
@@ -1394,6 +1475,24 @@ pub(crate) fn publish_frame(
     } else {
         convert(dst, fb);
     }
+    publish_rgba(frames, w, h, scratch, aspect);
+}
+
+fn color_adjustment(render: &wgc::RenderShared) -> (f32, f32, u32, bool) {
+    let bright = f32::from_bits(render.brightness.load(Ordering::Relaxed));
+    let sat = f32::from_bits(render.saturation.load(Ordering::Relaxed));
+    let tint = render.tint.load(Ordering::Relaxed);
+    let adjust =
+        (bright - 1.0).abs() > 0.001 || (sat - 1.0).abs() > 0.001 || tint != 0xFF_FF_FF;
+    (bright, sat, tint, adjust)
+}
+
+pub(crate) fn needs_color_adjustment(render: &wgc::RenderShared) -> bool {
+    color_adjustment(render).3
+}
+
+pub(crate) fn publish_rgba(frames: &Arc<Mutex<wgc::FrameSlot>>, w: usize, h: usize,
+                           scratch: &mut Vec<u8>, aspect: f32) {
     let mut slot = frames.lock().unwrap_or_else(|p| p.into_inner());
     slot.w = w;
     slot.h = h;
@@ -1770,20 +1869,56 @@ mod tests {
         assert_eq!(slot.aspect, PSX_DISPLAY_ASPECT);
     }
 
-    /// BIOS scan prefers scph*/bios* names among same-size files and
-    /// rejects wrong-length dumps.
+    fn synthetic_bios() -> Vec<u8> {
+        let mut bytes = vec![0; BIOS_LEN as usize];
+        let text = b"System ROM Version 3.0 11/18/96 A\0Sony Computer Entertainment";
+        bytes[1024..1024 + text.len()].copy_from_slice(text);
+        bytes
+    }
+
+    /// The PS1 selector ignores other systems even if their ROM sizes match.
     #[test]
     fn find_bios_prefers_named_dumps() {
         let dir = std::env::temp_dir().join(format!("aes_psx_bios_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("random.bin"), vec![0u8; BIOS_LEN as usize]).unwrap();
-        std::fs::write(dir.join("scph5501.bin"), vec![0u8; BIOS_LEN as usize]).unwrap();
+        std::fs::write(dir.join("saturn_bios.bin"), vec![0u8; BIOS_LEN as usize]).unwrap();
+        std::fs::write(dir.join("scph-fake.bin"), vec![7u8; BIOS_LEN as usize]).unwrap();
+        std::fs::write(dir.join("aes-psx.bin"), aruanbx::psx::IMAGE).unwrap();
+        std::fs::write(dir.join("ps2.bin"), aruanbx::ps2::IMAGE).unwrap();
+        assert_eq!(list_bios(&dir).count(), 0);
+        assert!(!valid_bios(&dir.join("scph-fake.bin")));
+        std::fs::write(dir.join("renamed.rom"), synthetic_bios()).unwrap();
+        std::fs::write(dir.join("scph5501.bin"), synthetic_bios()).unwrap();
         std::fs::write(dir.join("short.bin"), vec![0u8; 128]).unwrap();
-        let found = list_bios(&dir);
+        let found: Vec<_> = list_bios(&dir).map(|(p, _)| p).collect();
         assert_eq!(found.len(), 2, "the short file is not a BIOS");
         assert_eq!(found[0].file_name().unwrap(), "scph5501.bin");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bios_dropdown_refresh_preserves_order_and_selected_copy() {
+        let dir = std::env::temp_dir().join(format!("aes_psx_order_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = settings::Emulation::default();
+        for (name, value) in [("scph1.bin", 1), ("scph2.bin", 2), ("scph3.bin", 3), ("other.bin", 2)] {
+            let mut rom = synthetic_bios();
+            *rom.last_mut().unwrap() = value;
+            std::fs::write(dir.join(name), rom).unwrap();
+        }
+        let choices = |cfg: &settings::Emulation| bios_choices_in(cfg, std::iter::once(dir.clone()));
+        let before = choices(&cfg);
+        assert_eq!(before.len(), 4);
+        cfg.emulators.insert(super::super::ARUANPSX_HANDLER.into(), before[2].1.clone());
+        assert_eq!(choices(&cfg), before);
+        cfg.emulators.insert(super::super::ARUANPSX_HANDLER.into(), dir.join("other.bin").to_string_lossy().into_owned());
+        let after = choices(&cfg);
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[1], before[1]);
+        assert_eq!(after[2].0, "other.bin");
+        assert_eq!(after[3], before[3]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The built-in AES-PSX BIOS is the default (and the fallback when a
@@ -1797,7 +1932,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("aes_psx_pick_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let dump = dir.join("scph1001.bin");
-        std::fs::write(&dump, vec![7u8; BIOS_LEN as usize]).unwrap();
+        std::fs::write(&dump, synthetic_bios()).unwrap();
         cfg.emulators.insert(super::super::ARUANPSX_HANDLER.into(), dump.to_string_lossy().into_owned());
         assert_eq!(resolve_bios(&cfg), Bios::File(dump.clone()));
         let choices = bios_choices(&cfg);
@@ -1809,6 +1944,50 @@ mod tests {
         cfg.emulators.insert(super::super::ARUANPSX_HANDLER.into(), dump.to_string_lossy().into_owned());
         assert_eq!(resolve_bios(&cfg), Bios::Builtin, "a missing dump falls back");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires PSX_TEST_GAME"]
+    fn psx_disc_startup_and_classic_states() {
+        let source = PathBuf::from(std::env::var_os("PSX_TEST_GAME").unwrap());
+        let choices = bios_choices(&settings::Emulation::default());
+        println!("PSX choices {:?}", choices.iter().map(|(name, _)| name).collect::<Vec<_>>());
+        let mut seen = HashSet::new();
+        for (_, value) in choices.iter().skip(1) {
+            assert!(seen.insert(read_psx_bios(Path::new(value)).unwrap()));
+        }
+        let bios = resolve_bios(&settings::Emulation::default());
+        assert_eq!(bios, Bios::Builtin);
+        let mut main = Emulator::new(bios.bytes().unwrap());
+        main.insert_disc(Disc::load(&source).unwrap());
+        main.set_hw_render(true);
+        main.set_internal_resolution_scale(2);
+        let mut peak = 0;
+        while main.bus.cdrom.disc_mut().unwrap().sector_reads == 0 {
+            main.run_frame();
+            let _ = main.take_gpu_hw_ops();
+            peak = peak.max(main.take_audio().iter().map(|s| s.unsigned_abs()).max().unwrap_or(0));
+            assert!(main.frame_count() < 325);
+        }
+        println!("AES intro {} fields, peak {peak}", main.frame_count());
+        assert!(peak > 1000 && main.frame_count() > 265);
+        let before = main.frame_count();
+        let mut fb = Vec::new();
+        main.set_hw_render(false);
+        for _ in 0..540 { main.run_frame(); let _ = main.take_audio(); }
+        let (w,h) = main.framebuffer(&mut fb);
+        println!("Game {w}x{h}, reads {}", main.bus.cdrom.disc_mut().unwrap().sector_reads);
+        assert!(main.bus.cdrom.disc_mut().unwrap().sector_reads > 100);
+        let current = main.save_state();
+        let mut old = Emulator::new(aruanbx::psx::CLASSIC.to_vec());
+        old.insert_disc(Disc::load(&source).unwrap());
+        old.run_frame();
+        let legacy = old.save_state();
+        restore_session(&mut main, Some(&source), &legacy).unwrap();
+        assert!(main.bus.bios == aruanbx::psx::CLASSIC);
+        restore_session(&mut main, Some(&source), &current).unwrap();
+        assert!(main.bus.bios == aruanbx::psx::IMAGE);
+        assert_eq!(main.frame_count(), before + 540);
     }
 
     /// No pads attached → zero bitmask, no notes, no panic. Covers
@@ -1850,6 +2029,11 @@ mod tests {
         let p3 = state_path(&game, 3);
         assert_eq!(p3.file_name().unwrap().to_string_lossy(), "Game (USA).cue.state3");
         assert_ne!(state_path(&game, 3), state_path(&game, 4));
+        let quick = state_path(&game, QUICK_STATE);
+        assert_eq!(quick.extension().unwrap(), "quickstate");
+        for n in 1..=STATE_SLOTS {
+            assert_ne!(quick, state_path(&game, n));
+        }
         write_atomic(&p3, b"one").unwrap();
         write_atomic(&p3, b"two").unwrap();
         assert_eq!(std::fs::read(&p3).unwrap(), b"two");
@@ -1909,7 +2093,7 @@ mod tests {
 
     #[test]
     fn embedded_core_accepts_clonecd_images() {
-        for ext in ["cue", "bin", "img", "ccd", "pbp"] {
+        for ext in ["cue", "bin", "img", "ccd", "pbp", "zip", "7z", "rar", "tgz"] {
             assert!(accepts_disc(ext), "{ext}");
         }
         for ext in ["chd", "iso", "m3u"] {

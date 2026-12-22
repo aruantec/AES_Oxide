@@ -39,8 +39,10 @@ out vec4 fragColor;
 
 vec3 ApplyDisplayScanlines(vec3 color, float pixelY, float strength)
 {
-    float scan = sin(pixelY * 3.14159265);
-    scan = scan * scan;
+    // Anchor the beam to the visible display. At half-pixel centres
+    // sin(pi*y) squared would dim every row by the same amount.
+    float pitch = max(2.0, floor(outputHeight / 240.0 + 0.5));
+    float scan = 0.5 - 0.5 * cos((pixelY - 0.5) * 6.2831853 / pitch);
     return color * (1.0 - scan * strength);
 }
 
@@ -62,12 +64,7 @@ void main()
     vec3 sharpened = center * 1.65 - neighbors * 0.1625;
     vec3 color = mix(center, sharpened, 0.72);
 
-    float bleedR = texture(Texture, clamp(uv + vec2(texel.x * 2.0, 0.0), 0.0, 1.0)).r;
-    float bleedB = texture(Texture, clamp(uv - vec2(texel.x * 2.0, 0.0), 0.0, 1.0)).b;
-    color.r = mix(color.r, bleedR, 0.12);
-    color.b = mix(color.b, bleedB, 0.12);
-
-    color = ApplyDisplayScanlines(color, gl_FragCoord.y, 0.10);
+    color = ApplyDisplayScanlines(color, vTex.y * outputHeight, 0.10);
 
     float luma = dot(color, vec3(0.299, 0.587, 0.114));
     color = mix(vec3(luma, luma, luma), color, saturation * 1.05);

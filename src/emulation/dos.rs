@@ -299,6 +299,9 @@ fn run(mut m: Machine, game: PathBuf, s: Arc<Shared>) {
                         notify(e)
                     }
                 }
+                StateReq::Load(n) if psx::quick_missing(&game, n) => {
+                    notify(psx::state_empty(n))
+                }
                 StateReq::Load(n) => match std::fs::read(psx::state_path(&game, n))
                     .map_err(|e| e.to_string())
                     .and_then(|v| m.load_state(psx::unpack_state(&v).1))
@@ -307,7 +310,7 @@ fn run(mut m: Machine, game: PathBuf, s: Arc<Shared>) {
                         refresh = true;
                         audio.lock().unwrap().clear();
                         pacer.restart();
-                        notify(format!("State loaded from slot {n}"))
+                        notify(super::psx::state_loaded(n))
                     }
                     Err(e) => notify(format!("Load state failed: {e}")),
                 },
