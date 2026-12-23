@@ -79,6 +79,7 @@ enum Source {
 /// Shared control surface between the UI thread (Player), the decode
 /// thread, and the cpal output callback — atomics only.
 struct Shared {
+    about: crate::about::Sound,
     state: AtomicU8,
     /// User-requested volume 0..1 (UI readback; the output callback
     /// applies the configured curve + gain on top).
@@ -208,6 +209,7 @@ impl AudioPlayer {
         }
 
         let shared = Arc::new(Shared {
+            about: Default::default(),
             state: AtomicU8::new(STATE_STOP),
             volume: AtomicU32::new(0.8f32.to_bits()),
             vol_curve: AtomicU8::new(0),
@@ -291,6 +293,11 @@ impl AudioPlayer {
             if curve & 2 != 0 {
                 // Loudness compensation: ~2/3-power lift at low levels.
                 vol = vol.powf(1.0 / 1.5);
+            }
+            // About temporarily owns the device. Leave the library ring
+            // and its playhead untouched, including a paused track.
+            if cb_shared.about.fill(data, channels, out_rate, vol) {
+                return;
             }
             let rg_lin =
                 10f32.powf(f32::from_bits(cb_shared.rg_db.load(Ordering::Relaxed)) / 20.0);
@@ -633,6 +640,10 @@ impl AudioPlayer {
             self.shared.band_db[band]
                 .store(db.clamp(-12.0, 12.0).to_bits(), Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn about_sound(&self) -> crate::about::Sound {
+        self.shared.about.clone()
     }
 
     /// Output device sample rate — the rate spectrum PCM arrives at.

@@ -2,6 +2,7 @@
 
 mod album_row;
 mod apl;
+mod about;
 mod audio;
 mod carousel;
 mod channel_import;
@@ -989,6 +990,8 @@ struct AesRustApp {
     widget_edit: bool,
     settings: settings::Settings,
     nav: Nav,
+    about: Option<about::Show>,
+    about_gpu: Option<egui_wgpu::RenderState>,
     settings_open: bool,
     settings_tab: usize,
     last_save: std::time::Instant,
@@ -2246,6 +2249,8 @@ impl AesRustApp {
             } else {
                 Nav::Settled(View::Main)
             },
+            about: None,
+            about_gpu: cc.wgpu_render_state.clone(),
             settings_open: false,
             settings_tab: 0,
             last_save: std::time::Instant::now(),
@@ -2396,19 +2401,7 @@ impl AesRustApp {
                         self.carousel.set_item_duration(&path, d);
                     }
                     if self.playing_track.as_ref() == Some(&path) {
-                        if self.player.is_none() {
-                            self.player = audio::AudioPlayer::new().ok();
-                            // A lazily created player starts at unity —
-                            // apply the persisted EQ curve.
-                            if let Some(p) = self.player.as_ref() {
-                                for (i, &db) in
-                                    self.settings.equalizer.bands.iter().enumerate()
-                                {
-                                    p.set_band_gain(i, db);
-                                }
-                                p.apply_audio(&self.settings.audio);
-                            }
-                        }
+                        self.ensure_player();
                         // The item's page url keys the persistent
                         // stream cache — shared by playback and the
                         // waveform worker, surviving restarts. Clean
@@ -2562,6 +2555,20 @@ impl AesRustApp {
         }
     }
 
+    /// About can be the first audio on a fresh launch. Give it the same
+    /// configured output as local tracks and resolved streams.
+    fn ensure_player(&mut self) {
+        if self.player.is_none() {
+            self.player = audio::AudioPlayer::new().ok();
+            if let Some(p) = self.player.as_ref() {
+                for (i, &db) in self.settings.equalizer.bands.iter().enumerate() {
+                    p.set_band_gain(i, db);
+                }
+                p.apply_audio(&self.settings.audio);
+            }
+        }
+    }
+
     /// Begin playing `track` — double-click, transport step and queue
     /// advance all funnel here (Lacrima's OpenSelectedItem). URL items
     /// resolve their stream on a worker; local files open directly.
@@ -2663,17 +2670,7 @@ impl AesRustApp {
             // slot art ride the same gate as the palette —
             // `playing_cover` stays the outgoing track's art until
             // the staged image promotes on audible playback.
-            if self.player.is_none() {
-                self.player = audio::AudioPlayer::new().ok();
-                // A lazily created player starts at unity —
-                // apply the persisted EQ curve.
-                if let Some(p) = self.player.as_ref() {
-                    for (i, &db) in self.settings.equalizer.bands.iter().enumerate() {
-                        p.set_band_gain(i, db);
-                    }
-                    p.apply_audio(&self.settings.audio);
-                }
-            }
+            self.ensure_player();
             if let Some(p) = self.player.as_ref() {
                 // Dead decode thread — recycle so the next play
                 // lazily creates a working player.
@@ -3186,7 +3183,13 @@ impl AesRustApp {
         );
 
         let alpha_main = self.nav.alpha(View::Main);
-        let home_shader = alpha_main > 0.001 && self.settings.effects.show_shadertoy;
+        if self.about.as_ref().is_some_and(|show| show.closing) {
+            self.about = None;
+        }
+        let showing_about = self.about.is_some();
+        let about_alpha = self.about.as_mut().map_or(0., |show| show.begin_frame(ui));
+        let about_opaque = about_alpha >= 1.;
+        let home_shader = !about_opaque && alpha_main > 0.001 && self.settings.effects.show_shadertoy;
         if let Some(toy) = &mut self.shadertoy {
             if home_shader {
                 ui.painter().add(egui_wgpu::Callback::new_paint_callback(
@@ -3230,6 +3233,7 @@ impl AesRustApp {
                 }
             }
         };
+        let back_alpha = f32::max(back_alpha, about_alpha);
         let mut back_clicked = false;
         let mut esc_back = false;
         let mut mini_clicked = false;
@@ -3238,6 +3242,7 @@ impl AesRustApp {
         let mut fs_exit_req = false;
         let mut fs_enter_req = false;
         let mut gear_clicked = false;
+        let mut more = None;
 
         // Album scan results stream in on a background thread — each
         // album lands the moment its directory walk finishes, so the
@@ -3399,6 +3404,7 @@ impl AesRustApp {
         }
 
         let Self {
+            about,
             icons,
             menu_scales,
             logo,
@@ -3857,6 +3863,7 @@ impl AesRustApp {
             ui.ctx()
                 .animate_bool_with_time(egui::Id::unique("settings-overlay"), *settings_open, 0.3);
         let view_interactive = interactive
+            && !showing_about
             && !importing_channel
             && self.mode_switch.is_none()
             && overlay_slide < 0.001
@@ -3905,6 +3912,7 @@ impl AesRustApp {
             settings_icon,
             settings_active,
             &mut gear_clicked,
+            &mut more,
             settings.window.mini,
             &mut mini_clicked,
             animate_title,
@@ -3913,12 +3921,22 @@ impl AesRustApp {
             &mut fs_exit_req,
             &mut fs_enter_req,
             emu,
-            nav.target() == View::Emulation && !*settings_open,
+            !showing_about && nav.target() == View::Emulation && !*settings_open,
             search,
-            nav.target() == View::Music && !*settings_open && !tag_editor.is_open() && !upd.open,
+            !showing_about && nav.target() == View::Music && !*settings_open && !tag_editor.is_open() && !upd.open,
             decomp,
-            nav.target() == View::Recomp && !*settings_open && !upd.open,
+            !showing_about && nav.target() == View::Recomp && !*settings_open && !upd.open,
+            |ui| {
+                if let Some(show) = about {
+                    // Capture clicks before the outgoing view can act on them.
+                    ui.interact(content, ui.scope_id().with("about-layer"), Sense::click_and_drag());
+                    show.draw(ui, content, about_alpha);
+                }
+            },
             |ui, emu, search, decomp| {
+                if about_opaque {
+                    return;
+                }
                 // Only the main view owns the widget menu. Don't register a
                 // full-area click target behind the other views' menus.
                 let widget_menu_active = nav.allows_widget_menu(view_interactive, settings.window.mini)
@@ -6381,7 +6399,16 @@ impl AesRustApp {
                 FsTarget::Window => set_fullscreen(ui.ctx(), true),
             }
         }
-        if (back_clicked || esc_back) && !importing_channel {
+        if showing_about {
+            if back_clicked || gear_clicked || mini_clicked || more.is_some() {
+                if let Some(show) = &mut self.about {
+                    show.closing = true;
+                }
+            }
+            if gear_clicked {
+                self.settings_open = true;
+            }
+        } else if (back_clicked || esc_back) && !importing_channel {
             if self.url_prompt.is_open() {
                 self.url_prompt.dismiss();
             } else if self.tag_editor.is_open() {
@@ -6390,8 +6417,29 @@ impl AesRustApp {
                 self.nav.request(View::Main);
             }
         }
-        if gear_clicked {
+        if gear_clicked && !showing_about {
             self.settings_open = !self.settings_open;
+        }
+        match more {
+            Some(about::Action::About) if !showing_about => {
+                if let Some(rs) = self.about_gpu.clone() {
+                    self.ensure_player();
+                    self.about = Some(about::Show::start(rs, ui, content, self.player.as_ref()));
+                }
+            }
+            Some(about::Action::Updates) => {
+                self.settings_open = true;
+                self.settings_tab = 2;
+                if self.upd.job.is_none() {
+                    self.upd.rels_rx.get_or_insert_with(updater::spawn_list);
+                    self.upd.check_rx.get_or_insert_with(||
+                        updater::spawn_latest(self.settings.updates.include_prereleases));
+                }
+            }
+            _ => {}
+        }
+        if more.is_some() || showing_about {
+            ui.ctx().request_repaint();
         }
         if mini_clicked && self.mode_switch.is_none() {
             self.mode_switch = Some(ModeSwitch {
@@ -6544,6 +6592,7 @@ fn lacrima_window_frame(
     settings_icon: egui::TextureId,
     settings_active: bool,
     gear_clicked: &mut bool,
+    more: &mut Option<about::Action>,
     mini_active: bool,
     mini_clicked: &mut bool,
     animate_title: bool,
@@ -6557,6 +6606,7 @@ fn lacrima_window_frame(
     music_page: bool,
     decomp: &mut emulation::decomp::DecompView,
     project_page: bool,
+    paint_overlay: impl FnOnce(&mut egui::Ui),
     add_contents: impl FnOnce(&mut egui::Ui, &mut emulation::EmuView, &mut search_pill::SearchPill, &mut emulation::decomp::DecompView),
 ) {
     let ctx = ui.ctx().clone();
@@ -6673,6 +6723,7 @@ fn lacrima_window_frame(
                 title_bar_rect
             };
             add_contents(ui, emu, music_search, decomp);
+            paint_overlay(ui);
 
             if !is_fullscreen {
                 // The bar is painted as an overlay IN FRONT of the
@@ -6762,28 +6813,28 @@ fn lacrima_window_frame(
             } else {
                 logo.oxide(&painter, chrome_rect, scale, back_alpha, animate_title, title_colors);
             }
-            if project_page && !mini_active && chrome_rect.width() >= 850. * scale
+            if project_page && !mini_active && chrome_rect.width() >= 910. * scale
                 && (decomp.session.is_none() || decomp.viewport_dismissed) {
-                decomp.search.header(ui, chrome_rect.right() - 333. * scale, chrome_rect.center().y, scale, "Search projects");
-                if chrome_rect.width() >= 1170. * scale && !decomp.search.is_open() {
+                decomp.search.header(ui, chrome_rect.right() - 393. * scale, chrome_rect.center().y, scale, "Search projects");
+                if chrome_rect.width() >= 1290. * scale && !decomp.search.is_open() {
                     painter.text(chrome_rect.center(), Align2::CENTER_CENTER, "De/Recompilation",
                         FontId::proportional(27. * scale), Color32::WHITE);
                 }
             }
-            if music_page && !mini_active && chrome_rect.width() >= 850.0 * scale {
-                music_search.header(ui, chrome_rect.right() - 333. * scale, chrome_rect.center().y, scale, "Search tracks");
+            if music_page && !mini_active && chrome_rect.width() >= 910.0 * scale {
+                music_search.header(ui, chrome_rect.right() - 393. * scale, chrome_rect.center().y, scale, "Search tracks");
             }
-            if emu_page && !mini_active && chrome_rect.width() >= 850.0 * scale {
+            if emu_page && !mini_active && chrome_rect.width() >= 910.0 * scale {
                 if let Some(session) = emu.session.as_ref().filter(|_| !emu.viewport_dismissed) {
                     let (name, _, system) = emu.cards.display_for(session.game());
                     let system = if system.is_empty() { emu.cards.album_title() } else { system };
                     let label = if system.is_empty() { name } else { format!("{name}   /   {system}") };
                     let font = FontId::proportional(24.0 * scale);
-                    let text = ellipsize(&painter, &label, &font, chrome_rect.width() - 760.0 * scale);
+                    let text = ellipsize(&painter, &label, &font, chrome_rect.width() - 880.0 * scale);
                     let r = painter.text(chrome_rect.center(), Align2::CENTER_CENTER, text, font, Color32::WHITE);
                     ui.interact(r, ui.scope_id().with("running-title"), Sense::hover()).on_hover_text(label);
                 } else {
-                    emu.search.header(ui, chrome_rect.right() - 333.0 * scale, chrome_rect.center().y, scale, "Search games");
+                    emu.search.header(ui, chrome_rect.right() - 393.0 * scale, chrome_rect.center().y, scale, "Search games");
                 }
             }
 
@@ -6894,6 +6945,9 @@ fn lacrima_window_frame(
                                 *fs_enter_req = true;
                             }
                         }
+                    }
+                    if !mini_active {
+                        *more = about::menu(ui, scale, emu.session.is_none() && decomp.session.is_none());
                     }
                     // Settings gear, left of the window buttons like
                     // Lacrima's MainTopBar: dimmed at 0.5 opacity normally,

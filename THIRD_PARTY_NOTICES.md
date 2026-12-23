@@ -186,9 +186,9 @@ SOFTWARE.
 
 ```
 
-### Legacy PSP builds only
+## About gameplay clips and legacy PSP builds
 
-The following notices apply to builds that still link the earlier Git revision of AruanPSP with its bundled AVC codec.
+The About scene uses a source-built OpenH264 decoder for its embedded gameplay clips. These notices also cover earlier builds of AruanPSP that bundled the same codec.
 
 ```text
 OpenH264

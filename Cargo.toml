@@ -26,6 +26,7 @@ serde_json = "1"
 # spectrum taps as pipeline stages.
 symphonia = { version = "0.6", features = ["all"] }
 cpal = "0.18"
+openh264 = "0.9.10"
 ringbuf = "0.5"
 rustfft = "6"
 rubato = "5.0"
@@ -41,7 +42,7 @@ naga = { version = "30", features = ["glsl-in", "wgsl-out"] }
 # Direct dep for the Shadertoy/capture pipelines. static-dxc is
 # Windows-only (DXC exists to speed up DX12 shader compiles — the
 # capture embed only runs on DX12 anyway).
-wgpu = "30.0.1"
+wgpu = { version = "30.0.1", features = ["naga-ir"] }
 ureq = "3.4.2"
 innertube-rs = "0.14.1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
