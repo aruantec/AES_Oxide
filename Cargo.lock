@@ -679,7 +679,7 @@ dependencies = [
 [[package]]
 name = "aruanpsx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PSX?branch=main#e7a185061e3d296b39f524657be622778d9fa187"
+source = "git+https://github.com/aruantec/AES_PSX?branch=main#e8e180f7970127c4fd20e29b496756dccf6613c7"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",

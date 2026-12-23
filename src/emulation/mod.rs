@@ -2806,16 +2806,7 @@ pub fn view(
                     ps.set_filters(emu.render.ps2_smooth_textures, emu.render.ps2_aa);
                 }
                 if let Session::Psx(px) = &s {
-                    px.set_hw_scale(
-                        if emu.cap_shader.is_some() {
-                            emu.render.internal_scale
-                        } else {
-                            1
-                        } as u32,
-                    );
-                    px.set_tex_filter(emu.render.tex_filter);
-                    px.set_true_color(emu.render.true_color);
-                    px.set_pgxp(emu.render.pgxp);
+                    px.configure_picture(&emu.render, emu.cap_shader.is_some());
                 }
                 // Embedded-N64 picture options — the persisted N64
                 // section's internal scale and VI filters (CPU path, no
@@ -3876,14 +3867,7 @@ pub fn view(
                     || "Auto".to_owned(), |f| format!("Auto ({}x)", f.scale),
                 );
                 ui.menu_button("Internal Resolution", |ui| {
-                    for (v, label) in [
-                        (0u8, auto.as_str()),
-                        (1, "1x — Native"),
-                        (2, "2x"),
-                        (4, "4x"),
-                        (6, "6x"),
-                        (8, "8x"),
-                    ] {
+                    for (v, label) in psx_upscale_choices(&auto) {
                         if ui
                             .selectable_label(emu.render.internal_scale == v, label)
                             .clicked()
@@ -3916,6 +3900,16 @@ pub fn view(
                         }
                     }
                 });
+                if let Some(Session::Psx(px)) = &emu.session && !px.namco
+                    && ui.add_enabled(emu.render.internal_scale != 1,
+                        egui::Checkbox::new(&mut emu.render.psx_smart_hd_text, "Smart HD Text"))
+                        .on_disabled_hover_text("Select Auto or 2× and above to smooth text.")
+                        .on_hover_text("Smooth bitmap lettering while keeping the game's original font.")
+                        .changed()
+                {
+                    px.configure_picture(&emu.render, true);
+                    emu.render_dirty = true;
+                }
                 // Unquantized 24-bit output — drops the framebuffer's
                 // 5-bit quantization + dither (gradient banding).
                 ui.menu_button("Color Depth", |ui| {
@@ -4575,11 +4569,13 @@ pub fn view(
                 ps2: matches!(emu.session, Some(Session::Ps2(_))),
                 psx: matches!(&emu.session, Some(Session::Psx(p)) if !p.namco),
                 hardware_scaling: match &emu.session {
+                    Some(Session::Psx(_)) => emu.cap_shader.is_some(),
                     Some(Session::Ps2(ps)) => ps.gpu_active(),
                     Some(Session::Gcn(gc)) => gc.gpu_active(),
                     _ => false,
                 },
                 active_scale: match &emu.session {
+                    Some(Session::Psx(_)) => emu.psx_frame.as_ref().map_or(0, |f| f.scale),
                     Some(Session::Ps2(ps)) => ps.active_upscale(),
                     Some(Session::Gcn(gc)) => gc.active_upscale(),
                     _ => 0,
@@ -4597,6 +4593,9 @@ pub fn view(
             s,
         ) {
             emu.render_dirty = true;
+            if let Some(Session::Psx(px)) = &emu.session && !px.namco {
+                px.configure_picture(&emu.render, emu.cap_shader.is_some());
+            }
             if let Some(Session::Ps2(ps)) = &emu.session {
                 ps.set_upscale(emu.render.ps2_upscale);
                 ps.set_filters(emu.render.ps2_smooth_textures, emu.render.ps2_aa);
@@ -9179,6 +9178,10 @@ pub(crate) struct PanelRows {
 /// Auto, then 1x-4x.
 fn dc_upscale_choices(auto_label: &str) -> [(u8, &str); 5] {
     [(0, auto_label), (1, "1x — Native"), (2, "2x"), (3, "3x"), (4, "4x")]
+}
+
+fn psx_upscale_choices(auto_label: &str) -> [(u8, &str); 6] {
+    [(0, auto_label), (1, "1x — Native"), (2, "2x"), (4, "4x"), (6, "6x"), (8, "8x")]
 }
 
 fn upscale_choices_to_eight(auto_label: &str) -> [(u8, &str); 9] {

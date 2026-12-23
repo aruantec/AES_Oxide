@@ -790,6 +790,9 @@ pub struct RenderOpts {
     /// Sub-pixel vertex positions on the host-GPU prim stream —
     /// PGXP-style wobble fix (the "Geometry Precision" context menu).
     pub pgxp: bool,
+    /// Reconstruct PSX bitmap lettering in the scaled GPU draw stream.
+    /// Independent of AruanNR's postprocessing text protection.
+    pub psx_smart_hd_text: bool,
     /// N64 video-interface filters (anti-alias, divot, de-dither): on =
     /// the console's own soft picture, off = crisper (the N64 "VI
     /// Filters" context menu).
@@ -883,6 +886,8 @@ impl Default for RenderOpts {
             // quantization only exists for native fidelity.
             true_color: true,
             pgxp: false,
+            // The core's launch override seeds missing preferences only.
+            psx_smart_hd_text: std::env::var("PSX_SMART_HD_TEXT").as_deref() == Ok("1"),
             vi_filters: true,
             n64_upscale: 0,
             n3ds_upscale: 0,
@@ -1307,6 +1312,21 @@ mod tests {
         let e: Emulation = serde_json::from_str("{}").unwrap();
         assert!(!e.saturn_real_bios);
         assert!(e.gcn_real_bios);
+    }
+
+    #[test]
+    fn psx_smart_hd_text_persists_independently_of_filter_and_reconstruction() {
+        let mut opts: RenderOpts = serde_json::from_str(r#"{"InternalScale":4,"TexFilter":2}"#).unwrap();
+        assert_eq!(opts.psx_smart_hd_text, RenderOpts::default().psx_smart_hd_text);
+        opts.anr_enabled = false;
+        for enabled in [true, false] {
+            opts.psx_smart_hd_text = enabled;
+            opts.psx_nr_text = !enabled;
+            let stored = serde_json::to_string(&opts).unwrap();
+            let read: RenderOpts = serde_json::from_str(&stored).unwrap();
+            assert!(read == opts);
+            assert_eq!((read.internal_scale, read.tex_filter), (4, 2));
+        }
     }
 
     #[test]

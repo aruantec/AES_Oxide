@@ -274,6 +274,20 @@ pub(crate) struct Pace {
     pub lag: Duration,
 }
 
+/// Presentation-only switches read by the core worker between frames.
+#[derive(Default)]
+struct DrawOptions {
+    pgxp: AtomicBool,
+    smart_hd_text: AtomicBool,
+}
+
+impl DrawOptions {
+    fn apply(&self, emu: &mut Emulator) {
+        emu.set_pgxp(self.pgxp.load(Ordering::Relaxed));
+        emu.set_smart_hd_text(self.smart_hd_text.load(Ordering::Relaxed));
+    }
+}
+
 /// A running embedded AruanPSX core. Mirrors the `xenia::Session`
 /// surface the capture view drives; `gpu_state()` always reports no
 /// shared ring so the draw stays on the CPU-mirror path (the frames
@@ -310,10 +324,7 @@ pub struct Session {
     /// 24-bit output on the hw backend (skip the framebuffer's
     /// 5-bit quantization + dither) — view-side only.
     true_color: Arc<AtomicBool>,
-    /// Sub-pixel vertex positions (PGXP-style wobble fix) — the
-    /// worker forwards it to the core between frames; only the hw
-    /// op stream carries the precise coords.
-    pgxp: Arc<AtomicBool>,
+    draw: Arc<DrawOptions>,
     /// Pending save/load request for the worker (between frames).
     state_req: Arc<Mutex<Option<StateReq>>>,
     /// Result message of the last state operation, for the UI note.
@@ -391,11 +402,11 @@ impl Session {
         let hw_scale = Arc::new(AtomicU32::new(1));
         let tex_filter = Arc::new(AtomicU32::new(0));
         let true_color = Arc::new(AtomicBool::new(false));
-        let pgxp = Arc::new(AtomicBool::new(false));
+        let draw = Arc::new(DrawOptions::default());
         let state_req: Arc<Mutex<Option<StateReq>>> = Arc::new(Mutex::new(None));
         let state_msg: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let worker = {
-            let (status, frames, gpu, render, stop, paused, pad, turbo, hw, kind, hw_scale, pgxp, state_req_w, state_msg_w) = (
+            let (status, frames, gpu, render, stop, paused, pad, turbo, hw, kind, hw_scale, draw, state_req_w, state_msg_w) = (
                 status.clone(),
                 frames.clone(),
                 gpu.clone(),
@@ -407,7 +418,7 @@ impl Session {
                 hw.clone(),
                 kind.clone(),
                 hw_scale.clone(),
-                pgxp.clone(),
+                draw.clone(),
                 state_req.clone(),
                 state_msg.clone(),
             );
@@ -418,7 +429,7 @@ impl Session {
                     let _disc_dir = archive;
                     run(
                         g, create(), custom_disc, status, frames, gpu, render, stop, paused, pad, turbo, hw,
-                        kind, hw_scale, pgxp, state_req_w, state_msg_w,
+                        kind, hw_scale, draw, state_req_w, state_msg_w,
                     )
                 })
                 .map_err(|e| format!("PSX worker spawn failed: {e}"))?
@@ -439,7 +450,7 @@ impl Session {
             hw_scale,
             tex_filter,
             true_color,
-            pgxp,
+            draw,
             state_req,
             state_msg,
             quick_slot: std::sync::atomic::AtomicU8::new(1),
@@ -560,7 +571,16 @@ impl Session {
     /// Sub-pixel vertex precision (PGXP-style wobble fix) on the hw
     /// backend's prim stream. A worker-side toggle — no resync needed.
     pub fn set_pgxp(&self, on: bool) {
-        self.pgxp.store(on, Ordering::Relaxed);
+        self.draw.pgxp.store(on, Ordering::Relaxed);
+    }
+
+    /// The Namco boards share the PSX renderer but keep their original sprites.
+    pub fn configure_picture(&self, opts: &settings::RenderOpts, gpu: bool) {
+        self.draw.smart_hd_text.store(!self.namco && opts.psx_smart_hd_text, Ordering::Relaxed);
+        self.set_tex_filter(opts.tex_filter);
+        self.set_true_color(opts.true_color);
+        self.set_pgxp(opts.pgxp);
+        self.set_hw_scale(if gpu { opts.internal_scale as u32 } else { 1 });
     }
 
     /// True while the worker's last published frame is a GPU op
@@ -605,7 +625,7 @@ impl Session {
             hw_scale: Arc::new(AtomicU32::new(1)),
             tex_filter: Arc::new(AtomicU32::new(0)),
             true_color: Arc::new(AtomicBool::new(false)),
-            pgxp: Arc::new(AtomicBool::new(false)),
+            draw: Arc::new(DrawOptions::default()),
             state_req: Arc::new(Mutex::new(None)),
             state_msg: Arc::new(Mutex::new(None)),
             quick_slot: std::sync::atomic::AtomicU8::new(1),
@@ -921,7 +941,7 @@ fn run(
     hw: Arc<Mutex<Option<HwFrame>>>,
     kind: Arc<AtomicU8>,
     hw_scale: Arc<AtomicU32>,
-    pgxp: Arc<AtomicBool>,
+    draw: Arc<DrawOptions>,
     state_req: Arc<Mutex<Option<StateReq>>>,
     state_msg: Arc<Mutex<Option<String>>>,
 ) {
@@ -1015,9 +1035,8 @@ fn run(
             last_vram = if want > 1 { Some(Arc::new(emu.bus.gpu.vram.clone())) } else { None };
             hw.lock().unwrap_or_else(|p| p.into_inner()).take();
         }
-        // PGXP is a data-flow flag — no surface rebuild, safe to
-        // reapply every frame.
-        emu.set_pgxp(pgxp.load(Ordering::Relaxed));
+        // Also restores presentation preferences after a BIOS swap.
+        draw.apply(&mut emu);
         let held = pad.load(Ordering::Relaxed) as u16;
         if let Some(board) = &mut emu.bus.expansion {
             let panel = super::cps::panel_inputs(held);
@@ -1675,6 +1694,67 @@ mod tests {
 
     fn present_gaps(rate: f64, works: &[Duration]) -> Vec<Duration> {
         simulate(rate, works).0
+    }
+
+    #[test]
+    fn smart_hd_text_reaches_the_running_core_and_excludes_arcade() {
+        let mut session = Session::dummy("test.cue".into());
+        let mut opts = settings::RenderOpts {
+            internal_scale: 4, psx_smart_hd_text: true, ..Default::default()
+        };
+        let mut emu = Emulator::new(vec![0; BIOS_LEN as usize]);
+        for enabled in [true, false, true] {
+            opts.psx_smart_hd_text = enabled;
+            session.configure_picture(&opts, true);
+            session.draw.apply(&mut emu);
+            assert_eq!(emu.smart_hd_text(), enabled);
+            assert_eq!(session.hw_scale.load(Ordering::Relaxed), 4);
+        }
+        session.namco = true;
+        session.configure_picture(&opts, true);
+        session.draw.apply(&mut emu);
+        assert!(!emu.smart_hd_text());
+    }
+
+    // Use a scene with persistent bitmap dialogue (e.g. FFVIII's infirmary).
+    // PSX_LIVE_GAME must be a test copy with its own card and slot.
+    #[test]
+    #[ignore = "requires PSX_LIVE_BIOS, PSX_LIVE_GAME and a dialogue savestate"]
+    fn smart_hd_text_live_dialogue() {
+        let bios = Bios::File(std::env::var_os("PSX_LIVE_BIOS").unwrap().into());
+        let game = PathBuf::from(std::env::var_os("PSX_LIVE_GAME").unwrap());
+        let slot = std::env::var("PSX_LIVE_SLOT").unwrap_or_else(|_| "1".into()).parse().unwrap();
+        let session = Session::start(&bios, &game).unwrap();
+        let mut opts = settings::RenderOpts { internal_scale: 4, ..Default::default() };
+        session.request_state(StateReq::Load(slot));
+        let start = Instant::now();
+        loop {
+            if let Some(msg) = session.take_state_msg() {
+                assert_eq!(msg, state_loaded(slot));
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "state load timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for enabled in [false, true, false] {
+            opts.psx_smart_hd_text = enabled;
+            session.configure_picture(&opts, true);
+            let start = Instant::now();
+            let mut consecutive = 0;
+            while consecutive < 3 {
+                assert!(start.elapsed() < Duration::from_secs(5), "text did not switch to {enabled}");
+                std::thread::sleep(Duration::from_millis(4));
+                let Some(frame) = session.take_hw_frame() else { continue };
+                assert_eq!(frame.scale, 4);
+                let mut rects = frame.ops.iter().filter_map(|op| match op {
+                    HwOp::Prim(p) if p.flags & aruanpsx::gpu::hw_flags::RECT != 0 => Some(p),
+                    _ => None,
+                }).peekable();
+                if rects.peek().is_none() { continue; }
+                let smoothed = rects.any(|p| p.verts.iter().any(|v| v.xf.fract() != 0.0));
+                consecutive = if smoothed == enabled { consecutive + 1 } else { 0 };
+            }
+        }
     }
 
     #[test]

@@ -192,7 +192,9 @@ fn psx_reconstruction(
 }
 
 fn system(ui: &mut egui::Ui, k: f32, r: &mut settings::RenderOpts, rows: PanelRows) {
-    let title = if rows.ps2 {
+    let title = if rows.psx {
+        "PlayStation"
+    } else if rows.ps2 {
         "PlayStation 2"
     } else if rows.gcn {
         "GameCube"
@@ -205,6 +207,22 @@ fn system(ui: &mut egui::Ui, k: f32, r: &mut settings::RenderOpts, rows: PanelRo
         } else {
             format!("Auto ({}×)", rows.active_scale)
         };
+        if rows.psx {
+            available_choice(ui, k, "Internal Resolution", &mut r.internal_scale,
+                &psx_upscale_choices(&auto), |level| level <= 1 || rows.hardware_scaling);
+            ui.add_enabled_ui(rows.hardware_scaling && r.internal_scale != 1, |ui| {
+                render_toggle(ui, "Smart HD Text", &mut r.psx_smart_hd_text, k);
+            });
+            let note = if !rows.hardware_scaling {
+                "Smart HD Text requires the GPU renderer."
+            } else if r.internal_scale == 1 {
+                "Select Auto or 2× and above to smooth text."
+            } else {
+                "Smooths bitmap lettering while keeping the original font."
+            };
+            ui.label(RichText::new(note).size(15. * k).color(SUB));
+            return;
+        }
         if rows.ps2 || rows.gcn {
             let ps2 = upscale_choices_to_eight(&auto);
             let gc = dc_upscale_choices(&auto);
@@ -436,8 +454,7 @@ pub(crate) fn render_panel(
     inner.set_clip_rect(ui.clip_rect().intersect(body));
     inner.spacing_mut().item_spacing = Vec2::new(16., 3.) * k;
     let enhanced = rows.gcn || rows.ps2 || rows.psx;
-    // PSX has no System card (the AruanNR card is its section card).
-    let special = rows.gcn || rows.ps2 || rows.sat || rows.dc || rows.n64 || rows.psp;
+    let special = enhanced || rows.sat || rows.dc || rows.n64 || rows.psp;
     egui::ScrollArea::vertical()
         .auto_shrink([false; 2])
         .show(&mut inner, |ui| {
@@ -496,10 +513,11 @@ mod tests {
         for tint in [Some(Color32::from_rgb(253, 155, 110)), Some(Color32::LIGHT_GREEN), None] {
             crate::set_song_tint(&ctx, tint);
             let accent = tint.unwrap_or(carousel::oxide::ICE);
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
                 assert!(!render_panel(ui, &mut true, &mut r, true, None,
                     PanelRows::default(), area, 1., true, 1.));
             });
+            out.textures_delta.clear();
             assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(m)
                 if m.fill == accent && m.rect.width() == 4. && m.rect.height() == 19.)));
             assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(m)
@@ -539,6 +557,7 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(labels.contains(&"AruanNR"), ps2 || gcn);
+                assert!(!labels.contains(&"Smart HD Text"));
                 assert!(labels.contains(&"Render Settings"));
                 assert!(opts.anr_enabled && opts.anr_temporal, "lost saved GPU preferences");
                 if (ps2 || gcn) && w > 1000. {
@@ -573,6 +592,41 @@ mod tests {
     }
 
     #[test]
+    fn psx_smart_hd_text_switch_works_without_anr_and_keeps_native_preference() {
+        let ctx = egui::Context::default();
+        let mut opts = settings::RenderOpts {
+            psx_smart_hd_text: false, anr_enabled: false, ..Default::default()
+        };
+        let rows = PanelRows { psx: true, hardware_scaling: true, ..Default::default() };
+        let frame = |opts: &mut settings::RenderOpts, events| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                ui.set_width(480.);
+                system(ui, 1., opts, rows);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        for (scale, expected) in [(0, true), (1, true), (4, false)] {
+            opts.internal_scale = scale;
+            let out = frame(&mut opts, vec![]);
+            let pos = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(m) if m.rect.size() == Vec2::new(46., 24.) => Some(m.rect.center()),
+                _ => None,
+            }).expect("PSX text switch");
+            for pressed in [true, false] {
+                let _ = frame(&mut opts, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+                    },
+                ]);
+            }
+            assert_eq!(opts.psx_smart_hd_text, expected, "scale {scale}");
+            assert!(!opts.anr_enabled);
+        }
+    }
+
+    #[test]
     fn psx_nr_card_shows_profile_controls_and_keeps_preferences_while_pending() {
         let ctx = egui::Context::default();
         let mut opts = settings::RenderOpts::default();
@@ -581,6 +635,7 @@ mod tests {
         // the saved values must survive untouched.
         opts.anr_enabled = true;
         opts.anr_strength = 0.7;
+        opts.psx_smart_hd_text = true;
         opts.psx_nr_profile = 2;
         opts.psx_nr_text = true;
         opts.psx_nr_dedither = true;
@@ -613,7 +668,9 @@ mod tests {
         assert!(labels.contains(&"Reduce dithering"));
         assert!(!labels.contains(&"Temporal reconstruction"), "PSX has no temporal toggle");
         assert!(labels.iter().any(|l| l.contains("Checking GPU support")));
-        assert!(!labels.iter().any(|l| l.contains("PlayStation 2")), "PSX shows no System card");
+        assert!(labels.contains(&"PlayStation"));
+        assert!(labels.contains(&"Smart HD Text"));
+        assert!(!labels.contains(&"PlayStation 2"));
         assert!(!anr_picture_active(rows, &opts, None), "pending PSX must not claim the picture");
         assert!(opts == saved, "pending PSX options must keep saved preferences");
         assert!(open);
