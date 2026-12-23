@@ -44,23 +44,42 @@ fn field_deadline(previous: Instant, interval: Duration, now: Instant) -> Instan
     if now.saturating_duration_since(next) > interval * 4 { now } else { next }
 }
 
-// Reduce resolution only for persistent GPU stalls. CPU-heavy fields
-// alone cannot justify throwing away image detail.
+/// The resolution Auto runs at. It falls only while the emulation keeps waiting
+/// for the GPU: CPU-heavy fields cannot justify throwing away image detail. A
+/// step up is a trial. One the GPU could not follow is not tried again for a
+/// while, longer each time: each trial is a short slowdown.
 struct AutoScale {
     level: u32,
+    /// What the adapter can do, and what the last failed trial left.
     limit: u32,
-    samples: u32,
-    stalls: u32,
-    spare: u32,
+    ceiling: u32,
+    /// Fields until the ceiling is lifted, and for how long it is set next.
+    hold: u32,
+    backoff: u32,
+    /// Fields to ignore after a change: they rebuild the picture memory.
+    settle: u32,
+    /// Fields, their time and their waits in this window, in field periods.
+    fields: u32,
+    time: f64,
+    wait: f64,
+    /// Consecutive fields with time to spare, but for a few.
+    calm: u32,
+    busy: u32,
 }
 
 impl Default for AutoScale {
     fn default() -> Self {
-        Self { level: 4, limit: MAX_SCALE, samples: 0, stalls: 0, spare: 0 }
+        Self { level: 4, limit: MAX_SCALE, ceiling: MAX_SCALE, hold: 0, backoff: Self::HOLD, settle: 0,
+            fields: 0, time: 0., wait: 0., calm: 0, busy: 0 }
     }
 }
 
 impl AutoScale {
+    /// Fields per decision: half a second.
+    const WINDOW: u32 = 30;
+    /// A minute without another trial, at first.
+    const HOLD: u32 = 3600;
+
     fn observe_scale(&mut self, actual: u32) {
         // The adapter may not be able to bind all requested sample planes.
         // Remember that ceiling so we do not repeatedly reallocate them.
@@ -70,26 +89,50 @@ impl AutoScale {
         }
     }
 
+    fn change(&mut self, level: u32) {
+        self.level = level;
+        self.settle = 8;
+        (self.fields, self.time, self.wait, self.calm, self.busy) = (0, 0., 0., 0, 0);
+    }
+
+    /// One field: the time it took, the part of it spent waiting for the GPU,
+    /// and the time there is.
     fn record(&mut self, elapsed: u64, wait: u64, budget: u64) {
-        self.samples += 1;
-        self.stalls += u32::from(elapsed > budget && wait > budget / 5);
-        self.spare += u32::from(elapsed < budget * 4 / 5 && wait < budget / 20);
-        // Check for overload in each 120-field window, including the
-        // second and third windows of a potential resolution increase.
-        if self.samples % 120 != 0 { return; }
-        if self.stalls >= 80 {
-            self.level = self.level.saturating_sub(1).max(1);
-        } else if self.samples == 360 {
-            if self.spare >= 330 {
-                self.level = (self.level + 1).min(self.limit);
-            }
-        } else {
-            self.stalls = 0;
+        if self.hold > 0 {
+            self.hold -= 1;
+            if self.hold == 0 { self.ceiling = MAX_SCALE; }
+        }
+        if self.settle > 0 {
+            self.settle -= 1;
             return;
         }
-        self.samples = 0;
-        self.stalls = 0;
-        self.spare = 0;
+        let budget = budget.max(1) as f64;
+        let (elapsed, wait) = (elapsed as f64 / budget, wait as f64 / budget);
+        // One long interruption is no trend.
+        self.time += elapsed.min(3.);
+        self.wait += wait.min(3.);
+        self.fields += 1;
+        self.calm += 1;
+        self.busy += u32::from(elapsed > 0.8 || wait > 0.05);
+        if self.fields == Self::WINDOW {
+            let (time, wait) = (self.time / f64::from(self.fields), self.wait / f64::from(self.fields));
+            (self.fields, self.time, self.wait) = (0, 0., 0.);
+            if time > 1. && wait > 0.1 && self.level > 1 {
+                // The GPU's work grows with the square of the scale.
+                let fits = (f64::from(self.level) * (0.9 / time).sqrt()) as u32;
+                let level = fits.clamp(1, self.level - 1);
+                self.ceiling = self.level - 1;
+                self.hold = self.backoff;
+                self.backoff = (2 * self.backoff).min(10 * Self::HOLD);
+                self.change(level);
+                return;
+            }
+        }
+        if self.calm == 12 * Self::WINDOW {
+            let spare = self.busy <= Self::WINDOW;
+            (self.calm, self.busy) = (0, 0);
+            if spare && self.level < self.limit.min(self.ceiling) { self.change(self.level + 1); }
+        }
     }
 }
 
@@ -1156,48 +1199,59 @@ mod tests {
     }
 
     #[test]
-    fn ps2_auto_scale_requires_sustained_gpu_pressure_and_slow_recovery() {
-        let mut a = AutoScale { level: 4, ..Default::default() };
-        for _ in 0..360 { a.record(80, 0, 16); }
-        assert_eq!(a.level, 4);
-        for _ in 0..120 { a.record(25, 10, 16); }
+    fn ps2_auto_scale_falls_only_while_the_gpu_is_late() {
+        let mut a = AutoScale::default();
+        for _ in 0..3600 { a.record(80, 0, 16); }
+        assert_eq!(a.level, 4, "a slow CPU");
+        for _ in 0..3600 { a.record(12, 6, 16); }
+        assert_eq!(a.level, 4, "in time all the same");
+        for i in 0..3600 { a.record(if i % 60 == 0 { 900 } else { 15 }, if i % 60 == 0 { 800 } else { 0 }, 16); }
+        assert_eq!(a.level, 4, "single long interruptions");
+        // Heavy and light fields take turns: what counts is their average.
+        for i in 0..30 { a.record(if i & 1 == 0 { 32 } else { 6 }, if i & 1 == 0 { 20 } else { 0 }, 16); }
         assert_eq!(a.level, 3);
-        for _ in 0..359 { a.record(100, 0, 160); }
-        assert_eq!(a.level, 3);
-        a.record(100, 0, 160);
-        assert_eq!(a.level, 4);
     }
 
     #[test]
     fn ps2_auto_scale_climbs_one_step_at_a_time_and_stops_at_eight() {
         let mut a = AutoScale::default();
-        assert_eq!(a.level, 4);
         for expected in [5, 6, 7, 8, 8] {
             let start = a.level;
             for _ in 0..359 { a.record(100, 0, 160); }
             assert_eq!(a.level, start);
-            a.record(100, 0, 160);
+            for _ in 0..9 { a.record(100, 0, 160); }
             assert_eq!(a.level, expected);
         }
     }
 
+    /// A GPU with time to spare at 4x that is just late at 5x: ten minutes
+    /// cost a handful of slow half seconds, not one in every ten seconds.
     #[test]
-    fn ps2_auto_scale_responds_to_pressure_after_a_fast_start() {
+    fn ps2_auto_scale_does_not_repeat_a_failed_trial_at_once() {
         let mut a = AutoScale { level: 8, ..Default::default() };
-        for _ in 0..120 { a.record(100, 0, 160); }
-        for _ in 0..120 { a.record(200, 80, 160); }
-        assert_eq!(a.level, 7);
+        let mut slow = 0;
+        let mut levels = Vec::new();
+        for _ in 0..36_000 {
+            let gpu = 81 * u64::from(a.level * a.level) / 2;
+            let elapsed = gpu.max(600);
+            slow += u32::from(elapsed > 1000);
+            a.record(elapsed, elapsed - 600, 1000);
+            if levels.last() != Some(&a.level) { levels.push(a.level); }
+        }
+        assert_eq!(a.level, 4);
+        assert_eq!(levels[..4], [8, 4, 5, 4], "straight to what fits, and a trial");
+        assert!(slow <= 5 * 38, "{slow} slow fields: {levels:?}");
     }
 
     #[test]
     fn ps2_auto_scale_respects_a_lower_adapter_limit() {
         let mut a = AutoScale { level: 6, ..Default::default() };
         a.observe_scale(5);
-        for _ in 0..360 { a.record(100, 0, 160); }
-        assert_eq!(a.level, 5);
-        for _ in 0..120 { a.record(200, 80, 160); }
-        assert_eq!(a.level, 4);
         for _ in 0..720 { a.record(100, 0, 160); }
+        assert_eq!(a.level, 5);
+        for _ in 0..30 { a.record(200, 80, 160); }
+        assert_eq!(a.level, 4);
+        for _ in 0..8000 { a.record(100, 0, 160); }
         assert_eq!(a.level, 5);
     }
 
