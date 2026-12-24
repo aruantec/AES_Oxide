@@ -1,6 +1,8 @@
 //! Controller mapping is between physical input and the existing per-core adapters.
 //! Keep raw input separate so an unbound control can still select itself in the editor.
 mod controller;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 #[cfg(windows)]
 mod native;
 mod overlay;
@@ -63,6 +65,8 @@ struct Sample {
 
 #[derive(Default)]
 pub(super) struct Router {
+    #[cfg(target_os = "macos")]
+    apple_input: bool,
     #[cfg(windows)]
     native: native::Inputs,
     #[cfg(windows)]

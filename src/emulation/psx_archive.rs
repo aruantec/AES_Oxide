@@ -147,7 +147,7 @@ fn unpack_system(path: &Path, rar: bool, dest: &Path) -> Result<(), String> {
     let tar = PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing system directory")?)
         .join("System32/tar.exe");
     #[cfg(not(windows))]
-    let tar = PathBuf::from(if rar { "bsdtar" } else { "tar" });
+    let tar = PathBuf::from(if rar && !cfg!(target_os = "macos") { "bsdtar" } else { "tar" });
     let decoder = |name: Option<&str>| {
         let mut cmd = Command::new(seven.as_ref().unwrap_or(&tar));
         if seven.is_some() {

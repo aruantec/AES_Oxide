@@ -1,7 +1,7 @@
 <h1 align="center"><a href="https://www.aruantec.com/"><img src="screenshots/aes-oxide.svg" width="300" alt="AES Oxide"></a></h1>
 
 <p align="center">
-  <strong>Multi-system emulator and music player for Windows and Linux</strong><br>
+  <strong>Multi-system emulator and music player for Windows, Linux and Apple Silicon Macs (preview)</strong><br>
   <a href="https://www.aruantec.com/">www.aruantec.com</a> ·
   <a href="https://github.com/aruantec/AES_Oxide/releases/latest">Download AES Oxide</a> ·
   <a href="#screenshots">Screenshots</a> ·
@@ -12,6 +12,24 @@
 AES Oxide brings console games, arcade games and music into one desktop library. Browse by
 system, launch a game from its box art and pick up where you left off with a save state.
 Switch to the music player to play an album or watch a visualizer react to the sound.
+
+## AruanGI (Aruan Game Intelligence)
+
+Open a system or import games to start background matching. The metadata editor
+shows game details, modes and a source link. Look in the images tab for Banner
+and Gameplay images when the catalogue supplies them. The carousel updates as
+missing titles and covers arrive. Manually edited records stay under your control.
+
+AES uses its existing ROM databases, then checks the system and title against
+[GameDB](https://github.com/LizardByte/GameDB). The new online adapter requests
+short title buckets, game IDs and IGDB image files. Set `ARUANGI_OFFLINE=1` to
+limit this adapter to cached data. Existing AES cover searches remain separate.
+The local cover model compares small image samples from labelled examples.
+If a match is ambiguous, AES leaves the existing metadata alone.
+
+The Rust library is bundled in `vendor/AES_Intelligence`. Run
+`python3 packaging/sync-intelligence.py` to refresh it from the sibling
+`AES_Intelligence` checkout before building. All desktop builds use the same snapshot.
 
 ## Licensing
 
@@ -393,6 +411,33 @@ emulation community. AES Oxide is my Rust and [egui](https://github.com/emilk/eg
 with Avalonia UI.
 
 ## Build
+
+### Apple Silicon preview
+
+Use an arm64 Mac with Xcode Command Line Tools and stable Rust. Keep the
+macOS port of `AES_PSP` beside `AES_Oxide`. From the AES_Oxide checkout,
+run the following command with a destination that has no existing copy of the app.
+
+```sh
+packaging/build-apple-silicon.sh "$HOME/Documents/Build"
+```
+
+The script uses the sibling PSP checkout for VideoToolbox decoding and the
+locked versions of the other cores. It patches a private copy of Naga 30 so
+Metal can compile 64-bit integer division and remainder in the PS2 shaders.
+The Cargo registry stays untouched. A plain Cargo build omits these Mac fixes.
+
+The script runs the release suite and a PS2 GPU readback check before creating
+an ad hoc signed `AES Oxide.app` for local testing. The app is unnotarized.
+
+The preview uses Metal for the interface and GPU presentation. Each embedded
+core selects its own CPU and graphics paths. Cores with x86-only recompilers
+use their portable execution paths on ARM. External emulator integration and
+in-place app updates are unavailable in this preview. Settings and logs live
+in `~/Library/Application Support/AES_Oxide`. Check `boot.log` for the
+adapter name and `backend=Metal`.
+
+### Windows and Linux
 
 Cargo fetches the embedded cores from their GitHub repositories at the
 revisions recorded in `Cargo.lock`. A fresh checkout needs network access

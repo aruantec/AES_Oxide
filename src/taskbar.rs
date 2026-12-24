@@ -8,7 +8,7 @@
 //! Commands from every source land in one queue the app drains in
 //! `logic()`, so they work while minimized too (eframe skips `ui()`
 //! then). On Linux the same `Media` API is MPRIS (`crate::mpris`);
-//! elsewhere it is a no-op.
+//! macOS uses the MediaPlayer framework.
 
 /// A transport command from SMTC (media keys, flyout) or a thumbnail
 /// toolbar button.
@@ -59,19 +59,11 @@ pub use imp::Media;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use crate::mpris::Media;
 
-#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
-pub struct Media;
-
-#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
-impl Media {
-    pub fn install(_cc: &eframe::CreationContext<'_>) -> Self {
-        Media
-    }
-    pub fn take_commands(&self) -> Vec<MediaCmd> {
-        Vec::new()
-    }
-    pub fn update(&mut self, _np: &NowPlaying) {}
-}
+#[cfg(target_os = "macos")]
+#[path = "macos_media.rs"]
+mod macos_media;
+#[cfg(target_os = "macos")]
+pub use macos_media::Media;
 
 /// True once SMTC owns the media keys — the legacy key polling must
 /// then stay off or every press would fire twice.
@@ -84,9 +76,9 @@ pub fn smtc_active() -> bool {
     {
         crate::mpris::ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
     }
-    #[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
+    #[cfg(target_os = "macos")]
     {
-        false
+        true
     }
 }
 

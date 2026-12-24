@@ -25,7 +25,11 @@ fn identify(dir: &str, n: &[String]) -> &'static str {
     if has("000-lo.lo") || n.iter().any(|s| s.contains("-c1.") || s.contains("-c1c.")) {
         return "Neo Geo MVS";
     }
-    if n.iter().any(|s| s.contains("-simm")) {
+    // CPS-2 also uses SIMMs (pga-simm.01a). CPS-3 names the module
+    // before the dot and the chip after it (sfiii-simm1.0).
+    if n.iter().any(|s| s.rsplit_once("-simm").is_some_and(|(_, suffix)| {
+        matches!(suffix.as_bytes(), [b'1'..=b'8', b'.', b'0'..=b'7'])
+    })) {
         return "Capcom CPS-3";
     }
     if prefix("317-") && prefix("epr-135") || has("10930.12") && has("10932.125") {
@@ -119,7 +123,7 @@ fn board(path: &Path) -> &'static str {
     identify(&dir, &names)
 }
 /// Bump when `identify` changes, so every cached verdict is redone once.
-const CACHE_REV: u32 = 1;
+const CACHE_REV: u32 = 2;
 
 /// A file's identity when it was scanned: size and modification time.
 fn stamp(path: &Path) -> Option<(u64, u64)> {
@@ -814,6 +818,15 @@ mod tests {
             assert_eq!(run(row, 0).0, expected);
         }
     }
+    #[test]
+    fn simm_boards_use_chip_layout_even_in_mixed_folders() {
+        for prefix in ["pga", "mpn", "pl2"] {
+            let names = [format!("{prefix}-simm.01a"), format!("{prefix}.01"), "set.key".into()];
+            assert_eq!(identify("cps3", &names), "Capcom CPS-2");
+        }
+        assert_eq!(identify("cps2", &["jojoba-simm1.0".into()]), "Capcom CPS-3");
+    }
+
     #[test]
     fn archive_overrides_folder_and_counts_are_independent() {
         let n = ["epr-12345.15", "epr-12346.16", "mpr-a", "mpr-b"].map(str::to_string);

@@ -6,6 +6,9 @@ use super::{
 use crate::settings::{GcnIpl, RenderOpts};
 use aruangcx::{Deinterlace, GameCube, Pad, PresentOpts};
 use eframe::egui;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "gcn_compiler.rs"]
+mod compiler;
 #[path = "gcn_saves.rs"]
 mod saves;
 #[cfg(windows)]
@@ -14,9 +17,16 @@ mod display;
 #[cfg(all(test, windows))]
 #[path = "gcn_replay.rs"]
 mod replay;
-#[cfg(windows)]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "gcn_metal.rs"]
+mod display;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) type UiDevice = (wgpu::Device, wgpu::Queue);
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub(super) type UiDevice = wgpu::Device;
+#[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
 use display::Display;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
 struct Display;
 use std::{
     path::{Path, PathBuf},
@@ -131,6 +141,14 @@ struct Shared {
     request: Mutex<Option<psx::StateReq>>,
     notice: Mutex<Option<String>>,
     dump: AtomicBool,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    compiler: Mutex<Option<String>>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    rates: Mutex<Option<(f32, f32)>>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    speed: AtomicU32,
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    test_fields: AtomicU32,
     hardware: AtomicBool,
     options: Mutex<(u8, PresentOpts)>,
     active: AtomicU32,
@@ -182,7 +200,7 @@ impl Session {
     pub fn take_texture(&self) -> Option<Arc<wgpu::Texture>> {
         self.shared.texture.lock().unwrap().take()
     }
-    pub fn start(game: &Path, ui: Option<wgpu::Device>, ipl: Option<GcnIpl>, wii: bool,
+    pub fn start(game: &Path, ui: Option<UiDevice>, ipl: Option<GcnIpl>, wii: bool,
                  wii_key: Vec<u8>) -> Result<Self, String> {
         let shared = Arc::new(Shared { ipl, wii, wii_key, ..Shared::default() });
         let state = shared.clone();
@@ -338,6 +356,20 @@ impl Session {
     }
     pub fn active_upscale(&self) -> u32 {
         self.shared.active.load(Relaxed).max(1)
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn speed_percent(&self) -> Option<u32> {
+        let n = self.shared.speed.load(Relaxed);
+        (n > 0 && !self.is_paused()).then_some(n)
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn rates(&self) -> Option<(f32, f32)> {
+        *self.shared.rates.lock().unwrap()
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn compiler_label(&self) -> Option<String> {
+        if self.is_paused() { return Some("Tiered JIT · Paused".into()); }
+        self.shared.compiler.lock().unwrap().clone()
     }
     pub fn gpu_active(&self) -> bool {
         self.shared.hardware.load(Relaxed)
@@ -537,14 +569,14 @@ fn presentation_due(now: Instant, wait: Duration, lag: Duration) -> Instant {
 }
 
 fn publish(core: &mut GameCube, s: &Shared, scratch: &mut Vec<u8>, _display: &mut Option<Display>, _due: Option<Instant>) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
     if let Some(output) = _display
         && let Some(src) = core.gpu_texture()
     {
         let frames = s.frames.clone();
         let lease = Arc::downgrade(&s.texture);
         let picture = core.gpu_picture_id();
-        #[cfg(test)]
+        #[cfg(all(test, windows))]
         let deliveries = s.deliveries.clone();
         let submitted = output.enqueue(src, picture, _due, move |texture| {
             let mut slot = frames.lock().unwrap();
@@ -555,7 +587,7 @@ fn publish(core: &mut GameCube, s: &Shared, scratch: &mut Vec<u8>, _display: &mu
             slot.picture_id = picture;
             slot.seq += 1;
             *lease.lock().unwrap() = Some(texture);
-            #[cfg(test)]
+            #[cfg(all(test, windows))]
             if let (Some(due), Some(id)) = (_due, picture) {
                 deliveries.lock().unwrap().push((Instant::now(), due, id));
             }
@@ -570,7 +602,7 @@ fn publish(core: &mut GameCube, s: &Shared, scratch: &mut Vec<u8>, _display: &mu
         *s.texture.lock().unwrap() = None;
         core.set_renderer_gpu(true);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
     if let Some(output) = _display {
         let _ = output.drain();
         *s.texture.lock().unwrap() = None;
@@ -600,7 +632,7 @@ pub(super) fn wii_key_count(setting: &str) -> usize {
     aruangcx::wii_key_candidates(&wii_key_source(setting))
 }
 
-fn run(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>) -> Result<(), String> {
+fn run(game: &Path, s: &Shared, gpu: bool, _ui: Option<UiDevice>) -> Result<(), String> {
     let mut core = if s.wii && game.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dol")) {
         GameCube::load_wii_dol(game)?
     } else {
@@ -618,7 +650,7 @@ fn run(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>) -> Result<
     result
 }
 
-fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
+fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<UiDevice>,
         core: &mut GameCube, media: &mut Option<saves::Saves>) -> Result<(), String> {
     core.set_dynarec(true);
     let mut pending = None;
@@ -643,13 +675,13 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
     if let Some(tape) = &mut replay {
         tape.load(core)?;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
     let mut display = _ui
         .filter(|_| gpu && std::env::var_os("AES_GCN_CPU_DISPLAY").is_none())
         .and_then(Display::open);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
     let mut display: Option<Display> = None;
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
     if let Some(output) = &display {
         output.attach(core);
     }
@@ -672,6 +704,10 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
     let _stream = psx::start_buffered_audio(audio.clone(), 48000., 3840);
     let mut scratch = Vec::new();
     let mut writer = psx::StateWriter::default();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut compiler = compiler::Meter::default();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut guard = display::ScaleGuard::default();
     let mut scale = auto_scale(2);
     let mut gpu = GpuShare::default();
     let mut pacer = psx::Pacer::new();
@@ -681,12 +717,14 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
         // A state or F9 dump belongs to the game, never the temporary IPL machine.
         if pending.is_some() && (s.request.lock().unwrap().is_some() || s.dump.load(Relaxed)) {
             core.finish_ipl(pending.take().unwrap());
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            compiler.reset(s);
             audio.lock().unwrap().clear();
             pacer.restart();
         }
         if let Some(req) = writer.take(&s.request, &s.notice) {
             // Finish pre-restore scanouts before the machine's timeline changes.
-            #[cfg(windows)]
+            #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
             if matches!(&req, psx::StateReq::Load(_)) && let Some(output) = &mut display {
                 output.drain().map_err(|_| "GameCube display timeout")?;
             }
@@ -711,6 +749,13 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
                                 slot.history_break = slot.seq;
                             }
                             audio.lock().unwrap().clear();
+                            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                            {
+                                compiler.reset(s);
+                                guard = display::ScaleGuard::default();
+                                scale = auto_scale(2);
+                                gpu = GpuShare::default();
+                            }
                             redraw = true;
                             super::psx::state_loaded(n)
                         }
@@ -736,7 +781,12 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
         let (setting, options) = *s.options.lock().unwrap();
         // AruanGCX renders up to 8x: Auto may climb past 4x while the device
         // limit and the measured load allow it; fixed choices stop there too.
-        scale.set_max(auto_ceiling(core.max_scale().min(8), core.scale(), scale.load()));
+        let ceiling = auto_ceiling(core.max_scale().min(8), core.scale(), scale.load());
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let ceiling = if setting == 0 && display.is_some() {
+            ceiling.min(guard.limit())
+        } else { ceiling };
+        scale.set_max(ceiling);
         let k = if hardware {
             scale.pick(u32::from(setting), true)
         } else {
@@ -760,7 +810,7 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
                 publish(core, s, &mut scratch, &mut display, None);
                 redraw = false;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
             if let Some(output) = &mut display {
                 output.drain().map_err(|_| "GameCube display timeout")?;
             }
@@ -768,6 +818,8 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
             continue;
         }
         if paused {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            compiler.reset(s);
             pacer.restart();
             paused = false;
         }
@@ -787,6 +839,8 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
             tape.begin(core, &mut pacer);
         }
         let result = core.run_frame();
+        #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+        s.test_fields.fetch_add(1, Relaxed);
         if pending.is_some() {
             visible |= core.native_preview().0.iter().step_by(101).any(|p| p & 0xffffff > 0x101010);
             let timeout = core.frame_count() >= if visible { 900 } else { 180 };
@@ -802,6 +856,13 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
                     ));
                 }
                 core.finish_ipl(pending.take().unwrap());
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    compiler.reset(s);
+                    guard = display::ScaleGuard::default();
+                    scale = auto_scale(2);
+                    gpu = GpuShare::default();
+                }
                 audio.lock().unwrap().clear();
                 pacer.restart();
                 continue;
@@ -826,12 +887,21 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
             q.drain(..extra);
         }
         let rate = core.refresh_rate();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let pace = pacer.next_gcx(rate);
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let pace = pacer.next(rate);
         let present = Instant::now();
         let budget = Duration::from_secs_f64(1. / rate);
-        let timed = display.is_some() && !turbo && s.loaded.load(Relaxed);
+        let timed = cfg!(windows) && display.is_some() && !turbo && s.loaded.load(Relaxed);
         let mut accepted = false;
-        if timed || pace.show {
+        // Preserve a new Metal scanout even if the previous field arrived late.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let fresh = !turbo && display.is_some() && !pace.show
+            && core.gpu_picture_id() != s.frames.lock().unwrap().picture_id;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let fresh = false;
+        if timed || pace.show || fresh {
             core.poll_picture();
             let due = timed.then(|| presentation_due(present, pace.wait, pace.lag));
             accepted = publish(core, s, &mut scratch, &mut display, due);
@@ -846,6 +916,10 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
         let times = (start.elapsed(), present.elapsed());
         if !turbo {
             let work = start.elapsed();
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if setting == 0 && hardware && display.is_some() && pending.is_none() {
+                guard.observe(k, work, budget);
+            }
             let skipped = catching_up(accepted, pace.lag.saturating_sub(if timed { budget } else { Duration::ZERO }), budget);
             let late = skipped || work > budget || pace.lag > budget;
             if gpu.counts(core.gpu_wait_ns(), present.elapsed(), budget, late) {
@@ -856,6 +930,10 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
                 std::thread::sleep(remaining);
             }
         }
+        // Include pacing before sampling so alternating heavy and light
+        // fields do not count time that is still owed to the display.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        compiler.update(core, s, pending.is_some());
         #[cfg(all(test, windows))]
         if let Some(tape) = &mut replay
             && tape.frame(core, times.0, times.1, accepted)?
@@ -863,7 +941,7 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
             break;
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", target_arch = "aarch64")))]
     if let Some(output) = &mut display {
         output.drain().map_err(|_| "GameCube display timeout")?;
     }

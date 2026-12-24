@@ -50,6 +50,9 @@ pub(crate) const EMBEDDED: &[(&str, &str)] = &[
     ("Cyberpunk", include_str!("../shaders/shadertoys/Cyberpunk.frag")),
     ("Demon_Vision", include_str!("../shaders/shadertoys/Demon_Vision.frag")),
     ("ElectricBlur", include_str!("../shaders/shadertoys/ElectricBlur.frag")),
+    #[cfg(target_os = "macos")]
+    ("ElectricGalaxy", include_str!("../shaders/macos/ElectricGalaxy.frag")),
+    #[cfg(not(target_os = "macos"))]
     ("ElectricGalaxy", include_str!("../shaders/shadertoys/ElectricGalaxy.frag")),
     ("GalaxySpectrum", include_str!("../shaders/shadertoys/GalaxySpectrum.frag")),
     ("GreenWarpSpectrum", include_str!("../shaders/shadertoys/GreenWarpSpectrum.frag")),
@@ -60,6 +63,9 @@ pub(crate) const EMBEDDED: &[(&str, &str)] = &[
     ("PlasticSpectrum", include_str!("../shaders/shadertoys/PlasticSpectrum.frag")),
     ("Retro_RPG_Menu", include_str!("../shaders/shadertoys/Retro_RPG_Menu.frag")),
     ("SpectrumBlackHole", include_str!("../shaders/shadertoys/SpectrumBlackHole.frag")),
+    #[cfg(target_os = "macos")]
+    ("SpectrumWave", include_str!("../shaders/macos/SpectrumWave.frag")),
+    #[cfg(not(target_os = "macos"))]
     ("SpectrumWave", include_str!("../shaders/shadertoys/SpectrumWave.frag")),
     ("Waves", include_str!("../shaders/shadertoys/Waves.frag")),
 ];
@@ -1005,7 +1011,8 @@ impl Shadertoy {
             .ok()
             .flatten()
             .map(Arc::new);
-            crate::boot_mark(&format!("shader '{name}' build end"));
+            let result = if p.is_some() { "ready" } else { "failed" };
+            crate::boot_mark(&format!("shader '{name}' {result}"));
             let _ = tx.send((name, p));
         });
     }
@@ -1629,7 +1636,9 @@ mod tests {
 
     #[test]
     fn radial_spectrum_shader_compiles() {
-        validate_fragment(include_str!("../shaders/shadertoys/ElectricGalaxy.frag"));
+        for name in ["ElectricGalaxy", "SpectrumWave"] {
+            validate_fragment(super::EMBEDDED.iter().find(|entry| entry.0 == name).unwrap().1);
+        }
     }
 
     fn validate_fragment(src: &str) -> naga::Module {

@@ -25,6 +25,7 @@ use crate::shelves::{Entry, Playlist};
 // ------------------------------------------------------------------
 // Lacrima tuning constants (CompositionCarouselVisualHandler)
 // ------------------------------------------------------------------
+mod backdrop;
 pub(crate) mod oxide;
 
 /// Item frame — Lacrima's ItemWidth x ItemHeight (240x200).
@@ -408,6 +409,7 @@ pub struct Carousel {
     menu_index: Option<usize>,
     playback_order: Vec<PathBuf>,
     light: oxide::Light,
+    backdrop: backdrop::Backdrop,
     legend: oxide::Legend,
     items: Vec<Item>,
     /// Multi-disc group (ROM lists) expanded in place — every other
@@ -554,6 +556,7 @@ impl Carousel {
     pub fn new() -> Self {
         Self {
             light: Default::default(),
+            backdrop: Default::default(),
             legend: Default::default(),
             expanded_group: None,
             group_anim_pending: None,
@@ -3925,8 +3928,11 @@ impl Carousel {
         if self.rom_mode || self.audio_view || self.decomp_menu {
             if let Some(idx) = self.overlay_index(visible) {
                 let tex = Self::item_tex(row, &ctx, &self.items[idx]);
-                self.light
-                    .paint(&ui.painter().with_clip_rect(glow), glow, center, row.accent(tex.id()), alpha);
+                let background = ui.painter().with_clip_rect(glow);
+                self.light.paint(&background, glow, center, row.accent(tex.id()), alpha);
+                if self.rom_mode && !self.decomp_menu {
+                    self.backdrop.paint(&background, glow, center, &self.items[idx].path, alpha);
+                }
             }
         }
         // The lifted face follows the pointer, but its reflection belongs

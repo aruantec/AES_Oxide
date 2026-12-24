@@ -2,6 +2,90 @@
 //! to the AES library. These labels never select a core, ROM or revision.
 use super::*;
 
+// Parent set names survive ZIP recompression. Keep them separate from
+// Sega artwork overrides and prefer a DAT or hash for regional variants.
+pub(super) fn cps_title(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("zip") && !ext.eq_ignore_ascii_case("7z") {
+        return None;
+    }
+    Some(match path.file_stem()?.to_str()?.to_ascii_lowercase().as_str() {
+        "1941" => "1941: Counter Attack",
+        "1944" => "1944: The Loop Master",
+        "19xx" => "19XX: The War Against Destiny",
+        "3wonders" => "Three Wonders",
+        "armwar" => "Armored Warriors",
+        "avsp" => "Alien vs. Predator",
+        "batcir" => "Battle Circuit",
+        "captcomm" => "Captain Commando",
+        "cawing" => "Carrier Air Wing",
+        "csclub" => "Capcom Sports Club",
+        "cybots" => "Cyberbots: Fullmetal Madness",
+        "ddsom" => "Dungeons & Dragons: Shadow over Mystara",
+        "ddtod" => "Dungeons & Dragons: Tower of Doom",
+        "dimahoo" => "Dimahoo",
+        "dino" => "Cadillacs and Dinosaurs",
+        "dstlk" => "Darkstalkers: The Night Warriors",
+        "dynwar" => "Dynasty Wars",
+        "ecofghtr" => "Eco Fighters",
+        "ffight" => "Final Fight",
+        "forgottn" => "Forgotten Worlds",
+        "ghouls" => "Ghouls'n Ghosts",
+        "gigawing" => "Giga Wing",
+        "hsf2" => "Hyper Street Fighter II: The Anniversary Edition",
+        "jojo" => "JoJo's Venture",
+        "jojoba" => "JoJo's Bizarre Adventure",
+        "knights" => "Knights of the Round",
+        "kod" => "The King of Dragons",
+        "mbombrd" => "Muscle Bomber Duo: Ultimate Team Battle",
+        "megaman" => "Mega Man: The Power Battle",
+        "megaman2" => "Mega Man 2: The Power Fighters",
+        "mercs" => "Mercs",
+        "mmatrix" => "Mars Matrix: Hyper Solid Shooting",
+        "mpang" => "Mighty! Pang",
+        "msh" => "Marvel Super Heroes",
+        "mshvsf" => "Marvel Super Heroes Vs. Street Fighter",
+        "msword" => "Magic Sword: Heroic Fantasy",
+        "mtwins" => "Mega Twins",
+        "mvsc" => "Marvel Vs. Capcom: Clash of Super Heroes",
+        "nemo" => "Nemo",
+        "nwarr" => "Night Warriors: Darkstalkers' Revenge",
+        "pang3" => "Pang! 3",
+        "pnickj" => "Pnickies",
+        "progear" => "Progear",
+        "punisher" => "The Punisher",
+        "pzloop2" => "Puzz Loop 2",
+        "redearth" => "Red Earth",
+        "ringdest" => "Ring of Destruction: Slammasters II",
+        "sf2" => "Street Fighter II: The World Warrior",
+        "sf2ce" => "Street Fighter II': Champion Edition",
+        "sf2hf" => "Street Fighter II': Hyper Fighting",
+        "sfa" => "Street Fighter Alpha: Warriors' Dreams",
+        "sfa2" => "Street Fighter Alpha 2",
+        "sfa3" => "Street Fighter Alpha 3",
+        "sfiii" => "Street Fighter III: New Generation",
+        "sfiii2" => "Street Fighter III 2nd Impact: Giant Attack",
+        "sfiii3" => "Street Fighter III 3rd Strike: Fight for the Future",
+        "sfz2al" => "Street Fighter Zero 2 Alpha",
+        "sgemf" => "Super Gem Fighter: Mini Mix",
+        "slammast" => "Saturday Night Slam Masters",
+        "spf2t" => "Super Puzzle Fighter II Turbo",
+        "ssf2" => "Super Street Fighter II: The New Challengers",
+        "ssf2t" => "Super Street Fighter II Turbo",
+        "strider" => "Strider",
+        "unsquad" => "U.N. Squadron",
+        "varth" => "Varth: Operation Thunderstorm",
+        "vhunt2" => "Vampire Hunter 2: Darkstalkers Revenge",
+        "vsav" => "Vampire Savior: The Lord of Vampire",
+        "vsav2" => "Vampire Savior 2: The Lord of Vampire",
+        "willow" => "Willow",
+        "wof" => "Warriors of Fate",
+        "xmcota" => "X-Men: Children of the Atom",
+        "xmvsf" => "X-Men Vs. Street Fighter",
+        _ => return None,
+    })
+}
+
 struct Entry {
     title: &'static str,
     art: &'static str,
@@ -137,16 +221,28 @@ pub(super) fn fetch(
     // A regional DAT entry often has only a parent flyer. Use AES's
     // normal regional matcher for other arcade families as well.
     if known.is_none() && title.is_some() && ok() {
-        if let Some(idx) = libretro_index(agent, "ARCADE") {
-            for key in libretro_candidates(&idx, &[], &[name.to_owned()], region_of(name))
+        let catalogs = if cps_title(path).is_some() {
+            ["FBN", "ARCADE"]
+        } else {
+            ["ARCADE", "FBN"]
+        };
+        for catalog in catalogs {
+            if !ok() {
+                return (None, false);
+            }
+            let Some(idx) = libretro_index(agent, catalog) else { continue };
+            let Some(folder) = libretro_folder(catalog) else { continue };
+            // Index entries already include their extension. picture()
+            // expects a bare stem and would append a second ".png".
+            for file in libretro_candidates(&idx, &[], &[name.to_owned()], region_of(name))
                 .into_iter()
                 .take(2)
             {
                 if !ok() {
                     return (None, false);
                 }
-                if let Some(bytes) = picture(agent, "Boxarts", &key) {
-                    return (ok().then(|| save_cover(path, &bytes)).flatten(), true);
+                if let Some(bytes) = libretro_bytes(agent, folder, &file) {
+                    return (ok().then(|| save_auto_cover(path, &bytes)).flatten(), true);
                 }
             }
         }
@@ -156,7 +252,7 @@ pub(super) fn fetch(
             return (None, false);
         }
         if let Some(bytes) = picture(agent, kind, key) {
-            return (ok().then(|| save_cover(path, &bytes)).flatten(), true);
+            return (ok().then(|| save_auto_cover(path, &bytes)).flatten(), true);
         }
     }
     // Prefer a stable arcade flyer to changing search results for titles
@@ -183,9 +279,14 @@ pub(super) fn fetch(
                 && is_cover_image(&bytes)
                 && ok()
             {
-                return (save_cover(path, &bytes), true);
+                return (save_auto_cover(path, &bytes), true);
             }
         }
+    }
+    if let Some(title) = title
+        && let Some(cover) = intelligence::catalog_cover(agent, "ARCADE", "Arcade", path, title, cancel)
+    {
+        return (Some(cover), true);
     }
     // Submit only descriptive catalogue names, never file paths or bare ZIP IDs.
     let query = known.as_ref().map(|e| e.title).or_else(|| {
@@ -204,7 +305,7 @@ pub(super) fn fetch(
             (!url.contains("flyer"), !url.contains("arcade"))
         });
         if let Some((bytes, _)) = pick_cover(agent, &urls, aspect, cancel) {
-            return (ok().then(|| save_cover(path, &bytes)).flatten(), true);
+            return (ok().then(|| save_auto_cover(path, &bytes)).flatten(), true);
         }
         // Some titles have cabinet and title-screen images only.
         if ok() {
@@ -220,7 +321,7 @@ pub(super) fn fetch(
                 .filter(|url| arcade_candidate(url) && matches_flyer(name, url))
                 .collect();
             if let Some((bytes, _)) = pick_cover(agent, &urls, aspect, cancel) {
-                return (ok().then(|| save_cover(path, &bytes)).flatten(), true);
+                return (ok().then(|| save_auto_cover(path, &bytes)).flatten(), true);
             }
         }
     }
@@ -261,6 +362,45 @@ fn arcade_candidate(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cps_parent_names_cover_repacked_sets() {
+        for (file, title) in [
+            ("CAPTCOMM.ZIP", "Captain Commando"),
+            ("mvsc.7z", "Marvel Vs. Capcom: Clash of Super Heroes"),
+            ("jojoba.zip", "JoJo's Bizarre Adventure"),
+        ] {
+            assert_eq!(arcade_title(Path::new(file)).as_deref(), Some(title));
+        }
+        assert_eq!(cps_title(Path::new("jojo.chd")), None);
+        assert_eq!(cps_title(Path::new("sfiii3hack.zip")), None);
+    }
+
+    #[test]
+    #[ignore = "requires a CPS library and online artwork"]
+    fn cps_library_artwork() {
+        let root = PathBuf::from(std::env::var_os("CPS_ROOT").unwrap());
+        let mut paths = Vec::new();
+        for folder in ["cps1", "cps2", "cps3"] {
+            for item in std::fs::read_dir(root.join(folder)).unwrap().flatten() {
+                let p = item.path();
+                if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+                    paths.push(p);
+                }
+            }
+        }
+        assert!(!paths.is_empty());
+        eprintln!("Cache: {}", cache_dir().display());
+        let rx = spawn_resolver("ARCADE".into(), "Arcade".into(), paths.clone(), Default::default());
+        let mut hits = 0;
+        for info in rx {
+            let good = info.title.is_some() && info.cover.is_some_and(|p|
+                std::fs::read(p).is_ok_and(|bytes| is_cover_image(&bytes)));
+            eprintln!("{:?} {:?} cover={good}", info.path.file_stem().unwrap(), info.title);
+            hits += usize::from(good);
+        }
+        assert_eq!(hits, paths.len());
+    }
+
     #[test]
     fn short_names_resolve_to_art_and_titles_independently() {
         let wing = entry(Path::new("WINGWAR.ZIP")).unwrap();

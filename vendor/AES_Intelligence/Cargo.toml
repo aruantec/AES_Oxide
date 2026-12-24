@@ -1,0 +1,9 @@
+[package]
+name = "aruangi"
+version = "0.1.0"
+edition = "2024"
+description = "Aruan Game Intelligence for AES Oxide"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"

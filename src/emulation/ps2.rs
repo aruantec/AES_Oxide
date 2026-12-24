@@ -1134,6 +1134,15 @@ mod tests {
             }
         }
         let _guard = wgc::GPU_TEST_LOCK.lock().unwrap();
+        // A successful host upload can mask a failed PS2 shader compilation.
+        // Check the actual linked core before testing the display path.
+        #[cfg(target_os = "macos")]
+        {
+            let mut core = aruanps2::Ps2::new();
+            core.set_renderer_gpu(true);
+            core.run_cycles(0);
+            assert!(core.gpu_active(), "PS2 Metal renderer: {}", core.gpu_note());
+        }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
         let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();

@@ -5,6 +5,8 @@
 mod arcade_controls;
 mod arcade_filter;
 mod mapping;
+#[cfg(target_os = "macos")]
+pub(crate) use mapping::macos::initialize as initialize_gamepads;
 mod capture_panel;
 mod shader_comparison;
 pub(crate) use mapping::{ice_combo, ice_surface, settings_combo, show_combo};
@@ -51,7 +53,7 @@ pub mod saturn;
 pub mod shadps4;
 pub mod shadps4_overlay;
 pub mod wgc;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub mod wlcomp;
 pub mod xenia;
 pub mod xenia_cfg;
@@ -2002,7 +2004,7 @@ impl EmuView {
         // install only prompts once and can't queue parallel
         // downloads of itself; skipped while a check is in flight so
         // its result can't be silently overwritten.
-        if self.upd_check.is_none() {
+        if !cfg!(target_os = "macos") && self.upd_check.is_none() {
             if let Some(spec) = handler_spec(&key) {
                 let installed = cfg
                     .emulators
@@ -2313,6 +2315,10 @@ impl EmuView {
     fn load_failed(&mut self, cfg: &settings::Emulation, e: String) {
         xenia::session_log(&format!("launch failed: {e}"));
         match self.embedded_fallback.take() {
+            Some(_) if cfg!(target_os = "macos") => {
+                let name = if self.embedded_fallback_to == FLYCAST_HANDLER { "Flycast" } else { "RetroArch" };
+                self.notice = Some(format!("{e} ({name} fallback unavailable on macOS)"));
+            }
             Some(game) => self.launch_with(cfg, &game, Some(self.embedded_fallback_to.to_string())),
             None => self.notice = Some(e),
         }
@@ -2376,9 +2382,18 @@ impl EmuView {
             // Keep the resizable surface's submission queue on the UI
             // thread. PSP and PS2 have independent GPU renderers and
             // publish through the same frame slot as the other cores.
-            // GameCube imports into the UI device without using its queue.
+            // DX12 imports shared handles. Apple Silicon uses the same
+            // Metal queue for scanout and the capture shader.
             let gcn_device = self.cap_shader.as_ref().filter(|_| gamecube)
-                .map(|cs| cs.wgpu_parts().0.clone());
+                .map(|cs| {
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    {
+                        let (device, queue, _) = cs.wgpu_parts();
+                        (device.clone(), queue.clone())
+                    }
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                    cs.wgpu_parts().0.clone()
+                });
             let layout_3ds = cfg.three_ds_layout;
             let model2_filter = self.render.model2_filter;
             let model3_upscale = self.render.model3_upscale;
@@ -2512,6 +2527,10 @@ impl EmuView {
             xenia::Kind::RetroArch => "RetroArch",
             xenia::Kind::Decomp => "game",
         };
+        if cfg!(target_os = "macos") {
+            self.notice = Some(format!("{name} is unavailable in this Mac build."));
+            return;
+        }
         let Some(exe) = handler.clone().and_then(|h| self.handler_exe(cfg, h)) else {
             self.notice = Some(format!(
                 "No {name} executable — set a path or press Download in Settings → Emulation"
@@ -2852,18 +2871,9 @@ pub fn view(
                 emu.viewport_dismissed = false;
             }
             Ok(Err(e)) => {
-                xenia::session_log(&format!("launch failed: {e}"));
                 emu.cap_t = 0.;
                 emu.launch_rx = None;
-                if let Some(game) = emu.embedded_fallback.take() {
-                    // Unpinned built-in default: what the embedded core
-                    // can't run is the section's external handler's
-                    // (RetroArch; Flycast for DC).
-                    let to = emu.embedded_fallback_to;
-                    emu.launch_with(cfg, &game, Some(to.to_string()));
-                } else {
-                    emu.notice = Some(e);
-                }
+                emu.load_failed(cfg, e);
             }
             Err(mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -4139,7 +4149,7 @@ pub fn view(
             .session
             .as_ref()
             .is_some_and(|s| s.external().is_some());
-        let tun_on = session_on && has_win;
+        let tun_on = session_on && has_win && !cfg!(target_os = "macos");
         let map_on = session_on && !has_win && !emu.viewport_dismissed && cap_a > 0.5;
         let n_right = [session_on, tun_on, session_on, map_on, upd_on, setup_on,
             covers_a > 0.001, covers_a > 0.001, covers_a > 0.001]
@@ -6054,6 +6064,14 @@ pub(crate) fn tunnel_input(
     });
 }
 
+// AppKit routes external input directly to the foreground application.
+#[cfg(target_os = "macos")]
+pub(crate) fn tunnel_input(
+    _: &egui::Ui, _: Option<&xenia::Session>, io: TunIo<'_>, _: bool,
+) {
+    *io.on = false;
+}
+
 /// Linux input path — the emulator lives inside the nested compositor
 /// (`Session::embedded`), so egui events translate to evdev codes and
 /// ride the compositor's wl_seat straight to the client's surface.
@@ -6062,7 +6080,7 @@ pub(crate) fn tunnel_input(
 /// WM_MOUSEWHEEL deltas, and modifiers — egui reports them only via
 /// ModifiersChanged, so their key events are synthesized on edges
 /// (smithay's xkb updates and forwards wl_keyboard.modifiers itself).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub(crate) fn tunnel_input(
     ui: &egui::Ui,
     session: Option<&xenia::Session>,
@@ -6235,7 +6253,7 @@ pub(crate) fn tunnel_input(
 /// egui Key → evdev keycode (linux/input-event-codes.h). Named char
 /// keys map to the physical key that produces them unshifted —
 /// clients re-derive the shifted char through their own xkb state.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn key_evdev(key: egui::Key) -> Option<u32> {
     Some(match key {
         egui::Key::Escape => 1,
@@ -7328,8 +7346,24 @@ fn draw_session(
         } else if anr {
             emu.cap_shader.as_ref().map(|cs| format!("AruanNR: {}", cs.reconstruction_status(temporal).split(" · ").next().unwrap_or("")))
         } else { None };
-        let speed = if let Session::Ps2(game) = session { game.speed_percent() } else { None };
-        draw_stats_overlay(painter, rect, &mut emu.fx, &emu.render, source, scale, speed, nr.as_deref(), alpha, s);
+        let speed = match session {
+            Session::Ps2(game) => game.speed_percent(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Session::Gcn(game) => game.speed_percent(),
+            _ => None,
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let source = match (session, source) {
+            (Session::Gcn(game), StatsSource::Builtin { core, gpu }) =>
+                StatsSource::Gcx { core, gpu, rates: game.rates() },
+            _ => source,
+        };
+        let compiler = match session {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Session::Gcn(game) => game.compiler_label(),
+            _ => None::<String>,
+        };
+        draw_stats_overlay(painter, rect, &mut emu.fx, &emu.render, source, scale, speed, nr.as_deref(), compiler.as_deref(), alpha, s);
     }
 
     // Input-tunnel state badge — bottom-right, doubles as the
@@ -7480,6 +7514,8 @@ pub(crate) enum StatsSource<'a> {
     /// frames are handed over directly (CPU-rendered, or on the GPU for
     /// AruanPSX's hardware renderer).
     Builtin { core: &'static str, gpu: bool },
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Gcx { core: &'static str, gpu: bool, rates: Option<(f32, f32)> },
 }
 
 impl StatsSource<'_> {
@@ -7489,6 +7525,11 @@ impl StatsSource<'_> {
             Self::Capture { gpu_live: true, .. } => ("Capture FPS", "Capture frame time", "WGC — DX12 interop".into()),
             Self::Capture { gpu_err: Some(e), .. } => ("Capture FPS", "Capture frame time", format!("WGC — CPU capture ({e})")),
             Self::Capture { .. } => ("Capture FPS", "Capture frame time", "WGC — CPU capture".into()),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Gcx { core, gpu, .. } => (
+                "Delivery FPS", "Delivery interval",
+                format!("{core} ({} Renderer)", if gpu { "GPU" } else { "CPU" }),
+            ),
             Self::Builtin { core, gpu } => (
                 "FPS",
                 "Frame time",
@@ -7509,6 +7550,19 @@ fn stats_panel_width(painter: &egui::Painter, texts: &[String], fid: &FontId, gw
     gw.max(200.0 * s).max(widest) + 20.0 * s
 }
 
+// Keep the window's actual adapter with its egui context. Both performance
+// overlays can use it without enumerating devices or creating another GPU.
+#[cfg(not(windows))]
+pub(crate) fn register_stats_adapter(ctx: &egui::Context, info: &wgpu::AdapterInfo) {
+    let name = info.name.trim();
+    let label = if name.is_empty() {
+        format!("{:?}", info.backend)
+    } else {
+        format!("{name} ({:?})", info.backend)
+    };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aes-stats-gpu"), label));
+}
+
 pub(crate) fn draw_stats_overlay(
     painter: &egui::Painter,
     rect: Rect,
@@ -7518,6 +7572,7 @@ pub(crate) fn draw_stats_overlay(
     scale: Option<u32>,
     speed: Option<u32>,
     nr: Option<&str>,
+    compiler: Option<&str>,
     alpha: f32,
     s: f32,
 ) {
@@ -7535,9 +7590,11 @@ pub(crate) fn draw_stats_overlay(
         Some(
             fx.gpu_desc
                 .get_or_insert_with(|| {
-                    crate::emulation::wgc::gpu_desc()
-                        .map(|(n, v)| format!("{n} ({v})"))
-                        .unwrap_or_else(|| "Unknown".into())
+                    #[cfg(windows)]
+                    let label = wgc::gpu_desc().map(|(n, v)| format!("{n} ({v})"));
+                    #[cfg(not(windows))]
+                    let label = painter.ctx().data_mut(|d| d.get_temp(egui::Id::unique("aes-stats-gpu")));
+                    label.unwrap_or_else(|| "Unknown".into())
                 })
                 .as_str(),
         )
@@ -7546,7 +7603,13 @@ pub(crate) fn draw_stats_overlay(
     };
     let fid = FontId::monospace(15.0 * s);
     let line_h = 21.0 * s;
-    let lines = 3 + gpu.is_some() as usize + scale_label.is_some() as usize + nr.is_some() as usize;
+    let game_rate = match source {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        StatsSource::Gcx { rates: Some((fps, fields)), .. } =>
+            Some(format!("Game FPS: {fps:.1} · {fields:.1} fields/s")),
+        _ => None::<String>,
+    };
+    let lines = 3 + game_rate.is_some() as usize + gpu.is_some() as usize + scale_label.is_some() as usize + nr.is_some() as usize + compiler.is_some() as usize;
     let graph = render.frametime_graph;
     let gw = 330.0 * s;
     let gh = 44.0 * s;
@@ -7556,6 +7619,8 @@ pub(crate) fn draw_stats_overlay(
         source_label.clone(),
         scale_label.clone().unwrap_or_default(),
         nr.unwrap_or_default().to_owned(),
+        compiler.unwrap_or_default().to_owned(),
+        game_rate.clone().unwrap_or_default(),
         gpu.map(|g| format!("GPU: {g}")).unwrap_or_default(),
     ];
     let w = stats_panel_width(painter, &texts, &fid, gw, s);
@@ -7578,6 +7643,9 @@ pub(crate) fn draw_stats_overlay(
         painter.text(Pos2::new(x, *y), Align2::LEFT_CENTER, txt, fid.clone(), c);
         *y += line_h;
     };
+    if let Some(rate) = game_rate {
+        line(painter, rate, white, &mut y);
+    }
     line(painter, format!("{fps_label}: {:.1}", fx.stats_fps), white, &mut y);
     line(painter, format!("{ft_label}: {:.2} ms", fx.stats_ft_ms), white, &mut y);
     if let Some(label) = scale_label {
@@ -7587,6 +7655,9 @@ pub(crate) fn draw_stats_overlay(
         line(painter, label.to_owned(), Color32::from_rgb(136,222,255).gamma_multiply(op), &mut y);
     }
     line(painter, source_label, amber, &mut y);
+    if let Some(label) = compiler {
+        line(painter, label.to_owned(), Color32::from_rgb(136,222,255).gamma_multiply(op), &mut y);
+    }
     if let Some(g) = gpu {
         line(painter, format!("GPU: {g}"), gray, &mut y);
     }
@@ -8784,6 +8855,15 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
             ry += 114. * s;
             painter.hline(inner.x_range(), ry - 2. * s, Stroke::new(1., accent.gamma_multiply(0.20 * t)));
             ry += 8. * s;
+        }
+        if cfg!(target_os = "macos") {
+            painter.text(
+                Pos2::new(inner.min.x + m, ry + 2.0 * s),
+                Align2::LEFT_TOP,
+                "External emulators are unavailable in this Mac build.",
+                font14, darkgray.gamma_multiply(t),
+            );
+            return;
         }
         painter.text(
             Pos2::new(inner.min.x + m, ry + 2.0 * s),
@@ -10045,6 +10125,9 @@ mod tests {
     #[test]
     fn dos_section_replaces_cps_and_every_section_has_art() {
         assert!(!CONSOLES.iter().any(|c| c.0 == "FBN"));
+        for &(key, _, _) in CONSOLES {
+            assert!(aruangi::platform(key).is_some(), "unmapped AES section {key}");
+        }
         assert!(CONSOLES.contains(&(DOS_SECTION, "DOS", "DOS")));
         assert_eq!(fallback_handler(DOS_SECTION), Some(DOS_HANDLER));
         assert!(is_builtin_handler(DOS_HANDLER));
@@ -10086,6 +10169,60 @@ mod tests {
         assert_eq!(n3ds_circle([0.0, -1.0]), (0, -156));
         assert_eq!(n3ds_circle([1.0, 0.0]), (156, 0));
         assert_eq!(n3ds_circle([-2.0, 0.0]), (-156, 0), "clamped");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stats_overlay_paints_active_metal_adapter() {
+        let _guard = wgc::GPU_TEST_LOCK.lock().unwrap();
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::METAL;
+        let instance = wgpu::Instance::new(desc);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let adapter = runtime.block_on(instance.request_adapter(&Default::default())).unwrap();
+        let info = adapter.get_info();
+        let ctx = egui::Context::default();
+        register_stats_adapter(&ctx, &info);
+        let expected = format!("GPU: {} (Metal)", info.name.trim());
+        let mut fx = CapFx::default();
+        for show in [true, false, true] {
+            let render = settings::RenderOpts {
+                gpu_info: show, overlay_opacity: 1.0, ..Default::default()
+            };
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                draw_stats_overlay(ui.painter(), ui.max_rect(), &mut fx, &render,
+                    StatsSource::Builtin { core: "AruanPSX", gpu: true },
+                    None, None, None, None, 1.0, 1.0);
+            });
+            let labels: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("GPU: ") => Some(t.galley.text()),
+                _ => None,
+            }).collect();
+            if show {
+                assert_eq!(labels, [expected.as_str()]);
+                eprintln!("Painted {}", labels[0]);
+            } else {
+                assert!(labels.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stats_overlay_shows_compiler_with_gpu_info_disabled() {
+        let ctx = egui::Context::default();
+        let render = settings::RenderOpts { gpu_info: false, overlay_opacity: 1.0, ..Default::default() };
+        let mut fx = CapFx::default();
+        let label = "Tiered JIT · T3 · 0.6% native";
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            draw_stats_overlay(ui.painter(), ui.max_rect(), &mut fx, &render,
+                StatsSource::Builtin { core: "AruanGCX", gpu: true },
+                Some(2), None, Some("AruanNR"), Some(label), 1.0, 1.0);
+        });
+        let lines: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(lines.contains(&label) && lines.contains(&"AruanNR"));
     }
 
     /// The stats panel grows to its longest line: a fixed width let the

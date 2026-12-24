@@ -245,12 +245,6 @@ pub fn gpu_desc() -> Option<(String, String)> {
     }
 }
 
-/// No DXGI factory off Windows — the stats overlay shows "Unknown".
-#[cfg(not(windows))]
-pub fn gpu_desc() -> Option<(String, String)> {
-    None
-}
-
 /// Everything the FrameArrived callback needs — Mutex-guarded so
 /// concurrent pool threads serialize through it (the device is also
 /// put in multithread-protected mode like WgcBridge does).

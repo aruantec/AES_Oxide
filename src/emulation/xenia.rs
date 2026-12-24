@@ -70,7 +70,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use eframe::egui;
 
 use crate::emulation::wgc;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 use crate::emulation::wlcomp;
 #[cfg(not(windows))]
 use crate::emulation::xenia_cfg;
@@ -254,7 +254,7 @@ pub struct Session {
     /// when the launch fell back to an external desktop window.
     /// Dropping it closes the socket; `stop()` already killed the
     /// process group, so drop order vs. `child` doesn't matter.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     compositor: Option<wlcomp::WlComp>,
     /// The captured render window — written by the worker once the
     /// capture target resolves; the Aspect-Ratio context menu resizes
@@ -326,7 +326,7 @@ impl Session {
         // Bundled-lib shim dir: `<exe>/lib` is searched first when it
         // exists — covers distro gaps like libGLU (Cemu) without
         // needing system packages.
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         {
             let lib = work_dir.join("lib");
             if lib.is_dir() {
@@ -641,7 +641,7 @@ impl Session {
         // old external-window mode and leave the env untouched.
         #[cfg(not(windows))]
         let frames = Arc::new(Mutex::new(wgc::FrameSlot::default()));
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         let compositor = match wlcomp::WlComp::start(
             (1920, 1080),
             frames.clone(),
@@ -796,7 +796,7 @@ impl Session {
             stop,
             paused,
             render,
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
             compositor,
             #[cfg(windows)]
             hwnd,
@@ -810,9 +810,15 @@ impl Session {
     /// `true` when the emulator is hosted inside the nested
     /// compositor (frames land in `frames()`), `false` when it fell
     /// back to its own desktop window.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     pub fn embedded(&self) -> bool {
         self.compositor.is_some()
+    }
+
+    // External applications receive input through their own Cocoa window.
+    #[cfg(target_os = "macos")]
+    pub fn embedded(&self) -> bool {
+        false
     }
 
     /// Windows sessions are always embedded — the emulator window is
@@ -826,7 +832,7 @@ impl Session {
 
     /// Forward a UI-originated input event into the nested seat —
     /// no-op when the session runs in an external window.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     pub fn send_input(&self, ev: wlcomp::WlInput) {
         if let Some(c) = &self.compositor {
             c.send_input(ev);

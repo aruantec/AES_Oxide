@@ -64,6 +64,8 @@ pub fn current_version() -> &'static str {
 fn platform_asset() -> &'static str {
     if cfg!(windows) {
         "AES-Oxide-windows-x64.zip"
+    } else if cfg!(target_os = "macos") {
+        "AES-Oxide-macOS-arm64.zip"
     } else {
         "AES-Oxide-Linux-x86_64.AppImage"
     }
@@ -305,6 +307,9 @@ pub fn start(rel: Release) -> Shared {
 }
 
 fn run(rel: &Release, p: &Shared) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return Err(format!("Replace the complete signed app from {}", rel.asset_url));
+    }
     let exe = installed_exe()?;
     let staged = staged_path(&exe);
     let dir = crate::settings::data_root()

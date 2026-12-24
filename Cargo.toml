@@ -11,6 +11,7 @@ name = "AES-Oxide"
 path = "src/main.rs"
 
 [dependencies]
+aruangi = { path = "vendor/AES_Intelligence" }
 sys-locale = "0.3"
 libloading = "0.8"
 bytemuck = { version = "1.25.2", features = ["derive"] }
@@ -84,6 +85,8 @@ roxmltree = "0.21"
 # POSIX kill()/SIGSTOP/SIGCONT for session stop+pause on unix.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 # MPRIS (org.mpris.MediaPlayer2) — how Linux desktops deliver the
 # keyboard media keys to a player. Same zbus the accessibility stack
 # already pulls in.
@@ -158,6 +161,9 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
 
 [build-dependencies]
 flate2 = "1.1.10"

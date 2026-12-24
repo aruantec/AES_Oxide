@@ -267,6 +267,14 @@ pub(crate) fn boot_mark(stage: &str) {
     }
 }
 
+fn configure_visuals(ctx: &egui::Context) {
+    // AppKit can report light appearance after startup. Keep egui menus
+    // and submenus on the dark palette used by the custom slot labels.
+    #[cfg(target_os = "macos")]
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals(egui::Visuals::dark());
+}
+
 fn main() -> eframe::Result<()> {
     // Staged self-update helper: this process IS the downloaded
     // `AES-Oxide.new` — wait for the parent to release the installed
@@ -339,16 +347,16 @@ fn main() -> eframe::Result<()> {
     }));
     let settings = settings::load();
     boot_mark("settings loaded");
-    // DX12 only — the zero-copy WGC interop imports D3D11 shared
-    // textures through wgpu's DX12 backend; on Vulkan the import
-    // silently can't happen and capture falls back to the CPU
-    // mirror. Everything else (egui, shadertoys, capture shaders)
-    // runs fine on DX12. Off Windows the default backend selection
-    // (Vulkan/GL) applies — there is no capture embed there.
+    // Use the native GPU API and expose the adapter's storage limits
+    // to the embedded renderers sharing this device.
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(cn) = &mut wgpu_options.wgpu_setup {
-            cn.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+            cn.instance_descriptor.backends = if cfg!(target_os = "macos") {
+                eframe::wgpu::Backends::METAL
+            } else {
+                eframe::wgpu::Backends::DX12
+            };
             let descriptor = cn.device_descriptor.clone();
             cn.device_descriptor = std::sync::Arc::new(move |adapter| {
                 let mut desc = descriptor(adapter);
@@ -408,6 +416,8 @@ fn main() -> eframe::Result<()> {
             boot_mark("creation ctx (window+wgpu device ready)");
             if let Some(rs) = &cc.wgpu_render_state {
                 let i = rs.adapter.get_info();
+                #[cfg(not(windows))]
+                emulation::register_stats_adapter(&cc.egui_ctx, &i);
                 // The window owns this queue. wgpu waits for an empty queue
                 // inside Surface::configure, so a concurrent submission from
                 // a core can turn a resize into a fatal GpuWaitTimeout.
@@ -417,7 +427,7 @@ fn main() -> eframe::Result<()> {
                     i.name, i.backend, i.device_type
                 ));
             }
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            configure_visuals(&cc.egui_ctx);
             // Defer WM_DPICHANGED while a size/move is in progress —
             // winit's mid-drag SetWindowPos is what stalls the window
             // when crossing differently-scaled monitors.
@@ -1940,6 +1950,13 @@ const FONT_FALLBACKS: &[(&str, &str)] = &[
 fn app_font_definitions() -> egui::FontDefinitions {
     let mut defs = egui::FontDefinitions::default();
     let load_font = |defs: &mut egui::FontDefinitions, name: &str, path: &str| {
+        #[cfg(target_os = "macos")]
+        let path = match name {
+            "oxide-bold" => "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "consolas-bold" => "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+            "segoe-light" => "/System/Library/Fonts/HelveticaNeue.ttc",
+            _ => path,
+        };
         if let Ok(data) = std::fs::read(path) {
             defs.font_data.insert(
                 name.to_owned(),
@@ -1967,7 +1984,14 @@ fn app_font_definitions() -> egui::FontDefinitions {
             vec!["segoe-light".to_owned()],
         );
     }
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
+    const FONT_FALLBACKS: &[(&str, &str)] = &[
+        ("hiragino", "/System/Library/Fonts/Hiragino Sans GB.ttc"),
+        ("apple-gothic", "/System/Library/Fonts/AppleSDGothicNeo.ttc"),
+        ("apple-symbols", "/System/Library/Fonts/Apple Symbols.ttf"),
+        ("arial-unicode", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+    ];
+    #[cfg(any(windows, target_os = "macos"))]
     for (name, path) in FONT_FALLBACKS {
         if load_font(&mut defs, name, path) {
             // Every family gets the fallback chain — named families
@@ -3009,6 +3033,10 @@ impl AesRustApp {
         {
             static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(target_os = "macos")]
+            if n < 120 {
+                emulation::initialize_gamepads();
+            }
             if n < 3 || n == 30 || n == 120 {
                 boot_mark(&format!("frame {n} built"));
             }
@@ -3166,6 +3194,16 @@ impl AesRustApp {
         let content = Rect::from_min_max(
             Pos2::new(frame_rect.min.x, frame_rect.min.y + bar_h),
             frame_rect.max,
+        );
+
+        // On macOS the transparent window needs a base behind its chrome.
+        // Paint it before the Shadertoy. A later panel fill would absorb
+        // 180/255 of every rendered pixel, including the idle animation.
+        #[cfg(target_os = "macos")]
+        ui.painter().rect_filled(
+            frame_rect,
+            CornerRadius::same(radius),
+            Color32::from_rgba_unmultiplied(12, 12, 12, 180),
         );
 
         // Opaque backdrop under the content area: the window itself is
@@ -6655,7 +6693,7 @@ fn lacrima_window_frame(
             // `content_ui.min_rect()` and bulges ~1pt past the corner.
             // The painter clips to `app_rect` by default, so use the
             // panel clip to reach the actual window edge.
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
             ui.painter()
                 .clone()
                 .with_clip_rect(panel_rect)
@@ -10702,6 +10740,24 @@ fn release_list(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_menu_keeps_dark_palette_across_system_appearance_changes() {
+        let ctx = egui::Context::default();
+        configure_visuals(&ctx);
+        let dark = egui::Visuals::dark();
+        for theme in [egui::Theme::Light, egui::Theme::Dark, egui::Theme::Light] {
+            let input = egui::RawInput { system_theme: Some(theme), ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                assert_eq!(ctx.system_theme(), Some(theme));
+                let style = ui.style();
+                assert_eq!(egui::Frame::menu(style).fill, dark.window_fill());
+                assert_eq!(egui::Frame::popup(style).fill, dark.window_fill());
+                assert_eq!(style.visuals.text_color(), dark.text_color());
+            });
+        }
+    }
+
     #[test]
     fn floating_glass_uses_the_content_width_without_a_fake_interface_preview() {
         let mut emu = emulation::EmuView::new();

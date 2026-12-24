@@ -394,24 +394,22 @@ pub fn download_patches(root: PathBuf) -> Shared {
 /// on x86_64 exactly this way). Marker-less names pass — several
 /// emulators ship a single unmarked Linux build.
 pub(crate) fn arch_ok(n: &str) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
+    arch_matches(n, std::env::consts::ARCH)
+}
+
+pub(crate) fn arch_matches(n: &str, arch: &str) -> bool {
+    if arch == "x86_64" {
         ![
             "aarch64", "arm64", "armhf", "armv7", "armv6", "armv5", "arm32", "-arm.",
             "riscv", "ppc64", "mips", "loongarch",
         ]
         .iter()
         .any(|m| n.contains(m))
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        !["x86_64", "amd64", "x64", "win64", "i386", "i686"]
+    } else if arch == "aarch64" {
+        !["x86_64", "amd64", "x64", "win64", "i386", "i686", "-x86.", "-x86-", "armhf", "armv7", "riscv"]
             .iter()
             .any(|m| n.contains(m))
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let _ = n;
+    } else {
         true
     }
 }
@@ -797,7 +795,7 @@ const CEMU_SPEC: EmuSpec = EmuSpec {
         if cfg!(windows) {
             n.contains("windows") && n.ends_with(".zip")
         } else {
-            n.contains("linux") && n.contains("x86_64") && arch_ok(&n)
+            cfg!(target_os = "linux") && n.contains("linux") && n.contains("x86_64") && arch_ok(&n)
         }
     },
     // CemuHandler's CemuExecutableNames.
@@ -1822,7 +1820,7 @@ mod tests {
             assert!(!ok("cemu-2.6-linux-x86_64.zip"));
             assert!(!ok("cemu-2.6-windows-x64.zip.sig"));
         } else {
-            assert!(ok("Cemu-2.6-linux-x86_64.AppImage"));
+            assert_eq!(ok("Cemu-2.6-linux-x86_64.AppImage"), cfg!(all(target_os = "linux", target_arch = "x86_64")));
             assert!(!ok("cemu-2.6-windows-x64.zip"));
             assert!(!ok("cemu-2.6-macos-15-arm64.dmg"));
         }

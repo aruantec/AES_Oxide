@@ -485,20 +485,34 @@ mod tests {
         assert_eq!((v[0], v[v.len() - 1]), (8, 231));
     }
 
-    /// End to end on a real game (skipped when the local dump is
-    /// absent): the worker publishes 256x224 frames at 4:3, and a slot
-    /// save → load restores the frame it was saved on.
+    // A standalone NROM display diagnostic for CI and machines without a
+    // cartridge dump. Set AES_NES_GAME to exercise the same path with a game.
     #[test]
-    fn session_runs_a_real_game_and_its_states() {
-        let game = PathBuf::from("F:/Games/Consoles/Nintendo/NES/USA/Mega Man 2 (U).nes");
-        if !game.exists() {
-            eprintln!("skipped: {} not found", game.display());
-            return;
-        }
+    fn session_publishes_and_restores_a_picture() {
         let dir = std::env::temp_dir().join(format!("aes_nes_run_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let copy = dir.join("mm2.nes");
-        std::fs::copy(&game, &copy).unwrap();
+        let copy = dir.join("session.nes");
+        if let Some(game) = std::env::var_os("AES_NES_GAME") {
+            std::fs::copy(game, &copy).unwrap();
+        } else {
+            // 16 KiB PRG, 8 KiB CHR. Wait for vblank, set two palette
+            // entries, reset scroll and enable a striped background.
+            let mut rom = vec![0u8; 16 + 16384 + 8192];
+            rom[..6].copy_from_slice(b"NES\x1a\x01\x01");
+            let program = [
+                0x78, 0xd8, 0x2c, 0x02, 0x20, 0x10, 0xfb,
+                0x2c, 0x02, 0x20, 0x10, 0xfb,
+                0xa9, 0x3f, 0x8d, 0x06, 0x20, 0xa9, 0, 0x8d, 0x06, 0x20,
+                0xa9, 0x0f, 0x8d, 0x07, 0x20, 0xa9, 0x30, 0x8d, 0x07, 0x20,
+                0xa9, 0, 0x8d, 0x05, 0x20, 0x8d, 0x05, 0x20,
+                0xa9, 0x0a, 0x8d, 0x01, 0x20, 0x4c, 0x2d, 0x80,
+            ];
+            rom[16..16 + program.len()].copy_from_slice(&program);
+            let chr = 16 + 16384;
+            rom[chr - 4..chr - 2].copy_from_slice(&0x8000u16.to_le_bytes());
+            rom[chr..chr + 8].fill(0xaa);
+            std::fs::write(&copy, rom).unwrap();
+        }
         let mut s = Session::start(&copy).unwrap();
         let wait = |s: &Session, seq: u64| {
             let t = Instant::now();

@@ -2,6 +2,7 @@
 import json
 import re
 import sys
+from pathlib import Path
 
 REPOS = {
     'aruanarcade': 'AES_Arcade',
@@ -25,6 +26,11 @@ def verify(metadata):
     revisions = {}
     for package in metadata['packages']:
         name = package['name']
+        if name == 'aruangi':
+            expected = Path(metadata['workspace_root']) / 'vendor' / 'AES_Intelligence' / 'Cargo.toml'
+            if package['source'] or Path(package['manifest_path']).resolve() != expected.resolve():
+                raise SystemExit('AruanGI must resolve to the bundled source snapshot')
+            continue
         if not name.startswith('aruan'):
             continue
         source = package['source'] or ''

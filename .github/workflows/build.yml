@@ -65,6 +65,9 @@ jobs:
           cargo metadata --format-version 1 --locked --filter-platform "$host" |
             python .github/check-core-sources.py
 
+      - name: Test AruanGI
+        run: cargo test --locked --manifest-path vendor/AES_Intelligence/Cargo.toml
+
       - name: Test
         run: cargo test --release --locked
 

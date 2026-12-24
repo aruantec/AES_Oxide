@@ -1,4 +1,19 @@
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/macos_media.m");
+        println!("cargo:rerun-if-changed=src/macos_gamepad.m");
+        println!("cargo:rustc-link-lib=framework=GameController");
+        cc::Build::new()
+            .file("src/macos_gamepad.m")
+            .file("src/macos_media.m")
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("aes_media");
+        println!("cargo:rustc-link-lib=framework=MediaPlayer");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+    }
+
     // Embed the AES icon into the .exe (Explorer/file icon). Rust ships
     // llvm-rc, so no extra toolchain is needed on MSVC targets.
     #[cfg(windows)]

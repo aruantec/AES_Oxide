@@ -1519,6 +1519,9 @@ fn pick_asset(
         ".json",
     ];
 
+    // The target may differ from the host running the asset picker tests.
+    let arch = if arch_hit == X64_HIT { "x86_64" }
+        else if arch_hit == ARM64_HIT { "aarch64" } else { "" };
     let mut best: Option<(i32, &str)> = None;
     for a in assets {
         let Some(n) = a.get("name").and_then(|v| v.as_str()).map(str::to_lowercase) else {
@@ -1530,7 +1533,7 @@ fn pick_asset(
         if (!is_archive(&n) && (n.contains("setup") || n.contains("installer"))) || !releases::binary(&n) || JUNK.iter().any(|m| n.contains(m)) || marks.foreign.iter().any(|m| n.contains(m)) {
             continue;
         }
-        if !crate::emulation::emu_dl::arch_ok(&n) {
+        if !crate::emulation::emu_dl::arch_matches(&n, arch) {
             continue;
         }
         // An explicit host-OS marker is required — a foreign x64
@@ -2947,7 +2950,7 @@ fn draw_capture(
             gpu_live: view.gpu_cap.is_some(),
             gpu_err: view.gpu_err.as_deref(),
         };
-        crate::emulation::draw_stats_overlay(painter, rect, &mut view.fx, &view.render, source, None, None, None, alpha, s);
+        crate::emulation::draw_stats_overlay(painter, rect, &mut view.fx, &view.render, source, None, None, None, None, alpha, s);
     }
 
     // Input-tunnel state badge — bottom-right, doubles as the

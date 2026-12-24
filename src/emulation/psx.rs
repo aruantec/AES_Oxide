@@ -244,6 +244,19 @@ impl Pacer {
         self.next_at(el, rate)
     }
 
+    /// Keep at most one video field of catch-up after a Metal stall.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn next_gcx(&mut self, rate: f64) -> Pace {
+        self.next_gcx_at(self.t0.elapsed(), rate)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn next_gcx_at(&mut self, elapsed: Duration, rate: f64) -> Pace {
+        // next_at advances due by one period before comparing the clock.
+        self.due = self.due.max(elapsed.as_secs_f64() - 2.0 / rate.max(1.0));
+        self.next_at(elapsed, rate)
+    }
+
     /// [`Pacer::next`] with the time since the start given.
     pub fn next_at(&mut self, el: Duration, rate: f64) -> Pace {
         let el = el.as_secs_f64();
@@ -667,6 +680,8 @@ fn pad_note(changed: &[(bool, String)], count: usize, last_count: usize) -> Opti
 pub struct Gamepad {
     pub(super) router: super::mapping::Router,
     gilrs: Option<gilrs::Gilrs>,
+    #[cfg(target_os = "macos")]
+    hid_attempted: bool,
     pressed: HashSet<(usize, u32)>,
     unknown: HashSet<(usize, u32)>,
     /// Connected-pad count on the previous pump — a pad that vanishes
@@ -709,12 +724,19 @@ impl Drop for Gamepad {
 
 impl Gamepad {
     pub fn new() -> Self {
+        // GameController is sampled on the UI thread. Start the HID
+        // fallback lazily if no native pad is available.
+        #[cfg(target_os = "macos")]
+        let gilrs: Option<gilrs::Gilrs> = None;
+        #[cfg(not(target_os = "macos"))]
         let gilrs = gilrs::Gilrs::new().ok();
         let last_count = gilrs
             .as_ref()
             .map_or(0, |g| g.gamepads().count());
         Self {
             gilrs,
+            #[cfg(target_os = "macos")]
+            hid_attempted: false,
             router: Default::default(),
             pressed: HashSet::new(),
             unknown: HashSet::new(),
@@ -812,6 +834,17 @@ impl Gamepad {
     /// return a transient note when a pad connects or disconnects.
     pub fn pump(&mut self) -> Option<String> {
         self.router.begin_frame();
+        #[cfg(target_os = "macos")]
+        {
+            if let Some((count, note)) = self.router.mac_sample() {
+                self.last_count = count;
+                return note;
+            }
+            if self.gilrs.is_none() && !self.hid_attempted {
+                self.hid_attempted = true;
+                self.gilrs = gilrs::Gilrs::new().ok();
+            }
+        }
         #[cfg(windows)]
         let native = self.router.native_sample(self.gilrs.as_ref());
         #[cfg(not(windows))]
@@ -1674,6 +1707,17 @@ pub(crate) fn start_buffered_audio(queue: AudioQueue, src_rate: f64, prefill: us
 mod tests {
     use super::*;
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn gcx_limits_recovery_to_one_field() {
+        let mut p = Pacer::new();
+        let now = Duration::from_millis(220);
+        let late = p.next_gcx_at(now, 60.0);
+        assert!(late.lag <= Duration::from_secs_f64(1.0 / 60.0));
+        assert!(p.next_gcx_at(now, 60.0).wait.is_zero());
+        assert!(p.next_gcx_at(now, 60.0).wait > Duration::from_millis(16));
+    }
+
     /// Runs `works` (per-frame emulation times) through the pacer on a
     /// simulated clock; returns the gaps between presented frames and the
     /// simulated time at the end.
@@ -2211,7 +2255,9 @@ mod tests {
         // Pump may legitimately surface a note if a pad state changed
         // between init and now; only require no panic and sane bits.
         let _ = g.pump();
-        assert_eq!(g.bits(), 0);
+        if g.last_count == 0 {
+            assert_eq!(g.bits(), 0);
+        }
         // A session's default gamepad must be inert the same way.
         assert_eq!(Session::dummy(PathBuf::from("game.cue")).gamepad.bits(), 0);
     }

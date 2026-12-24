@@ -144,9 +144,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aruangi"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "aes_rustified"
 version = "0.1.1"
 dependencies = [
+ "aruangi",
  "aruanarcade",
  "aruanbox",
  "aruanbx",
@@ -161,6 +169,7 @@ dependencies = [
  "aruanpsx",
  "bytemuck",
  "calloop 0.14.5",
+ "cc",
  "chrono",
  "cpal",
  "crc32fast",

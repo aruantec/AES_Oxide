@@ -54,7 +54,11 @@ fn font_bytes() -> Option<(&'static [u8], u32)> {
             Some((fd.font.as_ref().as_ref(), fd.index))
         } else {
             let v = READ.get_or_init(|| {
-                std::fs::read(r"C:\Windows\Fonts\seguiemj.ttf").unwrap_or_default()
+                #[cfg(target_os = "macos")]
+                let path = "/System/Library/Fonts/Apple Color Emoji.ttc";
+                #[cfg(not(target_os = "macos"))]
+                let path = r"C:\Windows\Fonts\seguiemj.ttf";
+                std::fs::read(path).unwrap_or_default()
             });
             (!v.is_empty()).then_some((v.as_slice(), 0))
         }
@@ -659,8 +663,8 @@ mod tests {
     }
 
     #[test]
-    fn seguiemj_renders_colored_emoji() {
-        if !std::path::Path::new(r"C:\Windows\Fonts\seguiemj.ttf").exists() {
+    fn system_font_renders_colored_emoji() {
+        if !cfg!(target_os = "macos") && !std::path::Path::new(r"C:\Windows\Fonts\seguiemj.ttf").exists() {
             return; // font absent — nothing to render from
         }
         for c in ['🔥', '❤', '🎵'] {
