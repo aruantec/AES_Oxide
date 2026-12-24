@@ -157,11 +157,19 @@ mod tests {
         let mut samples = vec![0.; 44100 * 2];
         assert!(!sound.fill(&mut samples, 2, 44100, 1.));
         sound.start();
-        assert!(sound.fill(&mut samples, 2, 44100, 1.));
-        assert_eq!(sound.elapsed(44100), 1.);
-        assert!(samples.iter().any(|v| v.abs() > 0.01));
+        // The soft intro starts below the signal threshold. Check the fade-in
+        // across several buffers while verifying the clock on every fill.
+        let mut audible = false;
+        for second in 1..=5 {
+            assert!(sound.fill(&mut samples, 2, 44100, 1.));
+            assert_eq!(sound.elapsed(44100), second as f32);
+            audible |= samples.iter().any(|v| v.abs() > 0.01);
+        }
+        assert!(audible, "no signal above 0.01 in the first five seconds");
         sound.stop();
+        samples.fill(0.25);
         assert!(!sound.fill(&mut samples, 2, 44100, 1.));
+        assert!(samples.iter().all(|&v| v == 0.25));
     }
     #[test]
     fn gameplay_frames() {
