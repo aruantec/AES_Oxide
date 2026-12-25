@@ -460,7 +460,7 @@ impl Session {
         let paused = self.is_paused();
         let (bits, toggle) = self.panel.route(bits, raw_start, paused);
         if self.modelx.is_some() && !paused && !toggle {
-            self.pad.store(modelx::packet(bits, stick[0]), Ordering::Relaxed);
+            self.pad.store(modelx::packet(bits, stick), Ordering::Relaxed);
         } else {
             self.set_pad_bits(bits);
         }
@@ -855,7 +855,7 @@ fn run_native<B: aruanarcade::NativeBoard>(machine: B, w: Worker) {
 fn run_native_panel<B: aruanarcade::NativeBoard>(
     mut machine: B,
     w: Worker,
-    panel: fn(u32) -> (u16, u8),
+    panel: impl Fn(u32) -> (u16, u8),
     dimensions: fn(&B) -> (usize, usize),
 ) {
     let audio: AudioQueue = Arc::new(Mutex::new(VecDeque::with_capacity(8192)));

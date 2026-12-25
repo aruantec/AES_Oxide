@@ -1,18 +1,18 @@
-//! Host-GPU backend for the embedded AruanPSX core — replays the
+//! Host-GPU backend for the embedded AruanPSX core â€” replays the
 //! core's recorded `HwOp` stream on the app's wgpu device: native
 //! VRAM lives in an R16Uint texture for texel reads, polygons
 //! rasterize into an RGBA8 scaled render target, and a scanout pass
 //! samples the display crop into the egui paint callback's rect.
-//! This is the same split Beetle-PSX HW and DuckStation use — the
+//! This is the same split Beetle-PSX HW and DuckStation use â€” the
 //! native domain for texture/CPU data, the scaled domain for
-//! rendered output — ported from the crate's own `play_gpu`
+//! rendered output â€” ported from the crate's own `play_gpu`
 //! frontend.
 //!
 //! The replay runs in `prepare` (encoded into egui's pre-pass
 //! command encoder so it lands before the surface pass); `paint`
 //! only scissors and draws the scanout triangle. Brightness,
 //! saturation, tint and the session fade are folded into the
-//! scanout uniform — feature parity with the CPU path's swizzle.
+//! scanout uniform â€” feature parity with the CPU path's swizzle.
 
 use std::sync::{Arc, Mutex};
 
@@ -20,31 +20,33 @@ use aruanpsx::gpu::{hw_flags as HF, HwOp, HwPrim};
 use eframe::egui_wgpu::{self, wgpu};
 use eframe::epaint::PaintCallbackInfo;
 
-/// One emulated frame's GPU work — the op list plus a VRAM snapshot
+/// One emulated frame's GPU work â€” the op list plus a VRAM snapshot
 /// (shared, only re-taken when an Upload/Resolve op appears) and the
 /// display crop in native VRAM coords.
 pub struct HwFrame {
+    pub poses: aruanpsx::models::PoseHistory,
     /// Target scale paired with this batch and its VRAM seed.
     pub scale: u32,
     pub ops: Vec<HwOp>,
     pub vram: Arc<Vec<u16>>,
     /// `(x0, y0, x1, y1)` display window, native VRAM coords.
     pub crop: (u32, u32, u32, u32),
-    /// Monotonic frame counter — dedups the replay across repaints.
+    /// Monotonic frame counter â€” dedups the replay across repaints.
     pub seq: u64,
-    /// Display enable (GP1(03)). Off, the console outputs black — games
+    /// Display enable (GP1(03)). Off, the console outputs black â€” games
     /// blank the screen across loads (Rapid Reload: ~2.6 s while the
     /// stage executable initializes), and scanning out the frame buffer
     /// instead froze the last faded picture on screen.
     pub display_on: bool,
 }
 
-/// Mailbox merge — GPU frames accumulate ops while unconsumed (the
+/// Mailbox merge â€” GPU frames accumulate ops while unconsumed (the
 /// view can lag several emulated frames; the PSX's own display
 /// timing makes late ops still correct for the newest crop/vram).
 pub fn merge_frame(slot: &mut Option<HwFrame>, frame: HwFrame) {
     match slot {
         Some(old) if old.scale == frame.scale => {
+            old.poses = frame.poses;
             old.ops.extend(frame.ops);
             old.vram = frame.vram;
             old.crop = frame.crop;
@@ -80,6 +82,7 @@ struct HwSeg {
 }
 
 struct HwDraw {
+    hd: Option<wgpu::BindGroup>,
     pipe: usize,
     scissor: [u32; 4],
     first_index: u32,
@@ -97,6 +100,8 @@ const PIPE_ST2_MC: usize = 7;
 const PIPES: usize = 8;
 
 const RESOLVE_F: u32 = 1 << 13; // frontend-internal flag
+const HD_F: u32 = 1 << 14;
+const CAST_F: u32 = 1 << 15;
 
 const HW_SHADER: &str = r#"
 const F_TEX: u32 = 1u;
@@ -107,9 +112,11 @@ const F_ONLY_OPAQUE: u32 = 2048u;
 const F_ONLY_SEMI: u32 = 4096u;
 const F_RESOLVE: u32 = 8192u;
 
-struct U { scale: f32, tw: f32, th: f32, tex_filter: f32, true_color: f32, pad0: f32, pad1: f32, pad2: f32 }
+struct U { scale: f32, tw: f32, th: f32, tex_filter: f32, true_color: f32, enhance: f32, pad1: f32, pad2: f32 }
 @group(0) @binding(0) var<uniform> uni: U;
 @group(0) @binding(1) var vram_tex: texture_2d<u32>;
+@group(1) @binding(0) var hd_page: texture_2d<f32>;
+const F_HD: u32 = 16384u;
 
 struct Vin {
     @location(0) pos: vec2<f32>,
@@ -160,18 +167,23 @@ fn vram_px(x: i32, y: i32) -> u32 {
     return textureLoad(vram_tex, vec2<i32>(x & 1023, y & (i32(textureDimensions(vram_tex).y) - 1)), 0).r;
 }
 
-// Returns (15-bit color, semitransparency bit).
-fn texel(u_in: i32, v_in: i32, tpage: u32, clut: u32, texwin: u32) -> vec2<u32> {
+fn page_uv(u_in: i32, v_in: i32, texwin: u32) -> vec2<i32> {
     let wx = i32(texwin & 31u);
     let wy = i32((texwin >> 5u) & 31u);
     let ox = i32((texwin >> 10u) & 31u);
     let oy = i32((texwin >> 15u) & 31u);
     let u = (u_in & ~(wx * 8)) | ((ox & wx) * 8);
     let v = (v_in & ~(wy * 8)) | ((oy & wy) * 8);
+    return vec2<i32>(u & 255, v & 255);
+}
+
+// Returns (15-bit color, semitransparency bit).
+fn texel(u_in: i32, v_in: i32, tpage: u32, clut: u32, texwin: u32) -> vec2<u32> {
+    let coord = page_uv(u_in, v_in, texwin);
     let tx = i32((tpage & 15u) * 64u);
     let ty = select(0, 256, (tpage & 16u) != 0u) + i32((tpage & 2048u) >> 2u);
-    let ud = u & 255;
-    let vd = v & 255;
+    let ud = coord.x;
+    let vd = coord.y;
     let depth = (tpage >> 7u) & 3u;
     var c: u32;
     if depth <= 1u {
@@ -190,7 +202,7 @@ fn texel(u_in: i32, v_in: i32, tpage: u32, clut: u32, texwin: u32) -> vec2<u32> 
 fn lo16(v: u32) -> i32 { return bitcast<i32>(v << 16u) >> 16; }
 fn hi16(v: u32) -> i32 { return bitcast<i32>(v) >> 16; }
 
-// JINC2 radial weight — jinc-windowed jinc, radius 2. J1 has no
+// JINC2 radial weight â€” jinc-windowed jinc, radius 2. J1 has no
 // WGSL builtin; the |x| < 8 range uses the standard published
 // rational approximation (our args stay under 2*PI).
 const J1_Z: f32 = 3.83170597;
@@ -204,7 +216,7 @@ fn bessel_j1(x: f32) -> f32 {
     return num / den;
 }
 
-// 2*J1(x)/x normalized to 1 at x = 0 — series near 0 to avoid 0/0.
+// 2*J1(x)/x normalized to 1 at x = 0 â€” series near 0 to avoid 0/0.
 fn jinc(x: f32) -> f32 {
     if x < 0.05 {
         return 1.0 - x * x * 0.125 + x * x * x * x * 0.0052083333;
@@ -222,7 +234,7 @@ fn jinc_w(d: f32) -> f32 {
 // primitive's own UV rectangle so adjacent VRAM textures never bleed.
 // Transparent palette entries are omitted and remaining weights
 // renormalized. tex_filter: 0 nearest, 1 bilinear, 2 jinc2, 3 clean
-// (jinc2 for 3D, sharp-bilinear for screen-aligned sprites/text —
+// (jinc2 for 3D, sharp-bilinear for screen-aligned sprites/text â€”
 // `sharp` is the output pixels per texel there, 0 elsewhere).
 fn filtered_texel(
     sharp: f32,
@@ -232,7 +244,7 @@ fn filtered_texel(
     texwin: u32,
     bounds: vec4<i32>,
 ) -> vec4<f32> {
-    if uni.tex_filter < 0.5 {
+    if uni.tex_filter < 0.5 && uni.enhance < 0.5 {
         let t = texel(i32(floor(uv.x)), i32(floor(uv.y)), tpage, clut, texwin);
         if t.x == 0u && t.y == 0u { return vec4<f32>(0.0, 0.0, 0.0, -1.0); }
         return vec4<f32>(
@@ -242,7 +254,7 @@ fn filtered_texel(
             f32(t.y),
         );
     }
-    // Texel k owns uv in [k, k+1) — its center sits at k+0.5, so the
+    // Texel k owns uv in [k, k+1) â€” its center sits at k+0.5, so the
     // kernel centers there; weighting by fract(uv) directly mixes 50%
     // of the right/bottom neighbor into every texel center (blurry
     // text, sprites bleeding into adjacent atlas cells).
@@ -258,10 +270,10 @@ fn filtered_texel(
     // 4 nearest texels' range removes the specks without softening.
     var range_lo = vec3<f32>(0.0);
     var range_hi = vec3<f32>(31.0);
-    let use_jinc = uni.tex_filter > 1.5 && !(uni.tex_filter > 2.5 && sharp > 0.0);
+    let use_jinc = uni.enhance > 0.5 || (uni.tex_filter > 1.5 && !(uni.tex_filter > 2.5 && sharp > 0.0));
     // Semi-transparency is per-texel blend state, voted with positive
     // (bilinear) weights only. jinc's negative lobes made the weighted
-    // vote flip at decal edges where transparent taps drop out — semi
+    // vote flip at decal edges where transparent taps drop out â€” semi
     // texels then drew in the OPAQUE pass with their raw dark colour
     // (black outlines on Silent Hill's blood decals in jinc2/clean).
     var vote_semi = 0.0;
@@ -303,13 +315,13 @@ fn filtered_texel(
             }
         }
         // Fully-transparent footprint: the nearest sample would
-        // discard, so no amount of radius-2 spill is a real pixel —
-        // and with no valid taps nearby total≈0 makes rgb/total
+        // discard, so no amount of radius-2 spill is a real pixel â€”
+        // and with no valid taps nearby totalâ‰ˆ0 makes rgb/total
         // amplify residue into specks.
         // Renormalise colour only after testing coverage. Otherwise even
         // a 1% contribution fills a transparent glyph counter at full opacity.
         if !found || vote_total < 0.425 { return vec4<f32>(0.0, 0.0, 0.0, -1.0); }
-        // Radial 4x4 gather — the negative side lobes keep edge
+        // Radial 4x4 gather â€” the negative side lobes keep edge
         // contrast (readable text) where bilinear's tent smears it.
         for (var j = -1i; j <= 2i; j += 1i) {
             for (var i = -1i; i <= 2i; i += 1i) {
@@ -365,12 +377,78 @@ fn filtered_texel(
         }
     }
     if abs(total) < 0.0001 || (!use_jinc && total < 0.425) { return vec4<f32>(0.0, 0.0, 0.0, -1.0); }
-    let c = clamp(rgb / total, range_lo, range_hi);
+    var c = clamp(rgb / total, range_lo, range_hi);
+    if uni.enhance > 0.5 {
+        let mid = 0.5 * (range_lo + range_hi);
+        c = clamp(c + (c - mid) * 0.16, range_lo, range_hi);
+    }
     if !use_jinc {
         vote_semi = semi_weight;
         vote_total = total;
     }
     return vec4<f32>(c, select(0.0, 1.0, vote_semi >= vote_total * 0.5));
+}
+
+// The portrait atlas has nine independent face materials. Work in tile-local
+// coordinates so eyelids never pull brows, hair or a neighbouring portrait.
+fn skin_sample(tile: vec2<f32>, q: vec2<f32>) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(hd_page)) / 3.0;
+    let p = (tile + clamp(q, vec2<f32>(0.006), vec2<f32>(0.994))) * size - vec2<f32>(0.5);
+    let ij = vec2<i32>(floor(p));
+    let f = fract(p);
+    let a = mix(textureLoad(hd_page, ij, 0).rgb,
+                textureLoad(hd_page, ij + vec2<i32>(1,0), 0).rgb, f.x);
+    let b = mix(textureLoad(hd_page, ij + vec2<i32>(0,1), 0).rgb,
+                textureLoad(hd_page, ij + vec2<i32>(1,1), 0).rgb, f.x);
+    return mix(a,b,f.y);
+}
+
+// The continuous hair surface and loose locks carry a longitudinal
+// coordinate. Fade fine highlights below a pixel to avoid sparkle in motion.
+fn hair_color(base: vec3<f32>, coord: vec2<f32>, footprint: f32) -> vec3<f32> {
+    let v = coord.y;
+    let u = -coord.x + 0.045*sin(5.2*v+coord.x*0.4) + 0.023*sin(11.0*v);
+    let broad = sin(6.2831853*u + 0.31*sin(21.0*u)) * (1.0-smoothstep(0.18,0.65,footprint));
+    let fine = (sin(31.4159*u)+0.65*sin(50.2655*u+1.6*v))*(1.0-smoothstep(0.045,0.16,footprint));
+    let band = (v - 0.43 - 0.065*sin(1.7*u) - 0.023*broad);
+    let gloss = exp(-band*band*35.0)*(0.85+0.25*broad+0.2*fine);
+    let root = 0.69 + 0.31*smoothstep(0.0,0.22,v);
+    let tip = 1.0 - 0.27*smoothstep(0.72,1.0,v);
+    return base * (root*tip*(1.0+0.16*broad+0.14*fine)+0.16*gloss) +
+           vec3<f32>(0.118,0.098,0.082)*gloss;
+}
+
+fn portrait(uv: vec2<f32>, motion: vec4<f32>) -> vec3<f32> {
+    let tile = floor(uv * 3.0);
+    let q = fract(uv * 3.0);
+    let rows = array<f32,9>(0.304,0.315,0.32,0.27,0.273,0.26,0.255,0.28,0.255);
+    let eye_y = rows[min(8u,u32(tile.x + 3.0*tile.y))];
+    let dx = abs(q.x - 0.5) - 0.252;
+    let dy = q.y - eye_y;
+    let near_eye = 1.0 - smoothstep(0.115,0.19,abs(dx));
+    var p = q;
+    let iris = (1.0 - smoothstep(0.045,0.10,abs(dx))) * (1.0 - smoothstep(0.025,0.047,abs(dy)));
+    p.x -= 0.011 * motion.y * iris;
+    p.y += motion.z * near_eye * (1.0 - smoothstep(0.038,0.084,abs(dy+0.127))) * 0.014;
+    let lips = 1.0 - smoothstep(0.085,0.18,abs(q.x-0.5));
+    let open = motion.w * lips;
+    let lip_line = 0.836 + 0.012 * abs(q.x-0.5);
+    let lip_distance = q.y - lip_line;
+    p.y -= 0.012 * open * smoothstep(0.0,0.02,lip_distance)
+        * (1.0 - smoothstep(0.029,0.09,lip_distance));
+    var color = skin_sample(tile,p);
+    if motion.x > 0.001 && near_eye > 0.0 && abs(dy) < 0.11 {
+        let arc = clamp(1.0 - 42.0*dx*dx,0.0,1.0);
+        let edge = mix(-0.066,0.045,motion.x)*arc - 0.049*dx;
+        let cover = (1.0-smoothstep(edge-0.009,edge+0.006,dy))
+            * smoothstep(-0.095,-0.056,dy) * near_eye * smoothstep(0.0,0.2,motion.x);
+        let lid = skin_sample(tile,vec2<f32>(q.x,eye_y+0.099+0.12*dy));
+        color = mix(color,lid*(0.78+0.15*arc),cover);
+        let lash = (1.0-smoothstep(0.003,0.012,abs(dy-edge)))*near_eye*motion.x;
+        color = mix(color,vec3<f32>(0.105,0.052,0.041),lash);
+    }
+    let gap = (1.0-smoothstep(0.001,0.005+0.009*open,abs(lip_distance-0.005*open)))*open;
+    return mix(color,vec3<f32>(0.18,0.064,0.046),gap);
 }
 
 @fragment fn fs(in: Vout) -> @location(0) vec4<f32> {
@@ -392,19 +470,40 @@ fn filtered_texel(
     let clut = in.p0 >> 16u;
     let texwin = in.p1 & 0xFFFFFu;
     let flags = in.flags;
+    if (flags & 131072u) != 0u {
+        let ij = vec2<i32>(floor(in.uv));
+        let f = fract(in.uv);
+        let a = mix(textureLoad(hd_page, ij, 0), textureLoad(hd_page, ij + vec2<i32>(1,0), 0), f.x);
+        let b = mix(textureLoad(hd_page, ij + vec2<i32>(0,1), 0), textureLoad(hd_page, ij + vec2<i32>(1,1), 0), f.x);
+        let texel = mix(a,b,f.y);
+        if texel.a < 0.45 { discard; }
+        return vec4<f32>(texel.rgb, 0.0);
+    }
+    if (flags & 32768u) != 0u {
+        var material = in.col.rgb / 255.0;
+        if in.uv.x >= 0.0 {
+            let motion = bitcast<vec4<f32>>(vec4<u32>(in.p0, in.p1, in.p2, in.p3));
+            material *= portrait(in.uv, motion);
+        } else if in.uv.x < -2.0 {
+            material = hair_color(material, in.uv, abs(ddx.x)+abs(ddy.x));
+        }
+        return vec4<f32>(material, 0.0);
+    }
     let isc = i32(uni.scale);
     if (flags & F_RESOLVE) != 0u {
         // Native-space position of this scaled fragment's center.
         let np = in.pos.xy / uni.scale;
         let cc = vram_px(i32(np.x), i32(np.y));
-        // The mask bit is per-pixel state — never filtered.
+        // The mask bit is per-pixel state â€” never filtered.
         let mask = f32(cc >> 15u);
-        if uni.tex_filter < 0.5 {
+        // Direct framebuffer writes bypass atlas lookup altogether. Reconstruct
+        // their edges at output resolution for packs with a tile library.
+        if uni.tex_filter < 0.5 && uni.enhance < 0.5 {
             let c5 = vec3<i32>(i32(cc & 31u), i32((cc >> 5u) & 31u), i32((cc >> 10u) & 31u));
             let e = (c5 << vec3<u32>(3u)) | (c5 >> vec3<u32>(2u));
             return vec4<f32>(vec3<f32>(e) / 255.0, mask);
         }
-        // Filtered magnify of the resolved native pixels — the same
+        // Filtered magnify of the resolved native pixels â€” the same
         // ladder as textured prims: bilinear tent (1), jinc2 (2),
         // sharp bilinear (3). Taps clamp to the resolve rect (p3/p4)
         // so the edge never bleeds neighbouring VRAM in.
@@ -417,8 +516,8 @@ fn filtered_texel(
         var total = 0.0;
         var range_lo = vec3<f32>(0.0);
         var range_hi = vec3<f32>(31.0);
-        if uni.tex_filter > 1.5 && uni.tex_filter < 2.5 {
-            // JINC2 over the native grid — range-clamped like the
+        if uni.enhance > 0.5 || (uni.tex_filter > 1.5 && uni.tex_filter < 2.5) {
+            // JINC2 over the native grid â€” range-clamped like the
             // prim path so edges keep contrast without specks.
             var found = false;
             let near = array<vec2<i32>, 4>(
@@ -454,7 +553,7 @@ fn filtered_texel(
             }
         } else {
             if uni.tex_filter > 2.5 {
-                // A resolve blit is always a 1:1 mapping — the ramp
+                // A resolve blit is always a 1:1 mapping â€” the ramp
                 // spans ~1 output pixel.
                 f = clamp(
                     (f - vec2<f32>(0.5)) * uni.scale + vec2<f32>(0.5),
@@ -473,7 +572,11 @@ fn filtered_texel(
                 }
             }
         }
-        let e5 = clamp(rgb / max(total, 0.0001), range_lo, range_hi);
+        var e5 = clamp(rgb / max(total, 0.0001), range_lo, range_hi);
+        if uni.enhance > 0.5 {
+            let mid = 0.5 * (range_lo + range_hi);
+            e5 = clamp(e5 + (e5 - mid) * 0.28, range_lo, range_hi);
+        }
         let e8 = vec3<i32>(e5 * (255.0 / 31.0) + vec3<f32>(0.5));
         return vec4<f32>(vec3<f32>(e8) / 255.0, mask);
     }
@@ -489,23 +592,51 @@ fn filtered_texel(
         // The last texel's centre lies half a step past its integer index.
         // Taps are clamped separately, including at atlas boundaries.
         let uv = clamp(in.uv, bounds.xy, bounds.zw + vec2<f32>(0.5));
-        let t = filtered_texel(sharp, uv, tpage, clut, texwin, vec4<i32>(bounds));
-        if t.a < 0.0 { discard; }
-        if (flags & F_ONLY_OPAQUE) != 0u && t.a > 0.5 { discard; }
-        if (flags & F_ONLY_SEMI) != 0u && t.a <= 0.5 { discard; }
-        semi = u32(t.a > 0.5);
-        let t5 = vec3<i32>(t.rgb);
-        if (flags & F_RAW) != 0u {
-            rgb8 = (t5 << vec3<u32>(3u)) | (t5 >> vec3<u32>(2u));
+        if (flags & F_HD) != 0u {
+            // Window the integer texel while preserving its subpixel offset.
+            let scale = i32(textureDimensions(hd_page).x) / 256;
+            let p = clamp(vec2<i32>(floor(in.uv)), vec2<i32>(bounds.xy), vec2<i32>(bounds.zw));
+            let sub = clamp(vec2<i32>(floor((in.uv - vec2<f32>(p)) * f32(scale))),
+                            vec2<i32>(0), vec2<i32>(scale - 1));
+            let t = textureLoad(hd_page, page_uv(p.x, p.y, texwin) * scale + sub, 0);
+            if t.a < 0.5 { discard; }
+            semi = texel(p.x, p.y, tpage, clut, texwin).y;
+            rgb8 = vec3<i32>(round(t.rgb * 255.0));
+            if (flags & F_RAW) == 0u {
+                rgb8 = min(rgb8 * vec3<i32>(in.col.rgb) / 128, vec3<i32>(255));
+            }
         } else {
-            let mc = vec3<i32>(i32(in.col.r), i32(in.col.g), i32(in.col.b));
-            rgb8 = min(t5 * mc / 16, vec3<i32>(255));
+            let t = filtered_texel(sharp, uv, tpage, clut, texwin, vec4<i32>(bounds));
+            if t.a < 0.0 { discard; }
+            semi = u32(t.a > 0.5);
+            let t5 = vec3<i32>(t.rgb);
+            if uni.enhance > 0.5 {
+                // Keep sub-texel precision in the fallback during palette fades.
+                rgb8 = vec3<i32>(round(t.rgb * (255.0 / 31.0)));
+                if (flags & F_RAW) == 0u {
+                    rgb8 = min(rgb8 * vec3<i32>(in.col.rgb) / 128, vec3<i32>(255));
+                }
+            } else if (flags & F_RAW) != 0u {
+                rgb8 = (t5 << vec3<u32>(3u)) | (t5 >> vec3<u32>(2u));
+            } else {
+                let mc = vec3<i32>(i32(in.col.r), i32(in.col.g), i32(in.col.b));
+                rgb8 = min(t5 * mc / 16, vec3<i32>(255));
+            }
         }
+        if (flags & F_ONLY_OPAQUE) != 0u && semi != 0u { discard; }
+        if (flags & F_ONLY_SEMI) != 0u && semi == 0u { discard; }
     } else {
         rgb8 = vec3<i32>(i32(in.col.r), i32(in.col.g), i32(in.col.b));
     }
+    if (flags & 65536u) != 0u {
+        let body = vec3<f32>(rgb8);
+        let shade = in.col.a;
+        let lift = (1.0 - smoothstep(13.0,65.0,max(body.r,max(body.g,body.b)))) *
+                   (4.0+clamp((shade-1.0)*44.0,-3.0,7.0));
+        rgb8 = min(vec3<i32>(round(body*shade + vec3<f32>(lift))), vec3<i32>(255));
+    }
     var out8: vec3<i32>;
-    if uni.true_color < 0.5 {
+    if uni.true_color < 0.5 && uni.enhance < 0.5 {
         // Native path: ordered dither, then quantize to the
         // framebuffer's 5 bits per channel.
         if (flags & F_DITHER) != 0u {
@@ -517,7 +648,7 @@ fn filtered_texel(
         out8 = (q << vec3<u32>(3u)) | (q >> vec3<u32>(2u));
     } else {
         // True-color path (DuckStation's "True Color" equivalent):
-        // keep the full 8-bit result — kills the 5-bit banding on
+        // keep the full 8-bit result â€” kills the 5-bit banding on
         // gouraud gradients; dither only exists to hide that
         // quantization so it stays off here.
         out8 = clamp(rgb8, vec3<i32>(0), vec3<i32>(255));
@@ -527,14 +658,14 @@ fn filtered_texel(
 }
 "#;
 
-/// Scanout — the display crop of the scaled target into the egui
+/// Scanout â€” the display crop of the scaled target into the egui
 /// surface. Same uniforms-plus-triangle shape as the capture-shader
 /// blit; `tint`/`bright`/`sat`/`fade` fold the view's render
 /// adjustments into the sample so the hw path matches the CPU
 /// swizzle's behavior (incl. the session-end fade).
 const SCANOUT_SHADER: &str = r#"
 struct SU {
-    crop: vec4<f32>,   // ox, oy, cw, ch — display crop in scaled-target px
+    crop: vec4<f32>,   // ox, oy, cw, ch â€” display crop in scaled-target px
     adj: vec4<f32>,    // brightness, saturation, output_srgb, fade
     tint: vec4<f32>,
 };
@@ -543,7 +674,7 @@ struct SU {
 @group(0) @binding(2) var smp: sampler;
 struct Out { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 // egui-wgpu sets the render-pass viewport to the callback rect before
-// paint() — the fullscreen triangle lands exactly on the frame's dest.
+// paint() â€” the fullscreen triangle lands exactly on the frame's dest.
 @vertex fn vs(@builtin(vertex_index) i: u32) -> Out {
     var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, 1.0), vec2<f32>(3.0, 1.0), vec2<f32>(-1.0, -3.0));
     var uv = array<vec2<f32>, 3>(vec2<f32>(0.0, 0.0), vec2<f32>(2.0, 0.0), vec2<f32>(0.0, 2.0));
@@ -570,9 +701,9 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 "#;
 
 /// The PSX gives a span's first pixel the vertex UV and steps from
-/// there — texcoords are evaluated at the pixel's top-left corner. A
+/// there â€” texcoords are evaluated at the pixel's top-left corner. A
 /// host GPU evaluates at fragment centers, so on a FLIPPED axis
-/// (texcoord decreasing as position increases — mirrored 2D sprites)
+/// (texcoord decreasing as position increases â€” mirrored 2D sprites)
 /// every upscaled fragment lands one texel short: the sprite slides a
 /// texel and its far column reads the atlas neighbour (the vertical
 /// garbage lines on MvSH's mirrored Wolverine). For screen-aligned
@@ -612,10 +743,11 @@ fn sprite_quad_uv_fix(xy: [(i16, i16); 4], uv: &mut [(f32, f32); 4], bounds: &mu
     *bounds = [u0, v0, u1, v1];
 }
 
-/// GPU resources for the op-stream replay — VRAM texture, scaled
+/// GPU resources for the op-stream replay â€” VRAM texture, scaled
 /// target, the 8 blend pipelines, and the scanout. Recreated when
-/// the internal scale changes (the target is `1024*s × 512*s`).
+/// the internal scale changes (the target is `1024*s Ã— 512*s`).
 pub struct HwRenderer {
+    poses: aruanpsx::models::PoseHistory,
     pub(crate) rows: u32,
     scale: u32,
     output_srgb: bool,
@@ -627,6 +759,9 @@ pub struct HwRenderer {
     target_view: wgpu::TextureView,
     uniform: wgpu::Buffer,
     vram_bind: wgpu::BindGroup,
+    hd_layout: wgpu::BindGroupLayout,
+    hd_default: wgpu::BindGroup,
+    textures: super::psx_textures::Renderer,
     pipes: Vec<wgpu::RenderPipeline>,
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
@@ -646,12 +781,12 @@ pub struct HwRenderer {
     scanout_uniform: wgpu::Buffer,
     bind_linear: Arc<wgpu::BindGroup>,
     bind_nearest: Arc<wgpu::BindGroup>,
-    /// Last replayed frame seq — repaints of an unchanged frame skip
+    /// Last replayed frame seq â€” repaints of an unchanged frame skip
     /// the whole op pass and only re-scanout.
     rendered_seq: u64,
     surface_format: wgpu::TextureFormat,
     /// Overlay-shader input: the display crop alone, opaque, at
-    /// `crop * scale` px — `(w, h, texture, view)`. See `display_view`.
+    /// `crop * scale` px â€” `(w, h, texture, view)`. See `display_view`.
     display: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
 }
 
@@ -682,7 +817,8 @@ impl HwRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R16Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let vram_view = vram_tex.create_view(&Default::default());
@@ -698,6 +834,7 @@ impl HwRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
@@ -753,13 +890,25 @@ impl HwRenderer {
                 },
             ],
         });
+        let hd_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("PSX replacement page"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0, visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let hd_default = super::psx_textures::upload(device, queue, &hd_layout, 1, &[0; 4]);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("PSX hw shader"),
             source: wgpu::ShaderSource::Wgsl(HW_SHADER.into()),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("PSX hw pipeline layout"),
-            bind_group_layouts: &[Some(&bind_layout)],
+            bind_group_layouts: &[Some(&bind_layout), Some(&hd_layout)],
             immediate_size: 0,
         });
         let vtx_attrs: &[wgpu::VertexAttribute] = &[
@@ -930,7 +1079,7 @@ impl HwRenderer {
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // Scanout — samples the display crop of the scaled target.
+        // Scanout â€” samples the display crop of the scaled target.
         // ALPHA_BLENDING carries the session-end fade (uniform's
         // fade factor is the source alpha).
         let scanout_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1017,6 +1166,10 @@ impl HwRenderer {
             target_view,
             uniform,
             vram_bind,
+            hd_layout,
+            hd_default,
+            poses: Vec::new(),
+            textures: Default::default(),
             pipes,
             vbuf,
             ibuf,
@@ -1078,14 +1231,14 @@ impl HwRenderer {
 
 
     /// The overlay-shader input for a `cw x ch` (native px) display
-    /// crop — a texture holding ONLY the crop, opaque, filled by
+    /// crop â€” a texture holding ONLY the crop, opaque, filled by
     /// `blit_display` each prepare. The capture shaders assume their
     /// 0..1 coords span the whole image: fed the full VRAM target
     /// through a uv window, curvature/vignette/scanline math sat off
     /// center, taps bled into the other display buffer and texture
-    /// pages, and the PSX's per-frame buffer flip (y 0 ↔ 240) moved
+    /// pages, and the PSX's per-frame buffer flip (y 0 â†” 240) moved
     /// that window every frame (flicker). The target's alpha is the
-    /// mask bit, not opacity — the blit forces it to 1.
+    /// mask bit, not opacity â€” the blit forces it to 1.
     pub fn display_view(&mut self, cw: u32, ch: u32) -> wgpu::TextureView {
         let (w, h) = ((cw * self.scale).max(1), (ch * self.scale).max(1));
         match &self.display {
@@ -1115,7 +1268,7 @@ impl HwRenderer {
     }
 
     /// Copy the display crop into the `display_view` texture through
-    /// the scanout pipeline — identity adjustments (the overlay shader
+    /// the scanout pipeline â€” identity adjustments (the overlay shader
     /// applies brightness/saturation/tint itself), fade 1, cleared
     /// first so the result is fully opaque. Same color encoding as the
     /// direct scanout, so shader-on/off match.
@@ -1161,7 +1314,7 @@ impl HwRenderer {
             })],
             ..Default::default()
         });
-        // Same pixel grid (crop*scale) — nearest is an exact copy.
+        // Same pixel grid (crop*scale) â€” nearest is an exact copy.
         pass.set_pipeline(&self.scanout);
         pass.set_bind_group(0, &*self.bind_nearest, &[]);
         pass.draw(0..3, 0..1);
@@ -1208,9 +1361,57 @@ impl HwRenderer {
         );
     }
 
-    /// Emit vertices + draw entries for one primitive.
-    fn emit_prim(&mut self, p: &HwPrim) {
-        let flags = p.flags as u32;
+    // Automatic resolution changes recreate the target, but content IDs,
+    // uploaded pages and pending decodes remain valid on the same device.
+    pub(super) fn reuse_pack(&mut self, old: &mut Self) {
+        if self.rows == old.rows && self.device == old.device {
+            self.textures = std::mem::take(&mut old.textures);
+            self.textures.reseed();
+        }
+    }
+
+    fn seed_comparison(&mut self, current: &Self, encoder: &mut wgpu::CommandEncoder) {
+        // HwFrame.vram is the initial seed. The current palette and textures
+        // can be thousands of writes newer when comparison is enabled.
+        if self.vram_uploaded || !current.vram_uploaded { return; }
+        for (src, dst) in [(&current.vram_tex, &self.vram_tex), (&current.target, &self.target)] {
+            encoder.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), src.size());
+        }
+        self.vram_uploaded = true;
+        self.rendered_seq = current.rendered_seq;
+    }
+
+    pub(super) fn configure_textures(&mut self, game: &Arc<super::psx_textures::Game>, replace: bool, characters: bool) {
+        self.textures.configure(game, replace, characters);
+    }
+
+    /// Emit a depth-sorted attachment at the original ordering-table location.
+    fn emit_attachment(&mut self, p: &HwPrim, head: &aruanpsx::models::ProjectedMesh, atlas: Option<usize>) {
+        let base = self.verts.len() as u32;
+        let [p0, p1, p2, p3] = head.expression.map(f32::to_bits);
+        self.verts.extend(head.vertices.iter().map(|&(pos, uv, [r, g, b])| GpuVert {
+            pos, uv, col: [r as f32, g as f32, b as f32, 255.0],
+            p0, p1, p2, flags: if atlas.is_some() { 1 << 17 } else { CAST_F }, p3, p4: 0,
+        }));
+        let first_index = self.indices.len() as u32;
+        self.indices.extend(head.indices.iter().map(|&i| i + base));
+        let sc = self.scale;
+        let x = (p.clip[0] as u32).min(1024);
+        let y = (p.clip[1] as u32).min(self.rows);
+        self.draws.push(HwDraw {
+            hd: if let Some(i) = atlas { self.textures.rig_textures.get(i).cloned() } else { self.textures.cast_texture.clone() },
+            pipe: PIPE_OPAQUE,
+            scissor: [x * sc, y * sc,
+                (p.clip[2] as u32).min(1024).saturating_sub(x) * sc,
+                (p.clip[3] as u32).min(self.rows).saturating_sub(y) * sc],
+            first_index,
+            index_count: head.indices.len() as u32,
+        });
+    }
+
+    fn emit_prim(&mut self, p: &HwPrim, patch: Option<&[[f32; 2]; 5]>, body: Option<&[[f32;3]]>) {
+        let hd = self.textures.lookup(p);
+        let flags = p.flags as u32 | if hd.is_some() { HD_F } else { 0 };
         let p0 = p.tpage as u32 | ((p.clut as u32) << 16);
         let p1 = p.texwin & 0xF_FFFF;
         let p2 = p.col & 0xFF_FFFF;
@@ -1219,7 +1420,7 @@ impl HwRenderer {
             *q = (v.u as f32, v.v as f32);
         }
         let mut uv_bounds = p.uv_bounds;
-        if p.n == 4 && p.flags & (HF::LINE | HF::RECT) == 0 && p.flags & HF::TEXTURED != 0 {
+        if patch.is_none() && body.is_none() && p.n == 4 && p.flags & (HF::LINE | HF::RECT) == 0 && p.flags & HF::TEXTURED != 0 {
             sprite_quad_uv_fix(p.verts.map(|v| (v.x, v.y)), &mut quad_uv, &mut uv_bounds);
         }
         let pack_bounds = |lo: i16, hi: i16| lo as u16 as u32 | ((hi as u16 as u32) << 16);
@@ -1238,7 +1439,7 @@ impl HwRenderer {
         };
         let col_of = |v: &aruanpsx::gpu::HwVert| [v.r as f32, v.g as f32, v.b as f32, 255.0];
         // expanded vertex list for the prim
-        let mut out: Vec<GpuVert> = Vec::with_capacity(4);
+        let mut out: Vec<GpuVert> = Vec::with_capacity(if patch.is_some() || body.is_some() { 30 } else { 4 });
         if p.flags & HF::LINE != 0 {
             let (a, b) = (&p.verts[0], &p.verts[1]);
             let (dx, dy) = (b.xf - a.xf, b.yf - a.yf);
@@ -1253,13 +1454,55 @@ impl HwRenderer {
         } else {
             // Rect vertices carry texel-boundary corners (u0 at x0,
             // u0+w at x0+w), so floor(uv) at any fragment center is
-            // already the texel the PSX reads — no half-texel shift
+            // already the texel the PSX reads â€” no half-texel shift
             // (one slid every sprite half a native pixel).
             for (v, &(u, vv)) in p.verts[..p.n as usize].iter().zip(&quad_uv) {
                 out.push(mk(v.xf, v.yf, u, vv, col_of(v), flags));
             }
         }
-        let idx: &[u32] = if p.flags & HF::LINE != 0 || p.n == 4 {
+        let idx: &[u32] = if let Some(samples) = body {
+            use aruanpsx::models::{GRID, QUAD, TRI};
+            let source = [out[0], out[1], out[2], if p.n == 4 { out[3] } else { out[2] }];
+            out.clear();
+            for (face, grid) in samples.chunks_exact(15).enumerate() {
+                let v = &source[face..face+3];
+                for (t, &[x,y,gain]) in GRID.iter().zip(grid) {
+                    let [a,b,c] = t.map(|n| n as f32 * 0.25);
+                    let mut col = std::array::from_fn(|j| a*v[0].col[j] + b*v[1].col[j] + c*v[2].col[j]);
+                    col[3] = gain;
+                    out.push(GpuVert {
+                        pos: [x,y], col, flags: flags | (1 << 16),
+                        uv: std::array::from_fn(|j| a*v[0].uv[j] + b*v[1].uv[j] + c*v[2].uv[j]),
+                        ..v[0]
+                    });
+                }
+            }
+            if p.n == 4 { &QUAD } else { TRI }
+        } else if let Some(points) = patch {
+            use aruanpsx::models::{GRID, QUAD, TRI, surface};
+            let quad = p.n == 4;
+            let source = [out[0], out[1], out[2], if quad { out[3] } else { out[2] }];
+            out.clear();
+            // The second triangle uses the same samples on the 1â€“2 diagonal.
+            let mut add_face = |indices: [usize; 3], edges: [usize; 3]| {
+                let v = indices.map(|i| source[i]);
+                let mid = edges.map(|i| points[i]);
+                for &t in GRID {
+                    let [a,b,c] = t.map(|n| n as f32 * 0.25);
+                    out.push(GpuVert {
+                        pos: surface(v.map(|q| q.pos), mid, t),
+                        uv: std::array::from_fn(|j| a*v[0].uv[j] + b*v[1].uv[j] + c*v[2].uv[j]),
+                        col: std::array::from_fn(|j| a*v[0].col[j] + b*v[1].col[j] + c*v[2].col[j]),
+                        ..v[0]
+                    });
+                }
+            };
+            add_face([0,1,2], [0,1,2]);
+            if quad {
+                add_face([1,2,3], [1,4,3]);
+                &QUAD
+            } else { TRI }
+        } else if p.flags & HF::LINE != 0 || p.n == 4 {
             &[0, 1, 2, 1, 2, 3]
         } else {
             &[0, 1, 2]
@@ -1299,7 +1542,7 @@ impl HwRenderer {
             let pass_base = self.verts.len() as u32;
             for v in &out {
                 let mut v = *v;
-                v.flags = flags | extra;
+                v.flags |= extra;
                 self.verts.push(v);
             }
             let first_index = self.indices.len() as u32;
@@ -1310,12 +1553,13 @@ impl HwRenderer {
             let floor = self.seg_start;
             let can_merge = self.draws.len() > floor;
             if let Some(last) = self.draws.last_mut().filter(|_| can_merge) {
-                if last.pipe == pipe && last.scissor == scissor {
+                if last.pipe == pipe && last.scissor == scissor && last.hd == hd {
                     last.index_count += count;
                     continue;
                 }
             }
             self.draws.push(HwDraw {
+                hd: hd.clone(),
                 pipe,
                 scissor,
                 first_index,
@@ -1329,7 +1573,7 @@ impl HwRenderer {
     fn emit_resolve(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) {
         let base = self.verts.len() as u32;
         let flags = RESOLVE_F;
-        // Filter taps clamp to the resolve rect — packing matches
+        // Filter taps clamp to the resolve rect â€” packing matches
         // emit_prim's uv_bounds (lo16 | hi16<<16, inclusive).
         let p3 = x0 | ((x1 - 1) << 16);
         let p4 = y0 | ((y1 - 1) << 16);
@@ -1353,6 +1597,7 @@ impl HwRenderer {
         }
         let sc = self.scale;
         self.draws.push(HwDraw {
+            hd: None,
             pipe: PIPE_OPAQUE,
             scissor: [x0 * sc, y0 * sc, (x1 - x0) * sc, (y1 - y0) * sc],
             first_index,
@@ -1361,7 +1606,7 @@ impl HwRenderer {
     }
 
     /// Replay one frame of ops into `encoder` (egui's pre-pass encoder
-    /// — the submit lands before the surface pass that samples the
+    /// â€” the submit lands before the surface pass that samples the
     /// target). Uploads first, then the draw list.
     fn replay(
         &mut self,
@@ -1382,6 +1627,7 @@ impl HwRenderer {
                 th as f32,
                 texture_filter as f32,
                 true_color as u8 as f32,
+                self.textures.enhance as u8 as f32,
             ]),
         );
         if !self.vram_uploaded {
@@ -1391,6 +1637,7 @@ impl HwRenderer {
         self.verts.clear();
         self.indices.clear();
         self.draws.clear();
+        self.textures.begin(&self.device, queue, &self.hd_layout, vram);
         self.stage_bytes.clear();
         self.seg_start = 0;
         let mut segs = vec![HwSeg::default()];
@@ -1398,9 +1645,11 @@ impl HwRenderer {
         // top-to-bottom strips can share a render pass because later
         // copies cannot overwrite any texels sampled by earlier strips.
         let mut strip_end = None;
-        for op in ops {
+        let mesh = self.textures.models.as_ref().map(|models| models.project_with_pose(ops, &self.poses));
+        for (index, op) in ops.iter().enumerate() {
             match op {
                 HwOp::Upload { x0, y0, x1, y1, data } | HwOp::Resolve { x0, y0, x1, y1, data } => {
+                    self.textures.write(op);
                     let (x0, y0) = (*x0 as u32, *y0 as u32);
                     let (x1, y1) = ((*x1 as u32).min(1024), (*y1 as u32).min(self.rows));
                     if x1 <= x0 || y1 <= y0 {
@@ -1438,7 +1687,24 @@ impl HwRenderer {
                 }
                 HwOp::Prim(p) => {
                     strip_end = None;
-                    self.emit_prim(p);
+                    if let Some(m) = &mesh {
+                        if let Some((atlas, actor)) = m.imports.get(&index) {
+                            self.emit_attachment(p, actor, Some(*atlas));
+                        } else if let Some(head) = m.attachments.get(&index) {
+                            self.emit_attachment(p, head, None);
+                        } else if !m.hidden.contains(&index) {
+                            let mut adjusted = *p;
+                            if let Some(offsets) = m.reshape.get(&index) {
+                                for (v, d) in adjusted.verts.iter_mut().zip(offsets) {
+                                    v.xf += d[0];
+                                    v.yf += d[1];
+                                }
+                            }
+                            self.emit_prim(&adjusted, m.patches.get(&index), m.body.get(&index).map(Vec::as_slice));
+                        }
+                    } else {
+                        self.emit_prim(p, None, None);
+                    }
                 }
             }
             segs.last_mut().unwrap().draws.end = self.draws.len();
@@ -1457,8 +1723,8 @@ impl HwRenderer {
             queue.write_buffer(&self.stage, 0, &self.stage_bytes);
         }
         if !self.verts.is_empty() {
-            // A replay batch is one emulated frame — or several merged
-            // in the mailbox while the view lagged — so the draw buffers
+            // A replay batch is one emulated frame â€” or several merged
+            // in the mailbox while the view lagged â€” so the draw buffers
             // grow on demand like the staging buffer (a fixed size made
             // wgpu reject the whole replay once a batch outgrew it).
             let vbytes = (self.verts.len() * std::mem::size_of::<GpuVert>()) as u64;
@@ -1525,7 +1791,13 @@ impl HwRenderer {
             pass.set_vertex_buffer(0, self.vbuf.slice(..));
             pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             pass.set_bind_group(0, &self.vram_bind, &[]);
+            pass.set_bind_group(1, &self.hd_default, &[]);
+            let mut active = None;
             for d in &self.draws[seg.draws.clone()] {
+                if active != d.hd.as_ref() {
+                    active = d.hd.as_ref();
+                    pass.set_bind_group(1, active.unwrap_or(&self.hd_default), &[]);
+                }
                 pass.set_scissor_rect(d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3]);
                 pass.set_blend_constant(match d.pipe {
                     PIPE_ST0 => wgpu::Color {
@@ -1548,7 +1820,7 @@ impl HwRenderer {
         }
     }
 
-    /// The scanout handles the callback needs — the pipeline plus the
+    /// The scanout handles the callback needs â€” the pipeline plus the
     /// sampler-selected bind group (fresh clones are free: Arcs).
     fn scanout_parts(&self, smooth: bool) -> (Arc<wgpu::RenderPipeline>, Arc<wgpu::BindGroup>) {
         (
@@ -1562,7 +1834,7 @@ impl HwRenderer {
     }
 }
 
-/// Display disabled → black: zero brightness through the plain scanout
+/// Display disabled â†’ black: zero brightness through the plain scanout
 /// (keeps the view fade) and no overlay shader (it would re-light it).
 fn displayed_adjust<S>(
     display_on: bool,
@@ -1576,18 +1848,19 @@ fn displayed_adjust<S>(
     }
 }
 
-/// The paint callback queued per frame — `prepare` replays the op
+/// The paint callback queued per frame â€” `prepare` replays the op
 /// stream into the scaled target (once per published seq; repaints
 /// of an unchanged frame cost only the scanout) and writes the
 /// crop/adjust uniform; `paint` draws the crop into the dest rect.
 pub struct PsxGpuCallback {
+    original: Option<(Box<Self>, f32)>,
     renderer: Arc<Mutex<HwRenderer>>,
     frame: Arc<HwFrame>,
     scanout: Arc<wgpu::RenderPipeline>,
     bind: Arc<wgpu::BindGroup>,
     texture_filter: u8,
     true_color: bool,
-    /// brightness, saturation, tint rgb (0..1), fade (view alpha) —
+    /// brightness, saturation, tint rgb (0..1), fade (view alpha) â€”
     /// the same `render_adjust` tuple the capture shaders get.
     adjust: (f32, f32, [f32; 4], f32),
     /// Selected overlay shader: draws the scaled target through the
@@ -1599,7 +1872,7 @@ pub struct PsxGpuCallback {
 impl PsxGpuCallback {
     /// Pull the live frame's replay state out of the shared renderer.
     /// `None` when the renderer can't service the frame (scale
-    /// mismatch — the caller recreates it before reaching here).
+    /// mismatch â€” the caller recreates it before reaching here).
     pub fn new(
         renderer: Arc<Mutex<HwRenderer>>,
         frame: Arc<HwFrame>,
@@ -1615,6 +1888,7 @@ impl PsxGpuCallback {
             .unwrap_or_else(|p| p.into_inner())
             .scanout_parts(smooth);
         Some(Self {
+            original: None,
             renderer,
             frame,
             scanout,
@@ -1624,6 +1898,19 @@ impl PsxGpuCallback {
             adjust,
             shader,
         })
+    }
+
+    /// Replay one published frame twice without advancing emulation. The
+    /// original renderer never has a pack or writes to the dump directory.
+    pub fn with_original(mut self, renderer: Arc<Mutex<HwRenderer>>, cut: f32) -> Self {
+        let (scanout, bind) = renderer.lock().unwrap_or_else(|p| p.into_inner()).scanout_parts(true);
+        let original = Self {
+            renderer, scanout, bind, frame: self.frame.clone(), original: None,
+            texture_filter: self.texture_filter, true_color: self.true_color,
+            adjust: self.adjust, shader: None,
+        };
+        self.original = Some((Box::new(original), cut));
+        self
     }
 }
 
@@ -1636,8 +1923,20 @@ impl egui_wgpu::CallbackTrait for PsxGpuCallback {
         egui_encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        if let Some((original, _)) = &self.original {
+            {
+                let mut left = original.renderer.lock().unwrap_or_else(|p| p.into_inner());
+                if !left.vram_uploaded {
+                    let right = self.renderer.lock().unwrap_or_else(|p| p.into_inner());
+                    left.seed_comparison(&right, egui_encoder);
+                }
+            }
+            // Plain scanout records everything into the caller's encoder.
+            let _ = original.prepare(device, queue, screen_descriptor, egui_encoder, callback_resources);
+        }
         let mut r = self.renderer.lock().unwrap_or_else(|p| p.into_inner());
         if r.rendered_seq != self.frame.seq {
+            r.poses.clone_from(&self.frame.poses);
             r.replay(
                 queue,
                 egui_encoder,
@@ -1688,7 +1987,7 @@ impl egui_wgpu::CallbackTrait for PsxGpuCallback {
             s.paint(info, render_pass, callback_resources);
             return;
         }
-        // Scissor to the callback rect ∩ egui clip — same math the
+        // Scissor to the callback rect âˆ© egui clip â€” same math the
         // capture-shader callback uses.
         let vp = info.viewport_in_pixels();
         let clip = info.clip_rect_in_pixels();
@@ -1709,7 +2008,19 @@ impl egui_wgpu::CallbackTrait for PsxGpuCallback {
             return;
         }
         let (x0, y0, x1, y1) = (x0 as u32, y0 as u32, x1 as u32, y1 as u32);
-        render_pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+        let mut start = x0;
+        if let Some((original, cut)) = &self.original {
+            let split = vp.left_px + (vp.width_px as f32 * cut).round() as i32;
+            start = split.clamp(x0 as i32, x1 as i32) as u32;
+            if start > x0 {
+                render_pass.set_scissor_rect(x0, y0, start - x0, y1 - y0);
+                render_pass.set_pipeline(&original.scanout);
+                render_pass.set_bind_group(0, &*original.bind, &[]);
+                render_pass.draw(0..3, 0..1);
+            }
+            if start == x1 { return; }
+        }
+        render_pass.set_scissor_rect(start, y0, x1 - start, y1 - y0);
         render_pass.set_pipeline(&self.scanout);
         render_pass.set_bind_group(0, &*self.bind, &[]);
         render_pass.draw(0..3, 0..1);
@@ -1722,6 +2033,7 @@ mod tests {
 
     fn frame(ops: usize, seq: u64) -> HwFrame {
         HwFrame {
+            poses: Vec::new(),
             scale: 2,
             ops: vec![
                 HwOp::Resolve {
@@ -1740,9 +2052,9 @@ mod tests {
         }
     }
 
-    /// MvSH title: Wolverine is x-mirrored quads (x 160→240 maps
-    /// u 83→3). Center-sampled, the right column floored to u=3 — the
-    /// atlas neighbour's texel — drawing vertical garbage lines.
+    /// MvSH title: Wolverine is x-mirrored quads (x 160â†’240 maps
+    /// u 83â†’3). Center-sampled, the right column floored to u=3 â€” the
+    /// atlas neighbour's texel â€” drawing vertical garbage lines.
     #[test]
     fn flipped_sprite_quad_samples_like_psx() {
         let xy = [(240, 72), (160, 72), (240, 104), (160, 104)];
@@ -1776,7 +2088,7 @@ mod tests {
 
     /// Overlay shaders sample `display_view`: it must hold exactly the
     /// display crop (here the SECOND buffer, y 240..) at uv 0..1 and be
-    /// opaque even where the target's alpha (= PSX mask bit) is 0 —
+    /// opaque even where the target's alpha (= PSX mask bit) is 0 â€”
     /// the uv-window-into-VRAM input flickered with every buffer flip
     /// and showed translucent patches.
     #[test]
@@ -1852,7 +2164,7 @@ mod tests {
         let (on, shader) = displayed_adjust(true, adj, Some(7u8));
         assert_eq!((on, shader), (adj, Some(7)));
         let (off, shader) = displayed_adjust(false, adj, Some(7u8));
-        assert_eq!(off.0, 0.0, "brightness zero → black");
+        assert_eq!(off.0, 0.0, "brightness zero â†’ black");
         assert_eq!(off.3, 0.75, "view fade kept");
         assert_eq!(shader, None, "overlay shader skipped");
         // The flag travels with the newest frame through the mailbox.
@@ -1864,7 +2176,7 @@ mod tests {
     }
 
     /// A batch larger than the initial 8 MiB vertex buffer (frames
-    /// merged while the view lagged) must still replay — the fixed
+    /// merged while the view lagged) must still replay â€” the fixed
     /// buffer made wgpu reject the whole replay.
     #[test]
     fn replay_grows_draw_buffers_for_large_batches() {
@@ -1906,7 +2218,7 @@ mod tests {
 
     #[test]
     fn hw_mailbox_merges_unconsumed_frames() {
-        // The view lagging a frame must accumulate ops — dropping the
+        // The view lagging a frame must accumulate ops â€” dropping the
         // stale half of a frame's draws tears the image.
         let mut slot = None;
         merge_frame(&mut slot, frame(3, 1));
@@ -1926,7 +2238,7 @@ mod tests {
         assert_eq!(slot.unwrap().ops.len(), 1);
     }
 
-    /// Minimal spin block_on — same helper shape as cap_shader's.
+    /// Minimal spin block_on â€” same helper shape as cap_shader's.
     fn block_on<F: std::future::Future>(mut fut: F) -> F::Output {
         use std::task::*;
         fn clone(_: *const ()) -> RawWaker {
@@ -1945,8 +2257,94 @@ mod tests {
         }
     }
 
+    #[test]
+    fn psx_texture_dump_replace_reload_and_fallback() {
+        use crate::emulation::psx_textures::Game;
+        use std::{fs, time::{Duration, Instant}, sync::atomic::Ordering};
+        let _gpu_guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        if cfg!(windows) { desc.backends = wgpu::Backends::DX12; }
+        let instance = wgpu::Instance::new(desc);
+        let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
+        let mut r = HwRenderer::new(&device, &queue, 2, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let dir = std::env::temp_dir().join(format!("aes-psx-pack-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let mut game = Game::new(std::path::Path::new("test.cue"));
+        game.root = Some(dir.clone());
+        let game = Arc::new(game);
+        let v = |x: i16, y: i16| aruanpsx::gpu::HwVert {
+            x, y, xf: x as f32, yf: y as f32, u: x, v: y, ..Default::default()
+        };
+        let ops = [HwOp::Prim(HwPrim {
+            verts: [v(0,0), v(8,0), v(0,8), v(8,8)], n: 4, tpage: 0x100,
+            flags: HF::TEXTURED | HF::RAW | HF::RECT, clip: [0,0,320,240],
+            uv_bounds: [0,0,7,7], ..Default::default()
+        })];
+        let vram = vec![0x03e0; 1024 * 512];
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 256, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut render = |enabled| {
+            r.configure_textures(&game, enabled, false);
+            let mut enc = device.create_command_encoder(&Default::default());
+            r.replay(&queue, &mut enc, &ops, &vram, 0, true);
+            enc.copy_texture_to_buffer(r.target.as_image_copy(), wgpu::TexelCopyBufferInfo {
+                buffer: &read, layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0, bytes_per_row: Some(256), rows_per_image: Some(1),
+                }
+            }, wgpu::Extent3d { width: 2, height: 1, depth_or_array_layers: 1 });
+            queue.submit([enc.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            read.map_async(wgpu::MapMode::Read, .., move |v| { tx.send(v).unwrap(); });
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            rx.recv().unwrap().unwrap();
+            let data = read.get_mapped_range(..).unwrap();
+            let result = [data[0],data[1],data[2],data[4],data[5],data[6]];
+            drop(data);
+            read.unmap();
+            result
+        };
+        let native = [0,255,0,0,255,0];
+        assert_eq!(render(false), native);
+        assert!(!dir.join("dump").exists());
+        game.dumping.store(true, Ordering::Relaxed);
+        let wait_for = |ready: &mut dyn FnMut() -> bool| {
+            let start = Instant::now();
+            while !ready() {
+                assert!(start.elapsed() < Duration::from_secs(8), "pack timeout: {:?}",
+                    game.status.lock().unwrap().error);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for(&mut || render(true) == native && game.status.lock().unwrap().dumped == 1);
+        let file = fs::read_dir(dir.join("dump")).unwrap().next().unwrap().unwrap();
+        let dump = image::open(file.path()).unwrap().into_rgba8();
+        assert_eq!(dump.dimensions(), (256,256));
+        assert_eq!(dump.get_pixel(0,0).0, [0,255,0,255]);
+        let path = dir.join("replacements").join(file.file_name());
+        image::RgbaImage::from_fn(512,512, |x,_| image::Rgba(
+            if x % 2 == 0 { [255,0,0,255] } else { [0,0,255,255] }
+        )).save(&path).unwrap();
+        wait_for(&mut || render(true) == [255,0,0,0,0,255]);
+        assert_eq!(render(false), native);
+        wait_for(&mut || render(true) == [255,0,0,0,0,255]);
+        fs::write(&path, b"broken PNG").unwrap();
+        wait_for(&mut || render(true) == native && game.status.lock().unwrap().error.is_some());
+        dump.save(&path).unwrap();
+        wait_for(&mut || render(true) == native && game.status.lock().unwrap().loaded == 1);
+        fs::remove_file(path).unwrap();
+        wait_for(&mut || render(true) == native && game.status.lock().unwrap().loaded == 0);
+        assert_eq!(game.status.lock().unwrap().dumped, 1);
+        drop(render);
+        drop(r);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// End-to-end on the real GPU: a VRAM upload + a resolve op and
-    /// a flat red triangle must land in the scaled target — this is
+    /// a flat red triangle must land in the scaled target â€” this is
     /// the exact "black picture at 2x+" failure mode it guards
     /// (broken WGSL, dead pipeline, lost upload).
     #[test]
@@ -2061,13 +2459,13 @@ mod tests {
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().unwrap().expect("map failed");
         let data = readback.get_mapped_range(..).unwrap();
-        // Resolve wrote the native green pixel → scaled target 2x.
+        // Resolve wrote the native green pixel â†’ scaled target 2x.
         let px = &data[4..8];
         assert!(
             px[1] > 200 && px[0] < 10 && px[2] < 10,
             "resolve pixel should be green, got {px:?}"
         );
-        // The flat tri at native (10..26) → scaled (20..52): red.
+        // The flat tri at native (10..26) â†’ scaled (20..52): red.
         let row = 30 * 256;
         let px = &data[row + 24 * 4..row + 24 * 4 + 4];
         assert!(
@@ -2078,7 +2476,7 @@ mod tests {
 
     /// The 4x4 dither must tile at the output resolution. Indexing it
     /// by native pixels (position / internal scale) replicates the
-    /// pattern per source pixel — every 1x pixel becomes a block of
+    /// pattern per source pixel â€” every 1x pixel becomes a block of
     /// identical dithered sub-pixels, visible as speckle on gradients
     /// at 2x+ (DuckStation's "scaled dithering" behavior).
     #[test]
@@ -2087,7 +2485,7 @@ mod tests {
         assert!(HW_SHADER.contains("let ny = i32(in.pos.y) & 3;"));
     }
 
-    /// The filter kernel must center on texel footprints — texel k
+    /// The filter kernel must center on texel footprints â€” texel k
     /// owns uv in [k, k+1), so its center is k+0.5. Weighting by
     /// fract(uv) directly puts a 50% right/bottom-neighbor mix at
     /// every texel center: blurry text and sprites bleeding into
@@ -2098,7 +2496,7 @@ mod tests {
         assert!(!HW_SHADER.contains("let f = fract(uv);"));
     }
 
-    /// Filter mode 2 selects the JINC2 radial kernel — jinc-windowed
+    /// Filter mode 2 selects the JINC2 radial kernel â€” jinc-windowed
     /// jinc keeps edge contrast (readable text) where bilinear's tent
     /// smears it.
     #[test]
@@ -2109,7 +2507,7 @@ mod tests {
     }
 
     /// True-color mode must skip the 5-bit quantization that bands
-    /// gouraud gradients — and the dither that exists only to hide it.
+    /// gouraud gradients â€” and the dither that exists only to hide it.
     #[test]
     fn true_color_skips_quantization_and_dither() {
         assert!(HW_SHADER.contains("uni.true_color < 0.5"));
@@ -2119,10 +2517,10 @@ mod tests {
     }
 
     /// JINC2 fireflies: a fragment whose gather window is mostly
-    /// transparent texels ends up with total≈0, and rgb/total
+    /// transparent texels ends up with totalâ‰ˆ0, and rgb/total
     /// amplifies residue into saturated specks (the "red pixels on
     /// silhouettes" bug in MGS dock). Rule: all-transparent nearest-4
-    /// ⇒ discard (native nearest would too), else clamp to the
+    /// â‡’ discard (native nearest would too), else clamp to the
     /// nearest-4 range.
     #[test]
     fn jinc2_sparse_window_produces_no_firefly() {
@@ -2215,7 +2613,7 @@ mod tests {
             drawn[0] > 150,
             "expected the valid texels to draw red-ish, got {drawn:?}"
         );
-        // The sparse-window fragment must NOT amplify into a speck —
+        // The sparse-window fragment must NOT amplify into a speck â€”
         // it should have been discarded (black target behind).
         let speck = px(32, 40);
         assert!(
@@ -2227,7 +2625,7 @@ mod tests {
     /// Silent Hill's blood decals: semi-transparent texels ringed by
     /// transparent ones, drawn additively. jinc's negative lobes made
     /// the weighted semi vote flip at the decal edge, so edge texels
-    /// drew in the OPAQUE pass with their raw dark colour — black
+    /// drew in the OPAQUE pass with their raw dark colour â€” black
     /// outlines in jinc2/clean. Additive can only brighten, so nothing
     /// may come out darker than the background.
     #[test]
@@ -2319,7 +2717,7 @@ mod tests {
                 let p = &data[y * 256 + x * 4..y * 256 + x * 4 + 3];
                 assert!(
                     p.iter().all(|&c| c >= 120),
-                    "({x},{y}) darker than the background — semi texel drew opaque: {p:?}"
+                    "({x},{y}) darker than the background â€” semi texel drew opaque: {p:?}"
                 );
                 brightened |= p[0] > 140;
             }
@@ -2429,7 +2827,7 @@ mod tests {
         assert!(b[1] > 150 && b[0] < 60, "second draw must be green, got {b:?}");
     }
 
-    /// Resolve ops blit the CPU-rasterized framebuffer 1:1 — for
+    /// Resolve ops blit the CPU-rasterized framebuffer 1:1 â€” for
     /// blit-heavy games (2D fighters) they carry the whole visible
     /// frame, so the texture filter must reach them or the combobox
     /// does nothing on exactly those games. Filtered taps clamp to
@@ -2517,6 +2915,13 @@ mod tests {
         // Nearest keeps every output px of a native column identical.
         let nearest = render(&mut r, 0);
         assert_eq!(px(&nearest, 4, 8), px(&nearest, 7, 8));
+        r.textures.enhance = true;
+        let enhanced = render(&mut r, 0);
+        assert!(px(&enhanced, 7, 8)[1] > 15, "direct writes bypassed pack enhancement");
+        assert_eq!(px(&enhanced, 7, 8)[3], 0);
+        assert_eq!(px(&enhanced, 8, 8)[3], 255);
+        assert!(px(&enhanced, 31, 8)[2] < 40);
+        r.textures.enhance = false;
         // With Jinc the black/green transition is centred between x=7
         // and x=8. A second half-texel offset moves it four pixels at 8x.
         let jinc = render(&mut r, 2);
@@ -2531,14 +2936,14 @@ mod tests {
             edge[1] > 40 && edge[1] < 220,
             "bilinear must blend the column edge: {edge:?}"
         );
-        // Right edge: taps clamp to the rect — the outside blue
+        // Right edge: taps clamp to the rect â€” the outside blue
         // sentinel must not bleed into the red column.
         let edge_r = px(&filtered, 31, 8);
         assert!(
             edge_r[0] > 200 && edge_r[2] < 40,
             "edge tap must clamp to the resolve rect: {edge_r:?}"
         );
-        // Mask bit stays a nearest fetch — binary across the boundary.
+        // Mask bit stays a nearest fetch â€” binary across the boundary.
         assert_eq!(px(&filtered, 7, 8)[3], 0);
         assert_eq!(px(&filtered, 8, 8)[3], 255);
     }
@@ -2650,6 +3055,7 @@ mod tests {
     /// callback does, saving the rendered crop once per second. Run:
     ///   PSX_LIVE_BIOS=<bin> PSX_LIVE_GAME=<cue> PSX_LIVE_OUT=<prefix>
     ///   [PSX_LIVE_SLOT=n] [PSX_LIVE_SECS=s] [PSX_LIVE_START_AT=s]
+    ///   [PSX_LIVE_PACK=<scratch pack root for dumping and replacement>]
     ///   cargo test --release live_session_probe -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -2695,12 +3101,23 @@ mod tests {
             let aruanarcade::ArcadeSet::Namco(roms) = aruanarcade::load(path).unwrap() else { panic!() };
             Session::start_namco(path, roms)
         } else {
-            Session::start(&crate::emulation::psx::Bios::File(std::path::PathBuf::from(&bios)), path)
+            use crate::emulation::psx::{Bios, BUILTIN_BIOS};
+            let selected = if bios == BUILTIN_BIOS { Bios::Builtin } else { Bios::File(bios.into()) };
+            Session::start(&selected, path)
         }
             .expect("session start");
         s.set_hw_scale(if std::env::var_os("PSX_LIVE_AUTO").is_some() { 0 } else { scale });
+        let pack = std::env::var_os("PSX_LIVE_PACK").filter(|_| !arcade).map(|root| {
+            let mut game = crate::emulation::psx_textures::Game::new(path);
+            game.root = Some(root.into());
+            game.dumping.store(std::env::var_os("PSX_LIVE_NO_DUMP").is_none(), std::sync::atomic::Ordering::Relaxed);
+            Arc::new(game)
+        });
+        let mut replaced_frames = 0;
+        let mut enhanced_blits = 0;
         let t0 = std::time::Instant::now();
         let mut loaded = slot.is_none();
+        let mut restored = slot.is_none();
         let mut load_t = 0.0f64;
         let mut next_shot = 0.0f64;
         let (mut frames, mut ops_total, mut last_seq, mut max_ops) = (0u64, 0usize, 0u64, 0usize);
@@ -2714,6 +3131,10 @@ mod tests {
             }
             if let Some(m) = s.take_state_msg() {
                 println!("[{t:6.2}] state: {m}");
+                if let Some(n) = slot {
+                    assert!(!m.starts_with("Load state failed"), "{m}");
+                    restored |= m == crate::emulation::psx::state_loaded(n);
+                }
             }
             let press = start_at.is_some_and(|a| loaded && t - load_t >= a && t - load_t < a + 0.15);
             s.set_pad_bits(if arcade {
@@ -2739,8 +3160,11 @@ mod tests {
                 last_seq = f.seq;
                 crop = f.crop;
                 if r.rendered_seq != f.seq {
+                    if let Some(game) = &pack { r.configure_textures(game, true, false); }
                     let mut enc = device.create_command_encoder(&Default::default());
                     r.replay(&queue, &mut enc, &f.ops, &f.vram, filter, true_color);
+                    if r.textures.enhance && r.verts.iter().any(|v| v.flags & RESOLVE_F != 0) { enhanced_blits += 1; }
+                    if r.draws.iter().any(|d| d.hd.is_some()) { replaced_frames += 1; }
                     r.rendered_seq = f.seq;
                     queue.submit([enc.finish()]);
                 }
@@ -2816,9 +3240,18 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
         s.stop();
+        assert!(restored, "Requested savestate was never restored");
+        if let Some(pack) = pack {
+            let st = pack.status.lock().unwrap();
+            println!("Texture pack: {} new dumps, {} loaded, {} frames using HD pages",
+                st.dumped, st.loaded, replaced_frames);
+            assert!(st.error.is_none(), "{:?}", st.error);
+            println!("Enhanced framebuffer blits in {enhanced_blits} frames");
+            assert!(st.dumped > 0 || replaced_frames > 0 || enhanced_blits > 0);
+        }
     }
 
-    /// Offline visual harness — replays a `--hw-dump` capture from
+    /// Offline visual harness â€” replays a `--hw-dump` capture from
     /// AruanPSX's headless runner through the real renderer at 8x and
     /// writes one PNG per (filter, depth) combo. Run:
     ///   PSX_HW_SHOT=<dump prefix> PSX_HW_OUT=<out prefix>
@@ -2995,14 +3428,14 @@ mod tests {
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             rx.recv().unwrap().expect("map failed");
             let data = readback.get_mapped_range(..).unwrap();
-            // Save only the display crop (native coords → scaled px).
+            // Save only the display crop (native coords â†’ scaled px).
             let (cx, cy, cw, ch) = (
                 crop[0] * scale,
                 crop[1] * scale,
                 (crop[2] - crop[0]) * scale,
                 (crop[3] - crop[1]) * scale,
             );
-            // Target alpha carries the PSX mask bit, not display alpha —
+            // Target alpha carries the PSX mask bit, not display alpha â€”
             // force opaque so the PNG shows the real RGB everywhere.
             let mut img = Vec::with_capacity((cw * ch * 4) as usize);
             for y in cy..cy + ch {

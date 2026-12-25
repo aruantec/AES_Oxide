@@ -43,6 +43,7 @@ mod disc_stream;
 mod psx_archive;
 pub mod psx;
 pub mod psx_gpu;
+mod psx_textures;
 pub mod retro_layout;
 pub mod rom_editor;
 pub mod rpcs3_overlay;
@@ -362,6 +363,10 @@ fn handler_kind(handler: Option<&str>) -> Option<xenia::Kind> {
 /// the embedded AruanPSX core; the card's "Set default" button is
 /// how a different handler takes over.
 fn fallback_handler(key: &str) -> Option<&'static str> {
+    // Keep the existing default until the experimental RPX core supports retail gameplay.
+    if key == WIIU_SECTION {
+        return Some(CEMU_HANDLER);
+    }
     if let Some((h, _)) = embedded_handler(key) {
         return Some(h);
     }
@@ -371,7 +376,6 @@ fn fallback_handler(key: &str) -> Option<&'static str> {
         XBOX_SECTION => XEMU_HANDLER,
         PS3_SECTION => RPCS3_HANDLER,
         PS4_SECTION => SHADPS4_HANDLER,
-        WIIU_SECTION => CEMU_HANDLER,
         SWITCH_SECTION => EDEN_HANDLER,
         SATURN_SECTION => RETROARCH_HANDLER,
         _ => return None,
@@ -430,6 +434,7 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
         PS2_SECTION => Some((ARUANPS2_HANDLER, "AruanPS2 (experimental)")),
         PSP_SECTION => Some((ARUANPSP_HANDLER, "AruanPSP (experimental)")),
         GCN_SECTION | WII_SECTION => Some((ARUANGCX_HANDLER, "AruanGCX (experimental)")),
+        WIIU_SECTION => Some((ARUANGCX_HANDLER, "AruanGCX (Wii U, experimental)")),
         NES_SECTION | SNES_SECTION | N64_SECTION | GBA_SECTION | THREE_DS_SECTION => Some((ARUANNEX_HANDLER, "AruanNEX")),
         GENESIS_SECTION | SEGA32X_SECTION | SEGA_CD_SECTION | DC_SECTION | SATURN_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
         _ => None,
@@ -440,7 +445,7 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
 fn external_fallback(key: Option<&str>) -> Option<&'static str> {
     match key {
         Some(DC_SECTION) => Some(FLYCAST_HANDLER),
-        Some(GCN_SECTION | WII_SECTION) => None,
+        Some(GCN_SECTION | WII_SECTION | WIIU_SECTION) => None,
         _ => Some(RETROARCH_HANDLER),
     }
 }
@@ -1018,6 +1023,62 @@ fn three_ds_layout_target(
     ))
 }
 
+/// "Screen Layout" for the TV and the GamePad of a Wii U, true when a setting changed.
+/// The running game follows the settings.
+fn wiiu_screen_menu(ui: &mut egui::Ui, cfg: &mut settings::Emulation, gs: &mut gcn::Session) -> bool {
+    use retro_layout::Layout;
+    let (cur, swapped) = n3ds::unpack_layout(cfg.wiiu_layout);
+    let mut changed = false;
+    ui.menu_button("Screen Layout", |ui| {
+        changed |= ui
+            .checkbox(&mut cfg.wiiu_gamepad_mode, "GamePad mode")
+            .on_hover_text("Shows only the screen of the GamePad. For games that move the picture there, such as \"Display: GamePad\" in Donkey Kong. The mouse touches it.")
+            .changed();
+        ui.separator();
+        if cfg.wiiu_gamepad_mode {
+            ui.disable();
+        }
+        if !gs.needs_gamepad() {
+            ui.label(RichText::new("This game does not need the GamePad screen.").weak());
+            changed |= ui.checkbox(&mut cfg.wiiu_gamepad_always, "Show it in such games too").changed();
+            ui.separator();
+            if !cfg.wiiu_gamepad_always {
+                ui.disable();
+            }
+        }
+        let mut pick = None;
+        for l in Layout::EMBEDDED {
+            let label = match l {
+                Layout::Single if swapped => "GamePad only",
+                Layout::Single => "TV only",
+                _ => l.label(),
+            };
+            if ui.selectable_label(cur == l, label).clicked() {
+                pick = Some((l, swapped));
+            }
+        }
+        ui.separator();
+        if ui.selectable_label(swapped, "Swap TV and GamePad").clicked() {
+            pick = Some((cur, !swapped));
+        }
+        if let Some((l, sw)) = pick {
+            cfg.wiiu_layout = n3ds::pack_layout(l, sw);
+            changed = true;
+            ui.close();
+        }
+        ui.label(RichText::new("The mouse touches the GamePad, also on the TV picture.").weak());
+        if cur == Layout::Overlay {
+            ui.separator();
+            if ui.selectable_label(gs.overlay.enlarged(), "Enlarge overlay (R3)").clicked() {
+                gs.overlay.toggle();
+                ui.close();
+            }
+            changed |= n3ds::overlay::controls(ui, &mut cfg.wiiu_overlay, &mut gs.overlay);
+        }
+    });
+    changed
+}
+
 /// Write the section-wide 3DS layout into a game's RetroArch core
 /// options (selected core). None when written or when the core has no
 /// layout option; Some(error) otherwise.
@@ -1386,7 +1447,10 @@ pub struct EmuView {
     sat_bios_hint: Option<(std::time::Instant, bool)>,
     /// Wii key setting the status line was computed for, and the number of
     /// key candidates AruanGCX finds in it (re-read when the setting changes).
-    wii_key_status: Option<(String, usize)>,
+    /// Keys found in the Wii and the Wii U key setting.
+    wii_key_status: [Option<(String, usize)>; 2],
+    /// The same for the folder with Wii U Mii data.
+    mii_status: Option<(String, usize)>,
     /// The ROM metadata editor overlay (EmulationMetadataOverlay).
     pub editor: rom_editor::RomEditor,
     /// Xenia per-game Patches overlay (XeniaPatchesOverlay).
@@ -1488,6 +1552,7 @@ pub struct EmuView {
     /// the requested internal scale changes; `psx_frame` is the last
     /// published op batch (kept for repaints + pause).
     psx_hw: Option<Arc<Mutex<psx_gpu::HwRenderer>>>,
+    psx_original: Option<Arc<Mutex<psx_gpu::HwRenderer>>>,
     psx_frame: Option<Arc<psx_gpu::HwFrame>>,
     /// Generation whose import already failed — don't retry every
     /// frame; a new generation (size change) gets a fresh attempt.
@@ -1581,6 +1646,7 @@ impl EmuView {
         self.frame_aspect = 0.0;
         self.psx_frame = None;
         self.psx_hw = None;
+        self.psx_original = None;
         self.direct_size = None;
         self.frame_tex = None;
         self.frame_buf = Vec::new();
@@ -1672,7 +1738,8 @@ impl EmuView {
             mars_bios_hint: None,
             dc_bios_hint: None,
             sat_bios_hint: None,
-            wii_key_status: None,
+            wii_key_status: Default::default(),
+            mii_status: None,
             editor: rom_editor::RomEditor::new(),
             patches: xenia_overlay::PatchesOverlay::new(),
             cfg_ov: xenia_overlay::ConfigOverlay::new(),
@@ -1713,6 +1780,7 @@ impl EmuView {
             comparison: Default::default(),
             gpu_cap: None,
             psx_hw: None,
+            psx_original: None,
             psx_frame: None,
             gpu_failed_gen: 0,
             gpu_err: None,
@@ -2361,8 +2429,16 @@ impl EmuView {
             let sega_saturn = md && self.loaded_key.as_deref() == Some(SATURN_SECTION);
             let sat_bios = cfg.saturn_real_bios;
             let wii = self.loaded_key.as_deref() == Some(WII_SECTION);
-            let gc_bios = (!wii && cfg.gcn_real_bios).then_some(cfg.gcn_ipl_region);
-            let wii_key = if wii { gcn::wii_key_source(&cfg.wii_key) } else { Vec::new() };
+            let wii_u = self.loaded_key.as_deref() == Some(WIIU_SECTION);
+            let gc_bios = (!wii && !wii_u && cfg.gcn_real_bios).then_some(cfg.gcn_ipl_region);
+            let wii_key = if wii {
+                gcn::wii_key_source(&cfg.wii_key)
+            } else if wii_u {
+                gcn::wii_key_source(&cfg.wiiu_keys)
+            } else {
+                Vec::new()
+            };
+            let mii_dir = if wii_u { cfg.wiiu_mii_dir.clone() } else { String::new() };
             let pinned = self
                 .loaded_key
                 .as_deref()
@@ -2426,6 +2502,8 @@ impl EmuView {
                     ps2::Session::start(&g, ps2_bios, ps2_language, None).map(Session::Ps2)
                 } else if portable {
                     psp::Session::start(&g, None).map(Session::Psp)
+                } else if gamecube && wii_u {
+                    gcn::Session::start_wiiu(&g, gcn_device, wii_key.clone(), &mii_dir).map(Session::Gcn)
                 } else if gamecube {
                     gcn::Session::start(&g, gcn_device, gc_bios, wii, wii_key.clone()).map(Session::Gcn)
                 } else if sega_saturn {
@@ -2983,6 +3061,7 @@ pub fn view(
         // The PSX scaled target is up to 8192x4096 RGBA — don't hold
         // it (or the old game's VRAM) while no session runs.
         emu.psx_hw = None;
+        emu.psx_original = None;
         emu.gpu_cap = None;
         emu.frame_seq = 0;
         emu.slot_seq = 0;
@@ -3287,6 +3366,13 @@ pub fn view(
         if let Some(n) = gs.gamepad.pump() {
             emu.pad_note = Some((n, std::time::Instant::now()));
         }
+        if gs.wii_u() {
+            let r3 = gs.r3(ui);
+            let enabled = playing && !egui::Popup::is_any_open(ui.ctx());
+            if gs.arrange(cfg, r3, enabled, ui.input(|i| i.stable_dt).min(0.05)) {
+                ui.ctx().request_repaint();
+            }
+        }
         if playing {
             state_keys(ui, &*gs, &mut emu.pad_note);
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
@@ -3370,7 +3456,7 @@ pub fn view(
     if let Some(cap) = capture {
         // On the 3DS touch screen a double tap is game input.
         let on_touch = match (emu.session.as_ref(), cap.interact_pointer_pos(), emu.tun_map) {
-            (Some(Session::Gcn(gs)), Some(p), Some((rect,_))) if gs.is_wii() => rect.contains(p),
+            (Some(Session::Gcn(gs)), Some(p), Some(m)) if gs.uses_pointer() => gs.pointer_at(m, p).is_some(),
             (Some(Session::Dos(_)), Some(p), Some((rect,_))) => rect.contains(p),
             (Some(Session::N3ds(ns)), Some(p), Some(m)) => ns.overlay.touch_at(ns.layout(), m, p).is_some(),
             _ => false,
@@ -3439,6 +3525,17 @@ pub fn view(
                 emu.render_dirty = true;
             }
             emu.comparison.menu(ui);
+            if let Some(px) = emu.session.as_ref().and_then(Session::psx).filter(|px| !px.namco) {
+                let mut compare = px.textures.comparing.load(std::sync::atomic::Ordering::Relaxed);
+                if ui.add_enabled(emu.render.psx_hd_textures && px.hw_active(),
+                    egui::Checkbox::new(&mut compare, "Compare HD textures"))
+                    .on_disabled_hover_text("Enable texture replacement and GPU scaling first.")
+                    .on_hover_text("Drag to compare original and HD textures. Double-click to center.")
+                    .changed() {
+                    px.textures.comparing.store(compare, std::sync::atomic::Ordering::Relaxed);
+                    ui.close();
+                }
+            }
             if arcade_section {
                 if let Some(Session::Cps(game)) = emu.session.as_ref()
                     && let Some(scale) = game.model3_scale.as_ref()
@@ -3508,9 +3605,18 @@ pub fn view(
                     }
                 });
             }
-            if let Some(Session::Gcn(gs)) = emu.session.as_ref() {
+            if let Some(Session::Gcn(gs)) = emu.session.as_mut() {
                 if gs.render_menu(ui, &mut emu.render) {
                     emu.render_dirty = true;
+                }
+                if gs.wii_u() {
+                    emu.settings_dirty |= wiiu_screen_menu(ui, cfg, gs);
+                    if ui.button("Open SD card folder").clicked() {
+                        if let Err(e) = gcn::open_sd_card() {
+                            emu.notice = Some(format!("Could not open the SD card folder: {e}"));
+                        }
+                        ui.close();
+                    }
                 }
             }
             if let Some(Session::Psp(ps)) = emu.session.as_ref() {
@@ -4568,6 +4674,10 @@ pub fn view(
             PanelRows { n64: n64_rows, dc: dc_rows, sat: sat_rows, psp: matches!(emu.session, Some(Session::Psp(_))), gcn: matches!(emu.session, Some(Session::Gcn(_))),
                 ps2: matches!(emu.session, Some(Session::Ps2(_))),
                 psx: matches!(&emu.session, Some(Session::Psx(p)) if !p.namco),
+                textures: match &emu.session {
+                    Some(Session::Psx(p)) if !p.namco => Some(p.textures.as_ref()),
+                    _ => None,
+                },
                 hardware_scaling: match &emu.session {
                     Some(Session::Psx(_)) => emu.cap_shader.is_some(),
                     Some(Session::Ps2(ps)) => ps.gpu_active(),
@@ -6790,6 +6900,9 @@ fn draw_session(
         .want_cpu
         .store(pillar_active || emu.gpu_cap.is_none(), Ordering::Relaxed);
 
+    // The PSX worker can change display depth during this UI pass. Use
+    // one source for acquisition, dimensions, comparison and presentation.
+    let psx_hw = session.psx().filter(|s| s.hw_active());
     // Pull the newest captured frame — on the zero-copy path only the
     // ring seq matters (stats + shader FrameCount); on the CPU mirror
     // path the slot's pixels are swapped in and uploaded. Skipped
@@ -6802,7 +6915,7 @@ fn draw_session(
         // stream instead of CPU pixels while `hw_render` is engaged;
         // the latest merged batch moves to the view and the
         // `psx_gpu` renderer replays it into its scaled target.
-        if let Some(px) = session.psx().filter(|s| s.hw_active()) {
+        if let Some(px) = psx_hw {
             if let Some(f) = px.take_hw_frame() {
                 new_seq = Some(f.seq);
                 emu.psx_frame = Some(Arc::new(f));
@@ -6952,7 +7065,7 @@ fn draw_session(
     // On the host-GPU path the "frame" is the display crop of the
     // core's scaled render target — report its native dims so the
     // dest/fit math sees the same shape the CPU path published.
-    let frame_dims = if session.psx().is_some_and(|s| s.hw_active()) {
+    let frame_dims = if psx_hw.is_some() {
         emu.psx_frame.as_ref().map(|f| {
             (
                 (f.crop.2.saturating_sub(f.crop.0)).max(1) as usize,
@@ -7047,7 +7160,12 @@ fn draw_session(
         // inside the paint callback. The CPU mirror/shader paths
         // below handle external captures and the PSX's own
         // 24bpp/native-scale frames.
-        if let Some(px) = session.psx().filter(|s| s.hw_active()) {
+        let compare_textures = psx_hw.is_some_and(|px| !px.namco
+            && emu.render.psx_hd_textures && emu.psx_frame.is_some()
+            && px.textures.comparing.load(std::sync::atomic::Ordering::Relaxed));
+        let texture_cut = emu.comparison.textures(compare_textures);
+        if texture_cut.is_none() { emu.psx_original = None; }
+        if let Some(px) = psx_hw {
             let cb = emu.psx_frame.clone().and_then(|frame| {
                 let cs = emu.cap_shader.as_mut()?;
                 let (dev, queue, fmt) = cs.wgpu_parts();
@@ -7061,11 +7179,24 @@ fn draw_session(
                     renderer.scale() != want || renderer.rows != rows
                 });
                 if stale {
-                    emu.psx_hw = Some(Arc::new(Mutex::new(psx_gpu::HwRenderer::with_rows(
-                        dev, queue, want, fmt, rows,
-                    ))));
+                    emu.psx_original = None;
+                    let mut next = psx_gpu::HwRenderer::with_rows(dev, queue, want, fmt, rows);
+                    if let Some(old) = &emu.psx_hw {
+                        next.reuse_pack(&mut old.lock().unwrap_or_else(|p| p.into_inner()));
+                    }
+                    emu.psx_hw = Some(Arc::new(Mutex::new(next)));
                 }
+                let original = texture_cut.map(|cut| {
+                    let r = emu.psx_original.get_or_insert_with(|| Arc::new(Mutex::new(
+                        psx_gpu::HwRenderer::with_rows(dev, queue, want, fmt, rows)
+                    )));
+                    (r.clone(), cut)
+                });
                 emu.psx_hw.clone().and_then(|r| {
+                    if !px.namco {
+                        r.lock().unwrap_or_else(|p| p.into_inner())
+                            .configure_textures(&px.textures, emu.render.psx_hd_textures, emu.render.psx_character_models);
+                    }
                     // A selected overlay shader samples a texture
                     // holding ONLY the display crop (opaque, filled
                     // in prepare) over uv 0..1 — the shaders'
@@ -7073,7 +7204,7 @@ fn draw_session(
                     // not a window into VRAM that moves with every
                     // buffer flip (see `HwRenderer::display_view`).
                     // Sizes stay native so tap math steps native px.
-                    let shader_cb = if presentation_shader.is_empty() {
+                    let shader_cb = if texture_cut.is_some() || presentation_shader.is_empty() {
                         None
                     } else {
                         let (x0, y0, x1, y1) = frame.crop;
@@ -7104,7 +7235,7 @@ fn draw_session(
                     if let Some(cb) = &mut shader_cb {
                         emu.comparison.bind(cs, cb, &emu.render.shader);
                     }
-                    psx_gpu::PsxGpuCallback::new(
+                    let cb = psx_gpu::PsxGpuCallback::new(
                         r,
                         frame,
                         px.tex_filter(),
@@ -7112,7 +7243,10 @@ fn draw_session(
                         true,
                         (adjust.0, adjust.1, adjust.2, alpha),
                         shader_cb,
-                    )
+                    )?;
+                    Some(if let Some((original, cut)) = original {
+                        cb.with_original(original, cut)
+                    } else { cb })
                 })
             });
             match cb {
@@ -8323,9 +8457,22 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
             let dc_bios = ehandler == ARUANGEN_HANDLER && key == DC_SECTION;
             // And the Saturn: its boot ROM is optional too.
             let sat_bios = ehandler == ARUANGEN_HANDLER && key == SATURN_SECTION;
-            if ehandler == ARUANGCX_HANDLER && key == WII_SECTION {
-                // Wii common key for retail discs: typed as hex or a key
-                // file path (Load key file below). Masked unless it is a path.
+            if ehandler == ARUANGCX_HANDLER && (key == WII_SECTION || key == WIIU_SECTION) {
+                // Keys for retail discs: typed as hex or a key file path
+                // (Load key file below). Masked unless it is a path.
+                let wii_u = key == WIIU_SECTION;
+                let setting = if wii_u { &mut cfg.wiiu_keys } else { &mut cfg.wii_key };
+                let (hint, help) = if wii_u {
+                    (
+                        "Path of keys.txt for .wud and .wux discs",
+                        "Needed for encrypted Wii U disc images. Pick your keys.txt with Load key file: one key per line, text after # is ignored. Extracted games (code, content and meta folders) need no keys. The path stays in the AES settings and the keys are only handed to AruanGCX when a game starts.",
+                    )
+                } else {
+                    (
+                        "Wii common key (32 hex digits) or key file path",
+                        "Needed for retail Wii discs. Type the common key of your own console or pick a key file with Load key file. It stays in the AES settings and is only handed to AruanGCX when a game starts.",
+                    )
+                };
                 let status_w = 170.0 * s;
                 let field = Rect::from_min_max(ebox.min, Pos2::new(ebox.max.x - status_w, ebox.max.y));
                 painter.rect_stroke(
@@ -8339,28 +8486,31 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
                     Pos2::new(field.min.x + 8.0 * s, field.center().y - line_h * 0.5),
                     Pos2::new(field.max.x - 8.0 * s, field.center().y + line_h * 0.5),
                 );
-                let masked = !cfg.wii_key.is_empty() && !cfg.wii_key.contains(['\\', '/', ':']);
+                let masked = !setting.is_empty() && !setting.contains(['\\', '/', ':']);
                 let mut kui = cui.new_child(UiBuilder::new().max_rect(text_rect).layout(Layout::left_to_right(Align::Center)));
                 kui.set_opacity(t);
-                let edit = egui::TextEdit::singleline(&mut cfg.wii_key)
+                let edit = egui::TextEdit::singleline(setting)
                     .desired_width(text_rect.width())
                     .font(font14.clone())
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::ZERO)
                     .password(masked)
-                    .hint_text(RichText::new("Wii common key (32 hex digits) or key file path").font(font14.clone()));
+                    .hint_text(RichText::new(hint).font(font14.clone()));
                 if kui
                     .add(edit)
-                    .on_hover_text("Needed for retail Wii discs. Type the common key of your own console or pick a key file with Load key file. It stays in the AES settings and is only handed to AruanGCX when a game starts.")
+                    .on_hover_text(help)
                     .changed()
                 {
                     emu.settings_dirty = true;
                 }
-                if emu.wii_key_status.as_ref().is_none_or(|(text, _)| *text != cfg.wii_key) {
-                    emu.wii_key_status = Some((cfg.wii_key.clone(), gcn::wii_key_count(&cfg.wii_key)));
+                let known = &mut emu.wii_key_status[usize::from(wii_u)];
+                if known.as_ref().is_none_or(|(text, _)| text != setting) {
+                    let count = if wii_u { gcn::wiiu_key_count(setting) } else { gcn::wii_key_count(setting) };
+                    *known = Some((setting.clone(), count));
                 }
-                let found = emu.wii_key_status.as_ref().map_or(0, |(_, n)| *n);
-                let (status, color) = match (cfg.wii_key.trim().is_empty(), found) {
+                let found = known.as_ref().map_or(0, |(_, n)| *n);
+                let (status, color) = match (setting.trim().is_empty(), found) {
+                    (true, _) if wii_u => ("No keys: folders only", Color32::LIGHT_GRAY),
                     (true, _) => ("No key: homebrew only", Color32::LIGHT_GRAY),
                     (false, 0) => ("No valid key found", Color32::from_rgb(0xE0, 0x90, 0x60)),
                     (false, 1) => ("Key ready", Color32::from_rgb(0x8C, 0xD0, 0x8C)),
@@ -8373,7 +8523,7 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
                     font14.clone(),
                     color.gamma_multiply(t),
                 );
-            } else if ehandler == ARUANGCX_HANDLER {
+            } else if ehandler == ARUANGCX_HANDLER && key == GCN_SECTION {
                 let mut bui = cui.new_child(UiBuilder::new().max_rect(ebox).layout(Layout::left_to_right(Align::Center)));
                 bui.set_opacity(t);
                 use crate::settings::GcnIpl;
@@ -8654,8 +8804,10 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
                 }
                 bx -= 12.0 * s;
             }
-            if ehandler == ARUANGCX_HANDLER && key == WII_SECTION {
-                if !cfg.wii_key.trim().is_empty() {
+            if ehandler == ARUANGCX_HANDLER && (key == WII_SECTION || key == WIIU_SECTION) {
+                let wii_u = key == WIIU_SECTION;
+                let setting = if wii_u { &mut cfg.wiiu_keys } else { &mut cfg.wii_key };
+                if !setting.trim().is_empty() {
                     let w = measure(&painter, "Clear");
                     bx -= w;
                     let (clr, _) = crate::flat_button(
@@ -8669,7 +8821,7 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
                         t,
                     );
                     if clr {
-                        cfg.wii_key.clear();
+                        setting.clear();
                         emu.settings_dirty = true;
                     }
                     bx -= 12.0 * s;
@@ -8688,15 +8840,73 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
                 );
                 if load
                     && let Some(file) = rfd::FileDialog::new()
-                        .set_title("Wii common key file")
+                        .set_title(if wii_u { "Wii U keys.txt" } else { "Wii common key file" })
                         .add_filter("Key files", &["txt", "bin", "key"])
                         .add_filter("All files", &["*"])
                         .pick_file()
                 {
-                    cfg.wii_key = file.to_string_lossy().into_owned();
+                    *setting = file.to_string_lossy().into_owned();
                     emu.settings_dirty = true;
                 }
                 bx -= 12.0 * s;
+                if wii_u {
+                    // Optional Mii data of the owner's console.
+                    let setting = &mut cfg.wiiu_mii_dir;
+                    let chosen = !setting.trim().is_empty();
+                    if emu.mii_status.as_ref().is_none_or(|(text, _)| text != setting) {
+                        emu.mii_status = Some((setting.clone(), gcn::mii_file_count(setting)));
+                    }
+                    let found = emu.mii_status.as_ref().map_or(0, |(_, n)| *n);
+                    let (status, color) = match (chosen, found) {
+                        (false, _) => ("Miis: built-in".to_owned(), Color32::LIGHT_GRAY),
+                        (true, 0) => ("Miis: no usable files".to_owned(), Color32::from_rgb(0xE0, 0x90, 0x60)),
+                        (true, n) => (format!("Miis: {n} of 4 files"), Color32::from_rgb(0x8C, 0xD0, 0x8C)),
+                    };
+                    let place = Pos2::new(inner.min.x + m, eby + 15.0 * s);
+                    let text = painter.text(place, Align2::LEFT_CENTER, status, font14.clone(), color.gamma_multiply(t));
+                    let help = "Games run without Mii data, but Miis have no heads. To see them, pick a folder with the FFLRes files of your own Wii U (FFLResHigh.dat, FFLResMiddle.dat and the two LG files). AES reads the folder and never copies it.";
+                    let hover = if chosen { format!("{setting}\n\n{help}") } else { help.to_owned() };
+                    cui.interact(text, cui.scope_id().with("wiiu-mii"), egui::Sense::hover()).on_hover_text(hover);
+                    if chosen {
+                        bx -= measure(&painter, "Clear Miis");
+                        let (clear, _) = crate::flat_button(
+                            &mut cui,
+                            Pos2::new(bx, eby),
+                            "Clear Miis",
+                            s,
+                            true,
+                            Color32::from_rgb(0x3A, 0x20, 0x20),
+                            Color32::WHITE,
+                            t,
+                        );
+                        if clear {
+                            setting.clear();
+                            emu.settings_dirty = true;
+                        }
+                        bx -= 12.0 * s;
+                    }
+                    bx -= measure(&painter, "Mii folder");
+                    let (pick, _) = crate::flat_button(
+                        &mut cui,
+                        Pos2::new(bx, eby),
+                        "Mii folder",
+                        s,
+                        true,
+                        Color32::from_rgb(0x22, 0x22, 0x22),
+                        Color32::WHITE,
+                        t,
+                    );
+                    if pick
+                        && let Some(dir) = rfd::FileDialog::new()
+                            .set_title("Folder with the Wii U Mii data (FFLRes files)")
+                            .pick_folder()
+                    {
+                        *setting = dir.to_string_lossy().into_owned();
+                        emu.settings_dirty = true;
+                        emu.mii_status = None;
+                    }
+                    bx -= 12.0 * s;
+                }
             }
             let gc_storage = ehandler == ARUANGCX_HANDLER && key == GCN_SECTION;
             if firmware || mars_bios || dc_bios || sat_bios || gc_storage {
@@ -9156,7 +9366,7 @@ fn capture_combo(ui: &mut egui::Ui, ps: f32, id: &str, current: &str,
 
 /// The section-only rows of the Rendering panel.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct PanelRows {
+pub(crate) struct PanelRows<'a> {
     /// N64: port 1's accessory and the rumble.
     pub n64: bool,
     /// Dreamcast: the internal resolution.
@@ -9167,6 +9377,7 @@ pub(crate) struct PanelRows {
     pub gcn: bool,
     pub ps2: bool,
     pub psx: bool,
+    pub textures: Option<&'a psx_textures::Game>,
     pub hardware_scaling: bool,
     pub active_scale: u32,
     pub paused: bool,
@@ -10045,6 +10256,9 @@ mod tests {
     #[test]
     fn dos_section_replaces_cps_and_every_section_has_art() {
         assert!(!CONSOLES.iter().any(|c| c.0 == "FBN"));
+        for &(key, _, _) in CONSOLES {
+            assert!(aruangi::platform(key).is_some(), "unmapped AES section {key}");
+        }
         assert!(CONSOLES.contains(&(DOS_SECTION, "DOS", "DOS")));
         assert_eq!(fallback_handler(DOS_SECTION), Some(DOS_HANDLER));
         assert!(is_builtin_handler(DOS_HANDLER));
@@ -10294,6 +10508,20 @@ mod tests {
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANPSP_HANDLER));
         cfg.default_handlers.insert(PSP_SECTION.into(), RETROARCH_HANDLER.into());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(RETROARCH_HANDLER));
+    }
+
+    #[test]
+    fn wiiu_handler_is_opt_in_and_does_not_fall_back_on_error() {
+        let mut cfg = settings::Emulation::default();
+        let mut emu = EmuView::new();
+        emu.loaded_key = Some(WIIU_SECTION.into());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(CEMU_HANDLER));
+        let (handler, _) = embedded_handler(WIIU_SECTION).unwrap();
+        assert_eq!(handler, ARUANGCX_HANDLER);
+        cfg.default_handlers.insert(WIIU_SECTION.into(), handler.into());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGCX_HANDLER));
+        assert_eq!(emu.setup_exe(&cfg), None);
+        assert_eq!(external_fallback(Some(WIIU_SECTION)), None);
     }
 
     #[test]
@@ -10873,6 +11101,7 @@ mod tests {
         emu.frame_buf = vec![0xFF; 16];
         emu.frame_seq = 42;
         emu.psx_frame = Some(Arc::new(psx_gpu::HwFrame {
+            poses: Vec::new(),
             scale: 2,
             ops: Vec::new(),
             vram: Arc::new(vec![0; 1024 * 512]),

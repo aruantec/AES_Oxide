@@ -1,0 +1,37 @@
+name: Fetch pinned AES dependencies
+description: Fetch AruanGI with read access scoped to the dependency download.
+inputs:
+  gi-token:
+    description: Read-only contents access to aruantec/AES_GI
+    required: true
+runs:
+  using: composite
+  steps:
+    # Forks can read shared caches. Keep private Git sources and build outputs out.
+    - uses: actions/cache@v5
+      with:
+        path: ~/.cargo/registry
+        key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-registry-${{ runner.os }}-
+
+    - name: Fetch locked dependencies
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.gi-token }}
+        GIT_TERMINAL_PROMPT: '0'
+        GIT_CONFIG_GLOBAL: ${{ runner.temp }}/aes-fetch.gitconfig
+        CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      run: |
+        if [[ -z "$GH_TOKEN" ]]; then
+          echo "::error::Set the AES_GI_READ_TOKEN Actions secret with Contents read access to aruantec/AES_GI."
+          exit 1
+        fi
+        # Clear inherited credential helpers for this URL only. GitHub CLI
+        # reads GH_TOKEN from this step's environment. No token goes on disk.
+        cat > "$GIT_CONFIG_GLOBAL" <<'EOF'
+        [credential "https://github.com/aruantec/AES_GI"]
+            helper =
+            helper = !gh auth git-credential
+        EOF
+        host="$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
+        cargo fetch --locked --target "$host"

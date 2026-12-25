@@ -17,9 +17,10 @@ by the Rust compiler. The original preview movie is not a runtime asset.
   48 kHz stereo signed 16-bit little-endian audio.
   The output callback supplies the animation clock. Without audio the
   show uses the monotonic clock.
-- `aruan.png` is the transparent portrait above the creator credit.
+- `aruan.png` is the round portrait above the creator credit, transparent
+  outside its glowing ring.
   `group.png` has nine 170-pixel rows for the heading, ByteDrag0n,
-  WhyIsSandwich, Outerbeast, Jakob, Geominorai, KrossX, My Kids and
+  WhyIsSandwich, Outerbeast, Jakob, Geominorai, KrossX, Layla Lee and
   the closing line. Keep the shader row count in sync with this atlas.
 - Other PNGs are static signs and lettering. The RGB channels of
   `stitle.png` isolate the three initials. Its alpha carries the

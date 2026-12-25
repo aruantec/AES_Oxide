@@ -12,6 +12,7 @@ mod emoji;
 mod emulation;
 mod equalizer;
 mod exe_icon;
+mod gpu_recovery;
 mod home_dock;
 mod icons;
 mod input_gate;
@@ -272,10 +273,16 @@ fn main() -> eframe::Result<()> {
     // `AES-Oxide.new` — wait for the parent to release the installed
     // binary, swap ourselves in, relaunch, exit. Never reaches egui.
     let mut args = std::env::args();
-    if args.nth(1).as_deref() == Some("--apply-update") {
+    let mode = args.nth(1);
+    if mode.as_deref() == Some("--apply-update") {
         if let Some(target) = args.next() {
             updater::apply_update_helper(std::path::Path::new(&target));
         }
+    }
+    let recovering = mode.as_deref() == Some(gpu_recovery::RESTART_ARG);
+    if recovering {
+        // Let the old process release its audio, graphics and file handles.
+        std::thread::sleep(std::time::Duration::from_secs(1));
     }
     let _ = BOOT_T0.set(std::time::Instant::now());
     updater::startup_cleanup();
@@ -309,34 +316,8 @@ fn main() -> eframe::Result<()> {
     if let Some(dir) = settings::data_root() {
         let _ = std::fs::write(dir.join("boot.log"), "");
     }
-    boot_mark("main enter");
-    // Crash forensics — a panic anywhere (UI thread, capture worker,
-    // FFI-adjacent paths) dumps its message + backtrace to
-    // <data_root>/crash.log before the process dies. Keeps silent
-    // kills diagnosable.
-    std::panic::set_hook(Box::new(|info| {
-        let mut msg = format!(
-            "[{}] panic: {}\n",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-            info
-        );
-        msg.push_str(&format!("{}\n", std::backtrace::Backtrace::capture()));
-        if let Some(dir) = settings::data_root() {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("crash.log"))
-                .map(|mut f| {
-                    use std::io::Write;
-                    let _ = f.write_all(msg.as_bytes());
-                });
-        }
-        eprintln!("{msg}");
-    }));
+    gpu_recovery::install(settings::data_root(), recovering);
+    boot_mark(if recovering { "main enter after GPU recovery" } else { "main enter" });
     let settings = settings::load();
     boot_mark("settings loaded");
     // DX12 only — the zero-copy WGC interop imports D3D11 shared
@@ -408,6 +389,7 @@ fn main() -> eframe::Result<()> {
             boot_mark("creation ctx (window+wgpu device ready)");
             if let Some(rs) = &cc.wgpu_render_state {
                 let i = rs.adapter.get_info();
+                gpu_recovery::watch(&rs.device, &i);
                 // The window owns this queue. wgpu waits for an empty queue
                 // inside Surface::configure, so a concurrent submission from
                 // a core can turn a resize into a fatal GpuWaitTimeout.
@@ -426,6 +408,10 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(AesRustApp::new(cc, settings)))
         }),
     );
+    gpu_recovery::shutdown();
+    if let Err(err) = &result {
+        gpu_recovery::native_error(err);
+    }
     boot_mark("exit: native teardown complete");
     result
 }
@@ -982,6 +968,7 @@ struct AesRustApp {
     /// Lacrima's PlayerInfo widget — title/artist/album + the
     /// "position / duration" line, docked above the main menu.
     player_info: widgets::PlayerInfoWidget,
+    shader_widget: widgets::ShaderWidget,
     /// The playing track's cover as an egui texture — the vinyl label
     /// and the mini slot's art. DISPLAYED art only: a fresh track's
     /// cover stages in `palette_pending` and lands here at the same
@@ -2163,6 +2150,7 @@ impl AesRustApp {
             restore_album: settings.library.last_album.clone(),
             shadertoy: cc.wgpu_render_state.as_ref().map(|rs| {
                 let mut toy = shadertoy::Shadertoy::new(rs);
+                toy.designs = settings.effects.shader_designs;
                 toy.select(&settings.effects.shadertoy);
                 toy
             }),
@@ -2189,42 +2177,9 @@ impl AesRustApp {
                         )
                     })
             }),
-            // Same split restore for the turntable. A negative or
-            // out-of-range Player.Left means "unplaced"/legacy ->
-            // Lacrima's default layout.
-            player_widget: widgets::PlayerWidget::new({
-                let p = &settings.player;
-                (p.left >= 0.0
-                    && p.top >= -0.5
-                    && p.left <= 1.5
-                    && p.top <= 1.5
-                    && p.width > 4.0
-                    && p.height > 4.0)
-                    .then(|| {
-                        (
-                            Vec2::new(p.left, p.top),
-                            Vec2::new(p.width, p.height),
-                            p.visible,
-                        )
-                    })
-            }),
-            // The PlayerInfo strip restores the same way.
-            player_info: widgets::PlayerInfoWidget::new({
-                let p = &settings.player_info;
-                (p.left >= 0.0
-                    && p.top >= -0.5
-                    && p.left <= 1.5
-                    && p.top <= 1.5
-                    && p.width > 4.0
-                    && p.height > 4.0)
-                    .then(|| {
-                        (
-                            Vec2::new(p.left, p.top),
-                            Vec2::new(p.width, p.height),
-                            p.visible,
-                        )
-                    })
-            }),
+            player_widget: widgets::PlayerWidget::from_settings(&settings.player),
+            player_info: widgets::PlayerInfoWidget::from_settings(&settings.player_info),
+            shader_widget: widgets::ShaderWidget::new(&settings.effects),
             playing_cover: None,
             widget_edit: false,
             album_rx: if settings.library.music_roots.is_empty() {
@@ -2859,6 +2814,7 @@ impl eframe::App for AesRustApp {
     /// auto-advance, stream resolves and queued plays can run that
     /// still works while hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        gpu_recovery::frame(self);
         // Media keys / flyout / taskbar buttons — applied here so they
         // work while minimized (eframe skips ui() then).
         for cmd in self.media.take_commands() {
@@ -2907,6 +2863,7 @@ impl eframe::App for AesRustApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        gpu_recovery::notice(ui.ctx());
         let _ = frame; // only the unix miniwin path below uses it
         icons::set_custom_cursor(ui.ctx(), self.settings.ui.custom_cursor);
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -2963,6 +2920,7 @@ impl eframe::App for AesRustApp {
     }
 
     fn on_exit(&mut self) {
+        gpu_recovery::shutdown();
         boot_mark("exit: stopping workers");
         self.emu.begin_shutdown();
         self.decomp.stop_session();
@@ -3191,6 +3149,10 @@ impl AesRustApp {
         let about_opaque = about_alpha >= 1.;
         let home_shader = !about_opaque && alpha_main > 0.001 && self.settings.effects.show_shadertoy;
         if let Some(toy) = &mut self.shadertoy {
+            toy.designs = self.settings.effects.shader_designs;
+            if toy.current() != self.settings.effects.shadertoy {
+                toy.select(&self.settings.effects.shadertoy);
+            }
             if home_shader {
                 ui.painter().add(egui_wgpu::Callback::new_paint_callback(
                     frame_rect,
@@ -3412,6 +3374,7 @@ impl AesRustApp {
             clock,
             player_widget,
             player_info,
+            shader_widget,
             playing_cover,
             widget_edit,
             settings,
@@ -3722,9 +3685,6 @@ impl AesRustApp {
                 .filter(|p| p.state() == audio::PlayerState::Playing && !p.buffering())
                 .map(|p| p.output_rate());
             toy.update_spectrum(spectrum.shader_bins(), playing_rate, dt);
-            if toy.current() != settings.effects.shadertoy {
-                toy.select(&settings.effects.shadertoy);
-            }
             let ctx = ui.ctx();
             let ppp = ctx.pixels_per_point();
             let h_px = frame_rect.height() * ppp;
@@ -3887,13 +3847,24 @@ impl AesRustApp {
         } else {
             None
         };
-        let track_color = active_cover_color(settings.effects.song_tint, player.as_ref().map(|p| p.state()),
-            playing_cover.as_ref().map(|cover| cover.accent));
-        // Keep the decoded palette cached so re-enabling tint works mid-song.
-        let song_palette = spectrum_colors.as_deref().filter(|_| settings.effects.song_tint);
-        let oxide_accent = track_color.map(waveform_bar::readable_accent);
+        // Override only the displayed colors. The current cover palette keeps
+        // updating in the background so leaving Crimson restores it immediately.
+        let crimson = shadertoy::scenes::active(&settings.effects) == Some(1);
+        waveform_bar.set_design_palette(shadertoy::scenes::waveform(&settings.effects), dt);
+        let track_color = if crimson {
+            Some(shadertoy::scenes::RED)
+        } else {
+            active_cover_color(settings.effects.song_tint, player.as_ref().map(|p| p.state()),
+                playing_cover.as_ref().map(|cover| cover.accent))
+        };
+        let song_palette = if crimson {
+            Some(shadertoy::scenes::RED_PALETTE.as_slice())
+        } else {
+            spectrum_colors.as_deref().filter(|_| settings.effects.song_tint)
+        };
+        let oxide_accent = if crimson { track_color } else { track_color.map(waveform_bar::readable_accent) };
         // Refresh before painting any view, even when playback stops outside Audio.
-        set_song_tint(ui.ctx(), if settings.window.mini { None } else { oxide_accent });
+        set_song_tint(ui.ctx(), if settings.window.mini && !crimson { None } else { oxide_accent });
         if let Some(color) = song_tint(ui.ctx()) {
             let visuals = ui.visuals_mut();
             visuals.selection.bg_fill = Color32::from_gray(24).lerp_to_gamma(color, 0.35);
@@ -3950,6 +3921,8 @@ impl AesRustApp {
                                 &mut player_widget.frame,
                                 &mut player_info.frame,
                                 widget_edit,
+                                &mut settings.effects,
+                                preview_dirty,
                                 &mut settings.widget_canvas,
                                 content,
                                 frame_rect,
@@ -4295,7 +4268,7 @@ impl AesRustApp {
                         let info_track = playing_track
                             .as_deref()
                             .map(|tp| carousel.display_for(tp));
-                        let (iout, step, seek, toggle) = player_info.ui(
+                        let (iout, control, seek) = player_info.ui(
                             ui,
                             widget_area,
                             frame_rect,
@@ -4313,19 +4286,33 @@ impl AesRustApp {
                                 .as_ref()
                                 .map(|p| p.duration().as_secs_f64())
                                 .unwrap_or(0.0),
-                            playing, &waveform.levels, tint, view_interactive, waveform_bar,
+                            playing, transport.repeat, &waveform.levels, tint, view_interactive, waveform_bar,
                         );
-                        if let Some(cur) = playing_track.as_deref() {
-                            let wrap = transport.repeat == transport::RepeatMode::All;
-                            match step {
-                                transport::Step::Prev if player.as_ref().is_some_and(|p| p.position().as_secs_f64() > 3.) => pout.seek = Some(0.),
-                                transport::Step::Prev => play_path = carousel.step_path(cur, -1, wrap),
-                                transport::Step::Next => play_path = carousel.step_path(cur, 1, wrap),
-                                transport::Step::None => {}
-                            }
-                        }
                         pout.seek = seek.or(pout.seek);
-                        pout.toggle_play |= toggle;
+                        use widgets::MediaControl;
+                        match control {
+                            Some(MediaControl::Stop) => {
+                                // Discard any delayed stream handoff so it cannot
+                                // restart playback after Stop.
+                                *resolve_rx = None;
+                                pending_play.clear();
+                                if let Some(p) = player.as_ref() { p.stop(); }
+                            }
+                            Some(MediaControl::Repeat) => transport.repeat.cycle(),
+                            Some(MediaControl::PlayPause) => pout.toggle_play = true,
+                            Some(direction @ (MediaControl::Previous | MediaControl::Next)) => {
+                                if let Some(cur) = playing_track.as_deref() {
+                                    let prev = direction == MediaControl::Previous;
+                                    if prev && player.as_ref().is_some_and(|p| p.position().as_secs_f64() > 3.) {
+                                        pout.seek = Some(0.);
+                                    } else {
+                                        let wrap = transport.repeat == transport::RepeatMode::All;
+                                        play_path = carousel.step_path(cur, if prev { -1 } else { 1 }, wrap);
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
                         // The ring is a circular seek bar; the arm click
                         // toggles play/pause (SetPositionCommand /
                         // TogglePlayCommand).
@@ -4353,7 +4340,10 @@ impl AesRustApp {
                             // A layout edited at full size defines its own reference window.
                             settings.widget_canvas = (frame_rect.size() / s).into();
                         }
-                        for r in [cout.menu_resp, pout.menu_resp, iout.menu_resp]
+                        let sout = shader_widget.ui(ui, &mut settings.effects, widget_area, frame_rect,
+                            *widget_edit, widget_menu_active, elapsed, widget_scale.max(s * 0.8), oxide_accent);
+                        ended |= sout.ended;
+                        for r in [cout.menu_resp, pout.menu_resp, iout.menu_resp, sout.menu_resp]
                             .into_iter()
                             .flatten()
                             .filter(|_| widget_menu_active)
@@ -4365,6 +4355,8 @@ impl AesRustApp {
                                     &mut player_widget.frame,
                                     &mut player_info.frame,
                                     widget_edit,
+                                    &mut settings.effects,
+                                    preview_dirty,
                                     &mut settings.widget_canvas,
                                     content,
                                     frame_rect,
@@ -5979,7 +5971,7 @@ impl AesRustApp {
                 settings.player.visible = player_widget.visible;
                 // The PlayerInfo strip persists the same way.
                 let ioff = player_info.anchor_offset(frame_rect);
-                let isize = player_info.preferred_size();
+                let isize = player_info.saved_size();
                 idiffers = settings.player_info.left != ioff.x
                     || settings.player_info.top != ioff.y
                     || settings.player_info.width != isize.x
@@ -6466,6 +6458,8 @@ fn widget_menu(
     player: &mut widgets::WidgetFrame,
     player_info: &mut widgets::WidgetFrame,
     widget_edit: &mut bool,
+    effects: &mut settings::Effects,
+    dirty: &mut bool,
     canvas: &mut [f32; 2],
     content: Rect,
     frame: Rect,
@@ -6504,12 +6498,23 @@ fn widget_menu(
         player_info.visible = !player_info.visible;
         ui.close();
     }
+    if shadertoy::scenes::active(effects).is_some()
+        && ui.button(if effects.hide_shader_widget { "Show ShaderToy Controls" } else { "Hide ShaderToy Controls" }).clicked()
+    {
+        effects.hide_shader_widget = !effects.hide_shader_widget;
+        *dirty = true;
+        ui.close();
+    }
     ui.checkbox(widget_edit, "Widget Edit Mode");
     if ui.button("Reset Widget Layout").clicked() {
         *canvas = (frame.size() / s).into();
         clock.reset(content, frame, s);
         player.reset(content, frame, s);
         player_info.reset(content, frame, s);
+        effects.shader_widget_anchor = None;
+        effects.shader_widget_size = None;
+        effects.hide_shader_widget = false;
+        *dirty = true;
         ui.close();
     }
 }
@@ -7424,11 +7429,7 @@ fn music_view(
             .ctx()
             .input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::R))
     {
-        transport.repeat = match transport.repeat {
-            transport::RepeatMode::Off => transport::RepeatMode::All,
-            transport::RepeatMode::All => transport::RepeatMode::One,
-            transport::RepeatMode::One => transport::RepeatMode::Off,
-        };
+        transport.repeat.cycle();
     }
     // The EQ drawer under the (lifted) transport band — input unlocks
     // once the reveal finishes, like the album strip's gating.

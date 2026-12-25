@@ -80,6 +80,16 @@ pub enum RepeatMode {
     One,
 }
 
+impl RepeatMode {
+    pub(crate) fn cycle(&mut self) {
+        *self = match *self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        };
+    }
+}
+
 /// Prev/Next button intents — the caller resolves them against the
 /// loaded cover items (MusicViewModel's Previous/NextMedia commands).
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -383,11 +393,7 @@ impl Transport {
 
         let r = hit(repeat, "t-repeat", "Repeat: Off / All / One");
         if r.clicked() {
-            self.repeat = match self.repeat {
-                RepeatMode::Off => RepeatMode::All,
-                RepeatMode::All => RepeatMode::One,
-                RepeatMode::One => RepeatMode::Off,
-            };
+            self.repeat.cycle();
         }
         hover_cursor(ui, &r);
         let ic = scaled(repeat, self.press_scale(ui, &r));
@@ -646,11 +652,7 @@ impl Transport {
 
         let r = hit(repeat, "tm-repeat", "Repeat: Off / All / One");
         if r.clicked() {
-            self.repeat = match self.repeat {
-                RepeatMode::Off => RepeatMode::All,
-                RepeatMode::All => RepeatMode::One,
-                RepeatMode::One => RepeatMode::Off,
-            };
+            self.repeat.cycle();
         }
         hover_cursor(ui, &r);
         let ic = scaled(repeat, self.press_scale(ui, &r));
@@ -886,11 +888,7 @@ impl Transport {
 
         let r = hit(ui, repeat, "t-orepeat", "Repeat: Off / All / One");
         if r.clicked() {
-            self.repeat = match self.repeat {
-                RepeatMode::Off => RepeatMode::All,
-                RepeatMode::All => RepeatMode::One,
-                RepeatMode::One => RepeatMode::Off,
-            };
+            self.repeat.cycle();
         }
         hover_cursor(ui, &r);
         let ic = scaled(repeat, self.press_scale(ui, &r));
@@ -1318,6 +1316,12 @@ pub(crate) fn icon_play(painter: &egui::Painter, rect: Rect, playing: bool, alph
         46.0 * k,
         Stroke::new(7.0 * k, c),
     );
+    play_symbol(painter, rect, playing, alpha);
+}
+
+pub(crate) fn play_symbol(painter: &egui::Painter, rect: Rect, playing: bool, alpha: f32) {
+    let k = rect.height() / 100.0;
+    let c = WHITE.gamma_multiply(alpha);
     if playing {
         painter.rect_filled(
             cv_rect(rect, 100.0, 35.0, 30.0, 10.0, 40.0),
@@ -1392,13 +1396,17 @@ fn magnifier_icon(painter: &egui::Painter, center: Pos2, k: f32, c: Color32) {
     );
 }
 
-pub(crate) fn icon_repeat(
+fn icon_repeat(
     painter: &egui::Painter,
     rect: Rect,
     mode: RepeatMode,
     alpha: f32,
 ) {
     let c = (if mode == RepeatMode::Off { DIM } else { crate::song_tint(painter.ctx()).unwrap_or(LIT) }).gamma_multiply(alpha);
+    repeat_symbol(painter, rect, mode, c);
+}
+
+pub(crate) fn repeat_symbol(painter: &egui::Painter, rect: Rect, mode: RepeatMode, c: Color32) {
     let canvas = 120.0;
     let stroke = Stroke::new(11.0 * rect.height() / canvas, c);
     // Top arrow: (15,65)->(15,45) elbow->(105,30), head at (105,30).

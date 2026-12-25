@@ -67,6 +67,7 @@ serde_norway = "0.9.42"
 gilrs = "0.11"
 
 # Embedded cores. Cargo.lock pins the revisions used by both release jobs.
+aruangi = { git = "https://github.com/aruantec/AES_GI", branch = "main" }
 aruanpsx = { git = "https://github.com/aruantec/AES_PSX", branch = "main" }
 aruancpsx = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
 aruannex-snap = { git = "https://github.com/aruantec/AES_NEX", branch = "main" }
@@ -122,6 +123,9 @@ wayland-sys = { version = "0.31", features = ["client"] }
 # DX12 shader compiles are ~5x faster than the FXC fallback without
 # shipping a dxcompiler.dll alongside the binary.
 wgpu = { version = "30.0.1", features = ["static-dxc"] }
+# The Vulkan bindings of wgpu, to open a picture of the DX12 window in the
+# Vulkan device of a console core.
+ash = { version = "0.38", default-features = false, features = ["std"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

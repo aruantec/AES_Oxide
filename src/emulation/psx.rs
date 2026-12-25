@@ -1,7 +1,7 @@
-//! Embedded AruanPSX session — the PSX core runs in-process on a
+//! Embedded AruanPSX session â€” the PSX core runs in-process on a
 //! worker thread instead of an external emulator + WGC capture. It
 //! publishes frames into the same `wgc::FrameSlot` contract the
-//! capture path fills (CPU mirror only — there's no shared-texture
+//! capture path fills (CPU mirror only â€” there's no shared-texture
 //! ring), so the presentation layer treats it identically.
 //!
 //! Frames are paced to `Emulator::refresh_rate` by [`Pacer`] (shared by
@@ -24,14 +24,14 @@ use crate::emulation::psx_gpu::{self, HwFrame};
 use crate::emulation::{emu_dl, wgc, xenia};
 use crate::settings;
 
-/// The embedded handler's data dir — `<data>/Emulators/PSX/AruanPSX`,
+/// The embedded handler's data dir â€” `<data>/Emulators/PSX/AruanPSX`,
 /// the same `Emulators/<Section>/<Handler>` layout managed installs
 /// use (there's just nothing to download into it).
 pub fn handler_dir() -> Option<PathBuf> {
     settings::data_root().map(|d| d.join("Emulators").join("PSX").join("AruanPSX"))
 }
 
-/// `<handler>/bios` — where users drop a PSX BIOS dump.
+/// `<handler>/bios` â€” where users drop a PSX BIOS dump.
 pub fn bios_dir() -> Option<PathBuf> {
     handler_dir().map(|d| d.join("bios"))
 }
@@ -39,12 +39,12 @@ pub fn bios_dir() -> Option<PathBuf> {
 const BIOS_LEN: u64 = 512 * 1024;
 /// The SPU mixes at the PSX's native rate.
 const SRC_RATE: f64 = 44_100.0;
-/// Every PSX video mode (256–640 px wide, 240p/480i) scans out on a
-/// 4:3 CRT — the framebuffer's pixel aspect is never the display
+/// Every PSX video mode (256â€“640 px wide, 240p/480i) scans out on a
+/// 4:3 CRT â€” the framebuffer's pixel aspect is never the display
 /// aspect, which is why the crate's own frontends letterbox to 4:3.
 pub(crate) const PSX_DISPLAY_ASPECT: f32 = 4.0 / 3.0;
 
-/// Clamp an arbitrary scale request to what the core accepts — the
+/// Clamp an arbitrary scale request to what the core accepts â€” the
 /// 0 selects Auto, 1 selects native, unknown settings fall back to native.
 fn norm_scale(v: u32) -> u32 {
     match v {
@@ -117,7 +117,7 @@ pub const BUILTIN_BIOS: &str = "aes-psx";
 /// The BIOS a launch uses.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Bios {
-    /// AruanBX's own AES-PSX image — the default.
+    /// AruanBX's own AES-PSX image â€” the default.
     Builtin,
     /// A dump file the user picked.
     File(PathBuf),
@@ -142,7 +142,7 @@ pub fn resolve_bios(cfg: &settings::Emulation) -> Bios {
     }
 }
 
-/// What the BIOS selector offers: (label, setting value) — the built-in
+/// What the BIOS selector offers: (label, setting value) â€” the built-in
 /// AES-PSX first, then every dump found in the managed `AruanPSX/bios`
 /// folder and in installs a user may already have populated
 /// (DuckStation's `bios/`, RetroArch's `system/`), then a configured
@@ -181,13 +181,13 @@ struct Shared {
 pub(crate) type AudioQueue = Arc<Mutex<VecDeque<(i16, i16)>>>;
 
 /// Frame pacing for every embedded core. Emulation is kept on the wall
-/// clock — each frame is due one period (at the core's CURRENT refresh
+/// clock â€” each frame is due one period (at the core's CURRENT refresh
 /// rate, which an N64 changes with its video mode and alternates per
-/// interlaced field) after the previous one — so the game runs at full
+/// interlaced field) after the previous one â€” so the game runs at full
 /// speed and produces its audio on time. Presentation is decoupled from
 /// it: a frame ahead of schedule waits for its deadline; a frame behind
 /// (after a hitch) is emulated at once to catch up, but shown only if
-/// the previous shown frame is at least 3/4 of a period old — otherwise
+/// the previous shown frame is at least 3/4 of a period old â€” otherwise
 /// it is skipped. Catching up used to show every frame back-to-back
 /// (bursts far above the refresh rate); dropping the late frames
 /// instead lost their audio (stutter). More than `MAX_BEHIND` behind,
@@ -269,7 +269,7 @@ pub(crate) struct Pace {
     pub wait: Duration,
     /// Present it; false while catching up after a hitch.
     pub show: bool,
-    /// How far emulation is behind the wall clock (zero when on time) —
+    /// How far emulation is behind the wall clock (zero when on time) â€”
     /// what the audio backlog has to cover.
     pub lag: Duration,
 }
@@ -279,6 +279,7 @@ pub(crate) struct Pace {
 struct DrawOptions {
     pgxp: AtomicBool,
     smart_hd_text: AtomicBool,
+    character_models: AtomicBool,
 }
 
 impl DrawOptions {
@@ -291,23 +292,24 @@ impl DrawOptions {
 /// A running embedded AruanPSX core. Mirrors the `xenia::Session`
 /// surface the capture view drives; `gpu_state()` always reports no
 /// shared ring so the draw stays on the CPU-mirror path (the frames
-/// are already CPU-side — a GPU round-trip buys nothing).
+/// are already CPU-side â€” a GPU round-trip buys nothing).
 pub struct Session {
     pub(super) namco: bool,
     /// The launched game's path (title/status line, `.mcd` side).
     pub game: PathBuf,
+    pub(super) textures: Arc<super::psx_textures::Game>,
     status: Arc<Mutex<Shared>>,
     frames: Arc<Mutex<wgc::FrameSlot>>,
     gpu: Arc<wgc::GpuState>,
     render: Arc<wgc::RenderShared>,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
-    /// Pressed-button bitmask (active-high) — the worker inverts it
+    /// Pressed-button bitmask (active-high) â€” the worker inverts it
     /// into the pad protocol's active-low form every frame.
     pad: Arc<AtomicU32>,
-    /// Tab fast-forward — skips the pacing sleep + audio push.
+    /// Tab fast-forward â€” skips the pacing sleep + audio push.
     turbo: Arc<AtomicBool>,
-    /// Host-GPU frame mailbox — the op stream + VRAM snapshot the
+    /// Host-GPU frame mailbox â€” the op stream + VRAM snapshot the
     /// view's `psx_gpu` renderer replays. Ops merge while
     /// unconsumed; `kind` says which mailbox the latest frame went to.
     hw: Arc<Mutex<Option<HwFrame>>>,
@@ -315,14 +317,14 @@ pub struct Session {
     /// 1 = GPU ops in `hw`. Stored AFTER the mailbox write.
     kind: Arc<AtomicU8>,
     /// Desired internal scale (0 = Auto, 1 = native CPU path, 2/4/6/8 = the
-    /// host-GPU backend) — the worker applies changes between frames.
+    /// host-GPU backend) â€” the worker applies changes between frames.
     hw_scale: Arc<AtomicU32>,
-    /// Texture filter mode (0 nearest, 1 bilinear, 2 jinc2) —
+    /// Texture filter mode (0 nearest, 1 bilinear, 2 jinc2) â€”
     /// view-side only (the hw backend's prim shader reads it at
     /// replay time).
     tex_filter: Arc<AtomicU32>,
     /// 24-bit output on the hw backend (skip the framebuffer's
-    /// 5-bit quantization + dither) — view-side only.
+    /// 5-bit quantization + dither) â€” view-side only.
     true_color: Arc<AtomicBool>,
     draw: Arc<DrawOptions>,
     /// Pending save/load request for the worker (between frames).
@@ -331,7 +333,7 @@ pub struct Session {
     state_msg: Arc<Mutex<Option<String>>>,
     /// Slot used by the quick save/load keys (1..=9).
     quick_slot: std::sync::atomic::AtomicU8,
-    /// gilrs gamepad state — pumped by the play view; hot-plug
+    /// gilrs gamepad state â€” pumped by the play view; hot-plug
     /// events become the bottom-left note.
     pub gamepad: Gamepad,
     pub(super) panel: super::arcade_controls::Panel,
@@ -353,7 +355,7 @@ impl Session {
 
     pub(super) fn start_with_progress(bios: &Bios, game: &Path, progress: &super::disc_stream::Progress) -> Result<Self, String> {
         // AruanPSX loads .cue/.bin, CloneCD .img/.ccd and PS1
-        // EBOOT.PBP packages — chd/ecm are DuckStation territory; say so
+        // EBOOT.PBP packages â€” chd/ecm are DuckStation territory; say so
         // instead of dying on a cue parse of an unrelated binary.
         let ext = game
             .extension()
@@ -365,7 +367,6 @@ impl Session {
                 "AruanPSX cannot open .{ext}. Choose a CUE, BIN, IMG, CCD, PBP or a supported disc archive."
             ));
         }
-        let custom = matches!(bios, Bios::Builtin);
         let bios = bios.bytes()?;
         let (source, archive) = super::psx_archive::open(game, &ext, progress)?;
         let disc = Disc::load(&source).map_err(|e| format!("Disc load failed: {e}"))?;
@@ -375,7 +376,7 @@ impl Session {
             let _ = std::fs::create_dir_all(&d);
         }
 
-        Self::spawn(game, false, archive, custom.then_some(source), move || {
+        Self::spawn(game, false, archive, Some(source), move || {
             let mut emu = Emulator::new(bios);
             emu.insert_disc(disc);
             emu
@@ -405,7 +406,9 @@ impl Session {
         let draw = Arc::new(DrawOptions::default());
         let state_req: Arc<Mutex<Option<StateReq>>> = Arc::new(Mutex::new(None));
         let state_msg: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let textures = Arc::new(super::psx_textures::Game::new(game));
         let worker = {
+            let textures = textures.clone();
             let (status, frames, gpu, render, stop, paused, pad, turbo, hw, kind, hw_scale, draw, state_req_w, state_msg_w) = (
                 status.clone(),
                 frames.clone(),
@@ -429,7 +432,7 @@ impl Session {
                     let _disc_dir = archive;
                     run(
                         g, create(), custom_disc, status, frames, gpu, render, stop, paused, pad, turbo, hw,
-                        kind, hw_scale, draw, state_req_w, state_msg_w,
+                        kind, hw_scale, draw, textures, state_req_w, state_msg_w,
                     )
                 })
                 .map_err(|e| format!("PSX worker spawn failed: {e}"))?
@@ -437,6 +440,7 @@ impl Session {
         Ok(Self {
             namco,
             game: game.to_path_buf(),
+            textures,
             status,
             frames,
             gpu,
@@ -473,13 +477,13 @@ impl Session {
         &self.frames
     }
 
-    /// GPU shared-frame ring — always empty for the embedded core,
+    /// GPU shared-frame ring â€” always empty for the embedded core,
     /// which keeps the view on the CPU-mirror path.
     pub fn gpu_state(&self) -> &Arc<wgc::GpuState> {
         &self.gpu
     }
 
-    /// Live render adjustments — the worker folds them into the
+    /// Live render adjustments â€” the worker folds them into the
     /// RGB-pack pass like the WGC swizzle does.
     pub fn render(&self) -> &Arc<wgc::RenderShared> {
         &self.render
@@ -489,12 +493,12 @@ impl Session {
     /// loop unwinds (Drop joins the thread).
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        // A paused worker sleeps its loop out — this wakes nothing,
+        // A paused worker sleeps its loop out â€” this wakes nothing,
         // but a real pause shouldn't survive a stop request.
         self.paused.store(false, Ordering::Relaxed);
     }
 
-    /// Lacrima's ToggleEmulatorPause equivalent — the worker parks on
+    /// Lacrima's ToggleEmulatorPause equivalent â€” the worker parks on
     /// a short sleep instead of emulating. Always succeeds.
     pub fn set_paused(&self, on: bool) -> bool {
         self.paused.store(on, Ordering::Relaxed);
@@ -515,7 +519,7 @@ impl Session {
     }
 
     /// Requested internal scale (0 = Auto, 1 = native CPU, 2/4/6/8 = host GPU).
-    /// The worker applies it between emulated frames — live switching.
+    /// The worker applies it between emulated frames â€” live switching.
     pub fn set_hw_scale(&self, scale: u32) {
         self.hw_scale.store(norm_scale(scale), Ordering::Relaxed);
     }
@@ -558,7 +562,7 @@ impl Session {
         self.tex_filter.load(Ordering::Relaxed) as u8
     }
 
-    /// 24-bit output on the hw backend — unquantized color kills
+    /// 24-bit output on the hw backend â€” unquantized color kills
     /// the 5-bit banding on gradients (true-color rendering).
     pub fn set_true_color(&self, on: bool) {
         self.true_color.store(on, Ordering::Relaxed);
@@ -569,13 +573,14 @@ impl Session {
     }
 
     /// Sub-pixel vertex precision (PGXP-style wobble fix) on the hw
-    /// backend's prim stream. A worker-side toggle — no resync needed.
+    /// backend's prim stream. A worker-side toggle â€” no resync needed.
     pub fn set_pgxp(&self, on: bool) {
         self.draw.pgxp.store(on, Ordering::Relaxed);
     }
 
     /// The Namco boards share the PSX renderer but keep their original sprites.
     pub fn configure_picture(&self, opts: &settings::RenderOpts, gpu: bool) {
+        self.draw.character_models.store(!self.namco && opts.psx_character_models, Ordering::Relaxed);
         self.draw.smart_hd_text.store(!self.namco && opts.psx_smart_hd_text, Ordering::Relaxed);
         self.set_tex_filter(opts.tex_filter);
         self.set_true_color(opts.true_color);
@@ -584,31 +589,32 @@ impl Session {
     }
 
     /// True while the worker's last published frame is a GPU op
-    /// batch — the view presents it via `psx_gpu` instead of the
+    /// batch â€” the view presents it via `psx_gpu` instead of the
     /// CPU slot (24bpp FMVs and the 1x path stay on CPU pixels).
     pub fn hw_active(&self) -> bool {
         self.kind.load(Ordering::Acquire) == 1
     }
 
-    /// Consume the pending hw frame — merged ops move to the view;
+    /// Consume the pending hw frame â€” merged ops move to the view;
     /// `None` when nothing new arrived (keep drawing the last one).
     pub fn take_hw_frame(&self) -> Option<HwFrame> {
         self.hw.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
-    /// True once the worker is done — on stop or an emulation panic
+    /// True once the worker is done â€” on stop or an emulation panic
     /// (a dead worker is a dead session either way).
     pub fn finished(&mut self) -> bool {
         matches!(self.status(), xenia::Status::Exited | xenia::Status::Failed(_))
             || self.worker.as_ref().is_some_and(|w| w.is_finished())
     }
 
-    /// A session shell with no worker — tests that need the enum
+    /// A session shell with no worker â€” tests that need the enum
     /// variant (input gating, view state) without BIOS + disc.
     #[cfg(test)]
     pub(crate) fn dummy(game: PathBuf) -> Self {
         Self {
             namco: false,
+            textures: Arc::new(super::psx_textures::Game::new(&game)),
             game,
             status: Arc::new(Mutex::new(Shared {
                 status: xenia::Status::Capturing,
@@ -646,22 +652,22 @@ impl Drop for Session {
 }
 
 /// Connection note for one pump: any changed pad that is connected now
-/// wins ("CONNECTED — name"); otherwise a change or a vanished pad
+/// wins ("CONNECTED â€” name"); otherwise a change or a vanished pad
 /// (Bluetooth drop with no event) is a disconnect.
 fn pad_note(changed: &[(bool, String)], count: usize, last_count: usize) -> Option<String> {
     if let Some((_, name)) = changed.iter().rev().find(|(connected, _)| *connected) {
-        return Some(format!("GAMEPAD CONNECTED — {name}"));
+        return Some(format!("GAMEPAD CONNECTED â€” {name}"));
     }
     (!changed.is_empty() || count < last_count).then(|| "GAMEPAD DISCONNECTED".into())
 }
 
-/// gilrs gamepad state for the play view — events pump once per UI
+/// gilrs gamepad state for the play view â€” events pump once per UI
 /// frame; connect/disconnect events surface as a transient note the
 /// draw path shows bottom-left. Every connected pad merges into one
 /// bitmask so any pad drives the game (matching the keyboard merge).
 ///
 /// Button state: `gamepad.is_pressed` covers the standard mapping;
-/// pads gilrs can't map report `Button::Unknown` — for those, held
+/// pads gilrs can't map report `Button::Unknown` â€” for those, held
 /// raw codes are tracked and the common SDL ordinals supply
 /// Select(8)/Start(9), the same fallback `play_gpu` uses.
 pub struct Gamepad {
@@ -669,7 +675,7 @@ pub struct Gamepad {
     gilrs: Option<gilrs::Gilrs>,
     pressed: HashSet<(usize, u32)>,
     unknown: HashSet<(usize, u32)>,
-    /// Connected-pad count on the previous pump — a pad that vanishes
+    /// Connected-pad count on the previous pump â€” a pad that vanishes
     /// without a Disconnected event (Bluetooth drop) still notes.
     last_count: usize,
     rumble: Rumble,
@@ -724,7 +730,7 @@ impl Gamepad {
     }
 
     /// Vibrate the pads at `strength` (0..1; 0 = stop). Call every UI
-    /// frame while it should go on — it stops `RUMBLE_HOLD_MS` after the
+    /// frame while it should go on â€” it stops `RUMBLE_HOLD_MS` after the
     /// last call by itself.
     pub fn set_rumble(&mut self, strength: f32) {
         let strength = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
@@ -794,7 +800,7 @@ impl Gamepad {
     }
 
     /// Stop, and when the pads were vibrating give the force-feedback
-    /// thread time to apply it (it ticks every 50 ms) — for the app's
+    /// thread time to apply it (it ticks every 50 ms) â€” for the app's
     /// exit, which would otherwise end that thread first.
     pub fn stop_rumble_and_wait(&mut self) {
         if self.rumbling() {
@@ -808,7 +814,7 @@ impl Gamepad {
         self.rumble.effect.is_some()
     }
 
-    /// Pump gilrs events — REQUIRED for `is_pressed` freshness — and
+    /// Pump gilrs events â€” REQUIRED for `is_pressed` freshness â€” and
     /// return a transient note when a pad connects or disconnects.
     pub fn pump(&mut self) -> Option<String> {
         self.router.begin_frame();
@@ -901,19 +907,26 @@ impl Gamepad {
     }
 }
 
-// Save states are tied to the exact firmware revision. Try the matching
-// alternate AES release on a separate machine and keep the live card.
-fn restore_session(emu: &mut Emulator, source: Option<&Path>, state: &[u8]) -> Result<(), &'static str> {
+// A snapshot can contain return addresses into ROM. Match its firmware
+// before switching machines, leaving preferences and both cards intact.
+fn state_firmware(tag: &[u8], launch: &[u8], folders: impl Iterator<Item=PathBuf>) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let matches = |bytes: &[u8]| Sha256::digest(bytes)[..8] == *tag;
+    for candidate in [aruanbx::psx::IMAGE, aruanbx::psx::CLASSIC, launch] {
+        if matches(candidate) { return Some(candidate.to_vec()); }
+    }
+    folders.flat_map(|dir| list_bios(&dir)).map(|(_, rom)| rom).find(|rom| matches(rom))
+}
+
+fn restore_session(emu: &mut Emulator, source: Option<&Path>, state: &[u8], launch: &[u8]) -> Result<(), &'static str> {
     let Err(original) = emu.load_state(state) else { return Ok(()); };
     let Some(source) = source else { return Err(original); };
-    let alternate = if emu.bus.bios == aruanbx::psx::IMAGE {
-        aruanbx::psx::CLASSIC
-    } else {
-        aruanbx::psx::IMAGE
-    };
-    let mut next = Emulator::new(alternate.to_vec());
-    next.insert_disc(Disc::load(source).map_err(|_| original)?);
-    next.load_state(state).map_err(|_| original)?;
+    if original != "savestate was made with a different BIOS" { return Err(original); }
+    let bios = state_firmware(&state[8..16], launch, bios_folders())
+        .ok_or("The BIOS used by this save is missing. Add it to the PlayStation BIOS folder.")?;
+    let mut next = Emulator::new(bios);
+    next.insert_disc(Disc::load(source).map_err(|_| "Could not reopen the game disc")?);
+    next.load_state(state)?;
     for slot in 0..2 {
         next.bus.sio.set_card_image(slot, emu.bus.sio.card_image(slot));
     }
@@ -921,7 +934,7 @@ fn restore_session(emu: &mut Emulator, source: Option<&Path>, state: &[u8]) -> R
     Ok(())
 }
 
-/// The emulation worker — one `run_frame` per paced tick, frames
+/// The emulation worker â€” one `run_frame` per paced tick, frames
 /// packed into the shared slot (or recorded as GPU ops when the
 /// host-GPU backend is engaged), SPU output pushed to the audio
 /// queue, slot-1 memory card flushed on the core's dirty flag.
@@ -942,11 +955,14 @@ fn run(
     kind: Arc<AtomicU8>,
     hw_scale: Arc<AtomicU32>,
     draw: Arc<DrawOptions>,
+    textures: Arc<super::psx_textures::Game>,
     state_req: Arc<Mutex<Option<StateReq>>>,
     state_msg: Arc<Mutex<Option<String>>>,
 ) {
     let arcade = emu.bus.expansion.is_some();
-    // Slot-1 memory card lives next to the game as `<cue>.mcd` —
+    // Includes explicitly selected files outside the standard BIOS folders.
+    let launch_bios = if arcade { Vec::new() } else { emu.bus.bios.clone() };
+    // Slot-1 memory card lives next to the game as `<cue>.mcd` â€”
     // the same scheme the crate's own play frontend uses.
     let mut card_name = game.clone().into_os_string();
     card_name.push(".mcd");
@@ -960,13 +976,19 @@ fn run(
 
     let mut fb = Vec::new();
     let mut scratch = Vec::new();
-    // Host-GPU backend state — `cur_scale` tracks what's applied to
+    // Host-GPU backend state â€” `cur_scale` tracks what's applied to
     // the core; `last_vram` is the shared CPU-mirror snapshot the
     // Upload/Resolve ops need (re-taken only when one appears).
     let mut cur_scale = 1u32;
     let mut resolution = Resolution::default();
     let mut last_vram: Option<Arc<Vec<u16>>> = None;
     let mut hw_seq = 0u64;
+    let mut model_writer = None;
+    let field_source = textures.root.as_ref().is_some_and(|p| p.join("replacements/models.psxm").is_file());
+    let capture_rig = textures.root.as_ref()
+        .is_some_and(|p| p.join("replacements/cast/imports/rig.bin").is_file()
+            || p.join("replacements/cast/imports/actors").is_dir());
+    let mut poses = aruanpsx::models::PoseHistory::new();
     // Non-zero: the next hw frame re-seeds the renderer (`resync_op`).
     // 1 after FMV (24bpp frames dropped their ops), 2 after a state load.
     let mut hw_resync = 0u8;
@@ -987,7 +1009,7 @@ fn run(
                 }
                 StateReq::Load(n) => Some(match std::fs::read(state_path(&game, n)) {
                     Err(_) => state_empty(n),
-                    Ok(bytes) => match restore_session(&mut emu, custom_disc.as_deref(), unpack_state(&bytes).1) {
+                    Ok(bytes) => match restore_session(&mut emu, custom_disc.as_deref(), unpack_state(&bytes).1, &launch_bios) {
                         Err(e) => format!("Load state failed: {e}"),
                         Ok(()) => {
                             cur_scale = 0;
@@ -1022,7 +1044,7 @@ fn run(
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
-        // Live resolution switching — the context menu writes the
+        // Live resolution switching â€” the context menu writes the
         // atomic; attach/detach the hw backend between frames.
         let want = resolution.pick(hw_scale.load(Ordering::Relaxed));
         if want != cur_scale {
@@ -1045,7 +1067,29 @@ fn run(
             emu.set_pad(PadInput(!held));
         }
         let rf_t = Instant::now();
+        let dumping = cur_scale > 1 && textures.dumping.load(Ordering::Relaxed);
+        if dumping && model_writer.is_none() {
+            model_writer = super::psx_textures::model_writer(&textures);
+        }
+        emu.bus.gpu.set_model_capture(dumping && model_writer.is_some());
         emu.run_frame();
+        if cur_scale > 1 && ((capture_rig && draw.character_models.load(Ordering::Relaxed))
+            || (dumping && field_source)) {
+            if hw_resync != 0 { poses.clear(); }
+            let actors = aruanpsx::models::field_poses(&emu.bus.ram, emu.cpu.gte.ctrl[26] as u16);
+            poses.insert(0, Arc::new(actors));
+            poses.truncate(4);
+        } else {
+            poses.clear();
+        }
+        if dumping && let Some(writer) = &model_writer {
+            if emu.gpu_display_is_24bpp() {
+                emu.bus.gpu.set_model_capture(false);
+            } else if let Some(frame) = emu.bus.gpu.take_model_frame() {
+                // A slow disk may skip a sample but must never stall emulation.
+                let _ = writer.try_send((frame, poses.clone()));
+            }
+        }
         let work = rf_t.elapsed();
         let samples = emu.take_audio();
         let mut timing = None;
@@ -1063,7 +1107,7 @@ fn run(
                 for s in samples.chunks_exact(2) {
                     q.push_back((s[0], s[1]));
                 }
-                // Cap latency at ~150 ms — drop the oldest pairs.
+                // Cap latency at ~150 ms â€” drop the oldest pairs.
                 while q.len() > 6615 {
                     q.pop_front();
                 }
@@ -1092,13 +1136,13 @@ fn run(
             }
         }
         if emu.hw_render() && !emu.gpu_display_is_24bpp() {
-            // Host-GPU path — the draw commands are an op stream the
+            // Host-GPU path â€” the draw commands are an op stream the
             // view's `psx_gpu` renderer replays. 24bpp display reads
             // packed VRAM the backend can't present, so FMVs fall
             // through to the CPU framebuffer like `play_gpu` does.
             let mut ops = emu.take_gpu_hw_ops();
             // Frames drained while the display was 24bpp (FMV) or a
-            // state load took their ops with them — push the whole
+            // state load took their ops with them â€” push the whole
             // mirror once on the next presentable frame.
             // Some high-resolution interlaced screens rewrite hundreds of
             // strips per field. Replaying a render pass per strip causes
@@ -1125,6 +1169,7 @@ fn run(
             }
             hw_seq += 1;
             let frame = HwFrame {
+                poses: poses.clone(),
                 scale: cur_scale,
                 ops,
                 vram: last_vram.clone().unwrap(),
@@ -1151,7 +1196,7 @@ fn run(
             }
             kind.store(1, Ordering::Release);
         } else {
-            // 24bpp frame — the ops exist but are unpresentable;
+            // 24bpp frame â€” the ops exist but are unpresentable;
             // drain so they don't accumulate into the next batch.
             let ops = if emu.hw_render() {
                 if hw_resync == 0 {
@@ -1164,7 +1209,7 @@ fn run(
             let (w, h) = emu.framebuffer(&mut fb);
             if DUMP_REQ.load(Ordering::Relaxed) > 0 {
                 // F9 during FMV / the 1x path: same files as the hw
-                // dump plus the displayed frame itself — the op stream
+                // dump plus the displayed frame itself â€” the op stream
                 // alone can't show a 24bpp movie.
                 let left = DUMP_REQ.fetch_sub(1, Ordering::Relaxed);
                 dump_hw_frame(left, &ops, &emu.bus.gpu.vram, emu.gpu_display_crop());
@@ -1215,17 +1260,22 @@ impl StateWriter {
         req.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
+    /// The last state is not completely on the disk yet.
+    pub(crate) fn busy(&self) -> bool {
+        self.pending.as_ref().is_some_and(|job| !job.is_finished())
+    }
+
     pub(crate) fn finish(&mut self) -> Option<String> {
         self.pending.take().map(|job| {
             job.join().unwrap_or_else(|_| "Save state failed: writer stopped".into())
         })
     }
 
-    pub(crate) fn save(
+    pub(crate) fn save<B: AsRef<[u8]>>(
         &mut self,
         game: &Path,
         n: u8,
-        capture: impl FnOnce() -> (Vec<u32>, usize, usize, Vec<u8>) + Send + 'static,
+        capture: impl FnOnce() -> (Vec<u32>, usize, usize, B) + Send + 'static,
     ) -> Result<(), String> {
         debug_assert!(self.pending.is_none());
         let path = state_path(game, n);
@@ -1233,7 +1283,7 @@ impl StateWriter {
             let (px, w, h, core) = capture();
             let png = encode_png(&px, w, h).unwrap_or_default();
             let header = pack_state(&png, &[]);
-            match write_atomic_parts(&path, &header, &core) {
+            match write_atomic_parts(&path, &header, core.as_ref()) {
                 Ok(()) if n == QUICK_STATE => "Quick state saved".into(),
                 Ok(()) => format!("State saved to slot {n}"),
                 Err(e) => format!("Save state failed: {e}"),
@@ -1308,7 +1358,7 @@ pub(crate) fn unpack_state(bytes: &[u8]) -> (Option<&[u8]>, &[u8]) {
     }
 }
 
-/// The screenshot embedded in a slot's state — for the state manager.
+/// The screenshot embedded in a slot's state â€” for the state manager.
 /// `None` for an empty slot or a state saved before screenshots.
 #[cfg(test)]
 pub fn state_screenshot(game: &Path, slot: u8) -> Option<image::RgbaImage> {
@@ -1379,7 +1429,7 @@ fn write_atomic_parts(path: &Path, header: &[u8], bytes: &[u8]) -> std::io::Resu
 /// The op that re-seeds the host renderer after frames whose ops were
 /// dropped. It must be a Resolve (VRAM texture AND scaled target): a
 /// texture-only Upload left the target stale wherever the game cleared
-/// or drew during the dropped frames — Parasite Eve flips to 24bpp for
+/// or drew during the dropped frames â€” Parasite Eve flips to 24bpp for
 /// a few frames before its publisher screen, then redraws only the text
 /// sprite each frame, so the stale target (palette/texture-looking
 /// garbage along the bottom) stayed until the intro movie.
@@ -1465,8 +1515,8 @@ fn dump_cpu_frame(idx: u32, fb: &[u32], w: usize, h: usize, is_24bpp: bool) {
     let _ = std::fs::write(dir.join(format!("f{idx}_mode.txt")), format!("{mode} {w}x{h}"));
 }
 
-/// WGC BGRA→RGBA swizzle (identical math, same fast path). The frame
-/// is published whole at a fixed 4:3 — the PSX's display aspect; the
+/// WGC BGRAâ†’RGBA swizzle (identical math, same fast path). The frame
+/// is published whole at a fixed 4:3 â€” the PSX's display aspect; the
 /// context-menu aspect options stay the manual override.
 pub(crate) fn publish_frame(
     frames: &Arc<Mutex<wgc::FrameSlot>>,
@@ -1529,7 +1579,7 @@ fn convert_pixels(dst: &mut [u32], fb: &[u32], adjust: bool, bright: f32, sat: f
         let g = ((p >> 8) & 0xFF) as f32;
         let b = (p & 0xFF) as f32;
         *d = if !adjust {
-            // 0xRRGGBB → RGBA u32 (R in the low byte): swap R and B.
+            // 0xRRGGBB â†’ RGBA u32 (R in the low byte): swap R and B.
             ((p & 0xFF) << 16) | (p & 0xFF00) | ((p >> 16) & 0xFF) | 0xFF00_0000
         } else {
             let luma = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -1547,7 +1597,7 @@ fn convert_pixels(dst: &mut [u32], fb: &[u32], adjust: bool, bright: f32, sat: f
 /// Samples dropped by the callback hitting an empty queue (diag).
 pub(crate) static AUDIO_UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 /// Silence samples `Pacer::prime_audio` inserted (a gap the listener hears
-/// just like an underrun) — diagnostics.
+/// just like an underrun) â€” diagnostics.
 pub(crate) static AUDIO_PADDED: AtomicU64 = AtomicU64::new(0);
 
 /// Open the default output device; the callback linearly resamples
@@ -1555,8 +1605,8 @@ pub(crate) static AUDIO_PADDED: AtomicU64 = AtomicU64::new(0);
 /// crate's own frontends). `None` runs the session silent.
 /// Dynamic rate control for the audio output: the emulation runs on the
 /// wall clock and the sound card on its own crystal, so a fixed
-/// resampling step slowly drains or overfills the queue (an underrun —
-/// a held sample, audible as a stutter — or a cap drop). Playing up to
+/// resampling step slowly drains or overfills the queue (an underrun â€”
+/// a held sample, audible as a stutter â€” or a cap drop). Playing up to
 /// 0.5% faster/slower, in proportion to how far the queue is from its
 /// target, keeps it there; 0.5% is far below an audible pitch change.
 pub(crate) fn rate_trim(fill: usize, target: f64) -> f64 {
@@ -1894,7 +1944,7 @@ mod tests {
         assert_eq!(q[0], (7, 7), "queued samples keep playing first");
     }
 
-    /// The RGB pack must byte-match the WGC swizzle's output — the
+    /// The RGB pack must byte-match the WGC swizzle's output â€” the
     /// presentation layer consumes both paths identically.
     #[test]
     fn publish_packs_rgb_and_forces_alpha() {
@@ -1905,10 +1955,10 @@ mod tests {
         publish_frame(&frames, &render, &fb, 2, 2, &mut scratch, PSX_DISPLAY_ASPECT);
         let slot = frames.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!((slot.w, slot.h, slot.seq), (2, 2, 1));
-        // The 4:3 display hint rides every frame — PSX modes have
+        // The 4:3 display hint rides every frame â€” PSX modes have
         // non-square pixels, so pixel aspect is never display aspect.
         assert!((slot.aspect - 4.0 / 3.0).abs() < 1e-6);
-        // u32 LE bytes are Color32 [r,g,b,a] — R/B swapped vs the
+        // u32 LE bytes are Color32 [r,g,b,a] â€” R/B swapped vs the
         // core's 0xRRGGBB layout, alpha forced to 0xFF.
         let px: &[u32] = bytemuck::cast_slice(&slot.rgba);
         assert_eq!(
@@ -1917,7 +1967,7 @@ mod tests {
         );
     }
 
-    /// Render adjustments fold into the pack like the WGC path — a
+    /// Render adjustments fold into the pack like the WGC path â€” a
     /// half tint on white lands at 0x80 per channel.
     #[test]
     fn publish_applies_tint() {
@@ -1932,7 +1982,7 @@ mod tests {
         assert_eq!(px[0], 0xFF80_8080);
     }
 
-    /// The display window publishes whole at a fixed 4:3 — borders,
+    /// The display window publishes whole at a fixed 4:3 â€” borders,
     /// letterbox, and overscan margins are content and stay put; the
     /// context-menu aspect options are the manual override.
     #[test]
@@ -1954,6 +2004,26 @@ mod tests {
         let text = b"System ROM Version 3.0 11/18/96 A\0Sony Computer Entertainment";
         bytes[1024..1024 + text.len()].copy_from_slice(text);
         bytes
+    }
+
+    #[test]
+    fn saved_firmware_matches_bytes_even_when_launch_bios_differs() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("aes_state_firmware_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let rom = synthetic_bios();
+        let tag = Sha256::digest(&rom);
+        let find = |launch: &[u8]| state_firmware(&tag[..8], launch, std::iter::once(dir.clone()));
+        assert!(find(aruanbx::psx::IMAGE).is_none());
+        assert_eq!(find(&rom).unwrap(), rom);
+        std::fs::write(dir.join("renamed.rom"), &rom).unwrap();
+        assert_eq!(find(aruanbx::psx::IMAGE).unwrap(), rom);
+        for builtin in [aruanbx::psx::IMAGE, aruanbx::psx::CLASSIC] {
+            let id = Sha256::digest(builtin);
+            assert!(state_firmware(&id[..8], &rom, std::iter::empty()).unwrap() == builtin);
+        }
+        std::fs::remove_file(dir.join("renamed.rom")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// The PS1 selector ignores other systems even if their ROM sizes match.
@@ -2063,15 +2133,15 @@ mod tests {
         old.insert_disc(Disc::load(&source).unwrap());
         old.run_frame();
         let legacy = old.save_state();
-        restore_session(&mut main, Some(&source), &legacy).unwrap();
+        restore_session(&mut main, Some(&source), &legacy, &[]).unwrap();
         assert!(main.bus.bios == aruanbx::psx::CLASSIC);
-        restore_session(&mut main, Some(&source), &current).unwrap();
+        restore_session(&mut main, Some(&source), &current, &[]).unwrap();
         assert!(main.bus.bios == aruanbx::psx::IMAGE);
         assert_eq!(main.frame_count(), before + 540);
     }
 
-    /// No pads attached → zero bitmask, no notes, no panic. Covers
-    /// the gilrs-less machine (Gilrs::new fails → gilrs: None) as
+    /// No pads attached â†’ zero bitmask, no notes, no panic. Covers
+    /// the gilrs-less machine (Gilrs::new fails â†’ gilrs: None) as
     /// well as a pad-free desktop.
     /// Slots live next to the disc image, one file per slot, and the
     /// atomic writer leaves no temp file behind.
@@ -2158,7 +2228,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Parasite Eve ships as CloneCD — .img (or its .ccd) must reach
+    /// Parasite Eve ships as CloneCD â€” .img (or its .ccd) must reach
     /// the core instead of the "use DuckStation" notice.
     /// After dropped frames (24bpp FMV, state load) the re-seed must
     /// redraw the scaled target too, not just the VRAM texture.
@@ -2187,14 +2257,14 @@ mod tests {
     #[test]
     fn pad_note_follows_final_connection_state() {
         let pad = |c: bool| (c, "Xbox Controller".to_string());
-        // Connected + stale disconnect in one batch → connected.
+        // Connected + stale disconnect in one batch â†’ connected.
         assert_eq!(
             pad_note(&[pad(true), pad(false)], 1, 0).as_deref(),
-            Some("GAMEPAD CONNECTED — Xbox Controller")
+            Some("GAMEPAD CONNECTED â€” Xbox Controller")
         );
         assert_eq!(
             pad_note(&[pad(false), pad(true)], 1, 0).as_deref(),
-            Some("GAMEPAD CONNECTED — Xbox Controller")
+            Some("GAMEPAD CONNECTED â€” Xbox Controller")
         );
         // A real unplug.
         assert_eq!(pad_note(&[pad(false)], 0, 1).as_deref(), Some("GAMEPAD DISCONNECTED"));

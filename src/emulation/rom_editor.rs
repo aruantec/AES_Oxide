@@ -31,6 +31,7 @@ const GREEN: egui::Color32 = egui::Color32::from_rgb(0x8F, 0xE3, 0xA1);
 enum ImgKind {
     Cover,
     BoxArt,
+    Banner,
     Gameplay,
     BackCover,
     Wallpaper,
@@ -43,6 +44,7 @@ impl ImgKind {
     const ALL: &'static [ImgKind] = &[
         Self::Cover,
         Self::BoxArt,
+        Self::Banner,
         Self::Gameplay,
         Self::BackCover,
         Self::Wallpaper,
@@ -54,6 +56,7 @@ impl ImgKind {
         match self {
             Self::Cover => "Cover",
             Self::BoxArt => "Box Art",
+            Self::Banner => "Banner",
             Self::Gameplay => "Gameplay",
             Self::BackCover => "Back Cover",
             Self::Wallpaper => "Wallpaper",
@@ -297,6 +300,8 @@ pub struct RomEditor {
     load_rx: Option<mpsc::Receiver<LoadedDoc>>,
     title: String,
     developer: String,
+    catalog_id: u64,
+    catalog_modes: String,
     year: String,
     genre: String,
     comment: String,
@@ -333,6 +338,8 @@ impl RomEditor {
             load_rx: None,
             title: String::new(),
             developer: String::new(),
+            catalog_id: 0,
+            catalog_modes: String::new(),
             year: String::new(),
             genre: String::new(),
             comment: String::new(),
@@ -435,6 +442,8 @@ impl RomEditor {
         }
         if let Some(d) = &l.doc {
             self.developer = d.developer.clone();
+            self.catalog_id = d.catalog_id;
+            self.catalog_modes = d.catalog_modes.clone();
             if !d.platform.trim().is_empty() {
                 self.platform = d.platform.clone();
             }
@@ -503,6 +512,7 @@ impl RomEditor {
     }
 
     fn save(&mut self) -> Result<(), String> {
+        let _guard = emu_meta::intelligence::COMMIT.lock().unwrap_or_else(|e| e.into_inner());
         // Fields → .meta + .title; active cover → .img sidecar.
         emu_meta::write_title(&self.path, &self.title);
         let cover = self.images.iter().find(|i| i.kind == ImgKind::Cover);
@@ -556,6 +566,9 @@ impl RomEditor {
             nintendo3ds_title_id: prev.nintendo3ds_title_id.clone(),
             switch_title_id: prev.switch_title_id.clone(),
             user_edited: true,
+            catalog_id: prev.catalog_id,
+            catalog_modes: prev.catalog_modes,
+            catalog_checked: prev.catalog_checked,
             crop_left: prev.crop_left,
             crop_right: prev.crop_right,
             crop_fw: prev.crop_fw,
@@ -576,7 +589,9 @@ impl RomEditor {
             title_rev: prev.title_rev,
             images: refs,
         };
-        emu_meta::save_meta(&self.path, &doc).map_err(|e| format!("Save failed: {e}"))
+        emu_meta::save_meta(&self.path, &doc).map_err(|e| format!("Save failed: {e}"))?;
+        emu_meta::intelligence::remember(&self.path, &doc.platform, &doc.title, cover.map(|c| c.data.as_slice()));
+        Ok(())
     }
 
     // --------------------------------------------------------------
@@ -782,6 +797,12 @@ impl RomEditor {
                 self.field(ui, s, "Year", (120.0 * s).min(wide), 0.0, false);
                 self.field(ui, s, "Genre", wide, 0.0, false);
                 self.field(ui, s, "Game Info", wide, 90.0 * s, false);
+                if self.catalog_id != 0 {
+                    if !self.catalog_modes.is_empty() {
+                        ui.label(format!("Modes · {}", self.catalog_modes));
+                    }
+                    ui.hyperlink_to("AruanGI · GameDB / IGDB", format!("https://app.lizardbyte.dev/GameDB/games/{}.json", self.catalog_id));
+                }
                 // File Path — read-only, wrapping.
                 ui.label(
                     egui::RichText::new("File Path")

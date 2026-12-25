@@ -221,6 +221,50 @@ fn system(ui: &mut egui::Ui, k: f32, r: &mut settings::RenderOpts, rows: PanelRo
                 "Smooths bitmap lettering while keeping the original font."
             };
             ui.label(RichText::new(note).size(15. * k).color(SUB));
+            if let Some(game) = rows.textures {
+                use std::sync::atomic::Ordering;
+                ui.add_space(6. * k);
+                ui.separator();
+                ui.label(RichText::new("HD Textures & Models").strong().size(17. * k));
+                if game.root.is_none() {
+                    ui.label("The AES data folder is unavailable.");
+                    return;
+                }
+                let mut dump = game.dumping.load(Ordering::Relaxed);
+                let mut compare = game.comparing.load(Ordering::Relaxed);
+                ui.add_enabled_ui(rows.hardware_scaling && r.internal_scale != 1, |ui| {
+                    render_toggle(ui, "Texture replacement", &mut r.psx_hd_textures, k);
+                    render_toggle(ui, "Character models", &mut r.psx_character_models, k);
+                    ui.add_enabled_ui(r.psx_hd_textures, |ui| {
+                        render_toggle(ui, "Compare HD textures", &mut compare, k);
+                    });
+                    render_toggle(ui, "Dump textures & models", &mut dump, k);
+                });
+                compare &= rows.hardware_scaling && r.internal_scale != 1 && r.psx_hd_textures;
+                game.comparing.store(compare, Ordering::Relaxed);
+                game.dumping.store(dump, Ordering::Relaxed);
+                let hint = if compare {
+                    "Original on the left, HD on the right. Drag the divider or double-click to center it. Display shaders pause during comparison."
+                } else if dump {
+                    "PNGs go to dump. Detected 3D geometry goes to dump/models as OBJ files. Games may expose only visible faces."
+                } else {
+                    "Use GPU scaling at 2× or higher. Keep the PNG name and enlarge the whole page by 1–16× in whole steps. Edits reload during play."
+                };
+                ui.label(RichText::new(hint).size(14. * k).color(SUB));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(RichText::new("Open dumps").size(15. * k)).clicked() { game.open("dump"); }
+                    if ui.button(RichText::new("Open models").size(15. * k)).clicked() { game.open("dump/models"); }
+                    if ui.button(RichText::new("Open replacements").size(15. * k)).clicked() { game.open("replacements"); }
+                });
+                let status = game.status.lock().unwrap_or_else(|e| e.into_inner());
+                ui.label(RichText::new(format!("{} new textures · {} model files · {} replacements loaded", status.dumped, status.models, status.loaded)).size(14. * k).color(SUB));
+                if let Some(err) = &status.model_error {
+                    ui.label(RichText::new(err).size(14. * k).color(Color32::from_rgb(255, 191, 132)));
+                }
+                if let Some(err) = &status.error {
+                    ui.label(RichText::new(err).size(14. * k).color(Color32::from_rgb(255, 191, 132)));
+                }
+            }
             return;
         }
         if rows.ps2 || rows.gcn {
@@ -589,6 +633,51 @@ mod tests {
         let other: settings::RenderOpts =
             serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert!(other == r);
+    }
+
+    #[test]
+    fn psx_persists_texture_and_model_options_but_not_dump_or_compare() {
+        let ctx = egui::Context::default();
+        let mut game = super::super::psx_textures::Game::new(std::path::Path::new("Test.cue"));
+        game.root = Some(std::env::temp_dir());
+        let rows = PanelRows { psx: true, hardware_scaling: true, textures: Some(&game), ..Default::default() };
+        let mut opts = settings::RenderOpts { internal_scale: 2, ..Default::default() };
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                ui.set_width(480.);
+                system(ui, 1., &mut opts, rows);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let out = frame(vec![]);
+        let mut switches: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Rect(m) if m.rect.size() == Vec2::new(46., 24.) => Some(m.rect.center()),
+            _ => None,
+        }).collect();
+        // The switch's fill and outline share one click target.
+        switches.dedup();
+        assert_eq!(switches.len(), 5);
+        for &pos in &switches[1..] {
+            for pressed in [true, false] {
+                let _ = frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+                }]);
+            }
+        }
+        assert!(game.dumping.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(game.comparing.load(std::sync::atomic::Ordering::Relaxed));
+        let saved = serde_json::to_string(&opts).unwrap();
+        let read: settings::RenderOpts = serde_json::from_str(&saved).unwrap();
+        assert!(read.psx_hd_textures);
+        assert!(read.psx_character_models);
+        assert!(!settings::RenderOpts::default().psx_character_models);
+        assert!(!saved.contains("DumpTextures"));
+        assert!(!saved.contains("CompareTextures"));
+        opts.psx_hd_textures = false;
+        let mut out = ctx.run_ui(Default::default(), |ui| system(ui, 1., &mut opts, rows));
+        out.textures_delta.clear();
+        assert!(!game.comparing.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]

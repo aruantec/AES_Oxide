@@ -7,12 +7,27 @@ pub(super) struct Comparison {
     // None means disabled. A fraction survives DPI, aspect and fullscreen changes.
     cut: Option<f32>,
     ready: bool,
+    textures: bool,
 }
 
 impl Comparison {
     pub fn enabled(&self) -> bool { self.cut.is_some() }
 
+    pub fn textures(&mut self, on: bool) -> Option<f32> {
+        if self.textures != on {
+            self.cut = on.then_some(0.5);
+            self.textures = on;
+        }
+        if on {
+            self.ready = true;
+            Some(*self.cut.get_or_insert(0.5))
+        } else {
+            None
+        }
+    }
+
     pub fn menu(&mut self, ui: &mut egui::Ui) {
+        if self.textures { return; }
         let mut on = self.enabled();
         if ui.add_enabled(self.ready, egui::Checkbox::new(&mut on, "Compare Shader"))
             .on_disabled_hover_text("Select an active display shader first.")
@@ -93,7 +108,8 @@ impl Comparison {
                 tint.lerp_to_gamma(Color32::WHITE, 0.75).gamma_multiply(alpha))));
         }
 
-        for (left, text) in [(true, "Original".to_owned()), (false, render.shader.replace('_', " "))] {
+        let right = if self.textures { "HD textures".to_owned() } else { render.shader.replace('_', " ") };
+        for (left, text) in [(true, "Original".to_owned()), (false, right)] {
             let label = p.layout_no_wrap(text, FontId::proportional(14. * s), Color32::WHITE);
             let size = label.size() + Vec2::new(24., 14.) * s;
             let margin = 16. * s;
@@ -129,13 +145,14 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 500.));
         let pic = screen.shrink2(Vec2::new(150., 25.));
-        let mut state = Comparison { cut: Some(0.5), ready: true };
+        let mut state = Comparison { cut: Some(0.5), ready: true, ..Default::default() };
         let mut frame = |events, present| {
-            let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 state.capture(ui, screen, "test", Some(pic), true);
                 state.ready = present;
                 state.finish(ui.painter(), Some(pic), &Default::default(), 1., 1.);
             });
+            out.textures_delta.clear();
             state.cut
         };
         let pos = pic.center();
@@ -145,6 +162,19 @@ mod tests {
         assert_eq!(frame(vec![Event::PointerMoved(Pos2::new(600., 250.))], true), Some(0.75));
         assert_eq!(frame(vec![Event::PointerMoved(Pos2::new(820., 250.))], true), Some(1.));
         assert_eq!(frame(vec![], false), None);
+    }
+
+    #[test]
+    fn texture_split_is_independent_of_the_display_shader() {
+        let mut state = Comparison::default();
+        assert_eq!(state.textures(true), Some(0.5));
+        state.cut = Some(0.78);
+        assert_eq!(state.textures(true), Some(0.78));
+        assert_eq!(state.textures(false), None);
+        assert!(!state.enabled());
+        state.cut = Some(0.2);
+        assert_eq!(state.textures(false), None);
+        assert_eq!(state.cut, Some(0.2));
     }
 }
 

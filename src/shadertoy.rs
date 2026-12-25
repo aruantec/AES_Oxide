@@ -21,6 +21,9 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
+mod ronin;
+pub(crate) mod scenes;
+
 /// Lacrima's audio texture: 512 float bins, GL_RED.
 const SPEC_BINS: usize = 512;
 
@@ -56,6 +59,7 @@ pub(crate) const EMBEDDED: &[(&str, &str)] = &[
     ("Lighting", include_str!("../shaders/shadertoys/Lighting.frag")),
     ("LiveOrb", include_str!("../shaders/shadertoys/LiveOrb.frag")),
     ("MilkdropWarpSpectrum", include_str!("../shaders/shadertoys/MilkdropWarpSpectrum.frag")),
+    (ronin::NAME, include_str!("../shaders/shadertoys/NeonRonin.frag")),
     ("Pixelation", include_str!("../shaders/shadertoys/Pixelation.frag")),
     ("PlasticSpectrum", include_str!("../shaders/shadertoys/PlasticSpectrum.frag")),
     ("Retro_RPG_Menu", include_str!("../shaders/shadertoys/Retro_RPG_Menu.frag")),
@@ -252,6 +256,18 @@ struct Shared {
     spec_tex: wgpu::Texture,
 }
 
+// Keep the mesh with its pipeline, including when a failed selection falls
+// back to another effect. Only the render thread uploads the portrait.
+struct Built {
+    pipe: wgpu::RenderPipeline,
+    portrait: Option<ronin::Source>,
+}
+
+struct Program {
+    pipe: wgpu::RenderPipeline,
+    model: Option<ronin::Model>,
+}
+
 /// Each ElectricBlur strand follows one band. Track a slower reference per
 /// band so a kick, snare and hi-hat can jump and settle independently.
 #[derive(Default)]
@@ -314,13 +330,13 @@ pub struct Shadertoy {
     shared: Shared,
     /// name -> built pipeline (None = translation failed, cached so we
     /// don't retry every frame).
-    pipelines: BTreeMap<String, Option<Arc<wgpu::RenderPipeline>>>,
+    pipelines: BTreeMap<String, Option<Arc<Program>>>,
     /// Builds run on worker threads — under DX12/FXC a heavy shader
     /// takes ~1s to compile, which froze the first frame (startup)
     /// and every shader switch when done on the UI thread.
     building: HashSet<String>,
-    build_tx: mpsc::Sender<(String, Option<Arc<wgpu::RenderPipeline>>)>,
-    build_rx: mpsc::Receiver<(String, Option<Arc<wgpu::RenderPipeline>>)>,
+    build_tx: mpsc::Sender<(String, Option<Built>)>,
+    build_rx: mpsc::Receiver<(String, Option<Built>)>,
     /// Extra .frag files on disk (`<exe>/Shaders/Shadertoys`) — these
     /// can add to or override the embedded collection, like Lacrima's
     /// GetLocalShaders scan.
@@ -329,6 +345,9 @@ pub struct Shadertoy {
     current: String,
     smoothed: Vec<f32>,
     electric: ElectricLevels,
+    ronin_bands: ronin::Bands,
+    candle_history: scenes::CandleHistory,
+    pub designs: [u8; 2],
     palette: [[f32; 3]; 8],
     mouse: [f32; 4],
     /// `u_disc`: the player widget's vinyl disc as a shader occluder —
@@ -341,7 +360,8 @@ pub struct Shadertoy {
     blit_bgl: Arc<wgpu::BindGroupLayout>,
     /// The pipeline the last callback drew + when it appeared — a new
     /// selection fades in (0.4s smoothstep) instead of popping.
-    shown: Option<(Arc<wgpu::RenderPipeline>, Instant)>,
+    shown: Option<(Arc<Program>, Instant)>,
+    outgoing: Option<Arc<Program>>,
     /// Background warm-up cursor — one idle-slot build per call walks
     /// the whole set so a later pick is instant (wgpu has no on-disk
     /// pipeline cache on DX12; this is the next best thing).
@@ -351,7 +371,8 @@ pub struct Shadertoy {
 }
 
 pub struct ShadertoyCallback {
-    pipeline: Option<Arc<wgpu::RenderPipeline>>,
+    pipeline: Option<Arc<Program>>,
+    transition: Option<(Arc<Program>, f32)>,
     shared: Arc<Shared>,
     uniforms: Uniforms,
     spectrum: Vec<u16>,
@@ -391,12 +412,15 @@ struct OffscreenRes {
     /// Set once the shader has rendered into it — before that the blit
     /// would sample uninitialized pixels.
     has_frame: bool,
+    ronin_target: Option<ronin::Target>,
 }
 
 impl Shadertoy {
     pub fn new(render_state: &egui_wgpu::RenderState) -> Self {
-        let device = &render_state.device;
-        let queue = &render_state.queue;
+        Self::from_device(&render_state.device, &render_state.queue, render_state.target_format)
+    }
+
+    fn from_device(device: &wgpu::Device, queue: &wgpu::Queue, target_format: wgpu::TextureFormat) -> Self {
 
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadertoy_uniforms"),
@@ -445,7 +469,7 @@ impl Shadertoy {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -532,7 +556,7 @@ impl Shadertoy {
         let blit_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shadertoy_blit"),
             source: wgpu::ShaderSource::Wgsl(
-                if render_state.target_format.is_srgb() {
+                if target_format.is_srgb() {
                     BLIT_WGSL_SRGB
                 } else {
                     BLIT_WGSL
@@ -559,7 +583,7 @@ impl Shadertoy {
                     module: &blit_module,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: render_state.target_format,
+                        format: target_format,
                         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -598,6 +622,9 @@ impl Shadertoy {
                 }
             }
         }
+        for name in [scenes::SAKURA, scenes::CRIMSON] {
+            if !order.iter().any(|n| n == name) { order.push(name.to_owned()); }
+        }
         order.sort_by_key(|a| a.to_lowercase());
         let (build_tx, build_rx) = mpsc::channel();
 
@@ -624,12 +651,16 @@ impl Shadertoy {
             current: String::new(),
             smoothed: vec![0.0; SPEC_BINS],
             electric: ElectricLevels::default(),
+            ronin_bands: ronin::Bands::default(),
+            candle_history: scenes::CandleHistory::default(),
+            designs: [0, 1],
             palette: DEFAULT_PALETTE,
             mouse: [0.0; 4],
             disc: [0.0; 4],
             blit_pipe,
             blit_bgl,
             shown: None,
+            outgoing: None,
             warm_idx: 0,
             start: Instant::now(),
             frame: 0,
@@ -648,6 +679,11 @@ impl Shadertoy {
     }
 
     pub fn select(&mut self, name: &str) {
+        if self.current != name {
+            self.outgoing = None;
+            // Only keep the three designs of the active family resident.
+            self.pipelines.retain(|key, _| scenes::find(key).is_none());
+        }
         self.current = name.to_owned();
     }
 
@@ -713,6 +749,9 @@ impl Shadertoy {
     /// each bin toward the target by 0.15 per frame.
     pub fn update_spectrum(&mut self, bars: &[f32], playing_rate: Option<u32>, dt: f32) {
         self.electric.update(bars, playing_rate, dt);
+        if self.current == ronin::NAME || scenes::family(&self.current).is_some() {
+            self.ronin_bands.update(bars, playing_rate, dt);
+        }
         if bars.is_empty() {
             return;
         }
@@ -824,11 +863,24 @@ impl Shadertoy {
 
     /// A paint callback that draws the selected shader for this frame.
     pub fn callback(&mut self, corner_radius: f32, fade: f32, song_tint: bool) -> ShadertoyCallback {
+        let song_tint = song_tint && self.current != scenes::CRIMSON;
         let palette = if song_tint { self.palette } else { DEFAULT_PALETTE };
         // The shader re-renders every frame — iFrame counts rendered
         // frames, iTime stays real elapsed.
         self.frame = self.frame.wrapping_add(1);
-        let pipeline = self.pipeline_for(&self.current.clone());
+        let key = scenes::key(&self.current, self.designs).to_owned();
+        let mut pipeline = self.pipeline_for(&key);
+        // Keep the last portrait visible while its replacement decodes.
+        if pipeline.is_none() && scenes::find(&key).is_some() {
+            pipeline = self.shown.as_ref().map(|(p, _)| p.clone());
+        }
+        // A second click during a dissolve can start loading immediately.
+        // Finish the blend already on screen before taking the latest request.
+        if self.outgoing.is_some()
+            && let Some((shown, start)) = &self.shown
+            && start.elapsed().as_secs_f32() < 0.4 {
+            pipeline = Some(shown.clone());
+        }
         // Fade the pipeline in over 0.4s when it changes — a worker-built
         // shader arriving (startup, a settings switch) eases on instead
         // of flashing at full opacity.
@@ -836,14 +888,31 @@ impl Shadertoy {
         let arrive = match (&self.shown, &pipeline) {
             (Some((p, t)), Some(q)) if Arc::ptr_eq(p, q) => *t,
             _ => {
+                self.outgoing = self.shown.as_ref().and_then(|(p, _)| {
+                    (p.model.is_some() && scenes::find(&key).is_some()
+                        && pipeline.as_ref().is_some_and(|q| q.model.is_some())).then(|| p.clone())
+                });
                 self.shown = pipeline.clone().map(|p| (p, now));
                 now
             }
         };
         let ft = ((now - arrive).as_secs_f32() / 0.4).min(1.0);
-        let fade = fade * (ft * ft * (3.0 - 2.0 * ft));
+        let progress = ft * ft * (3.0 - 2.0 * ft);
+        if ft >= 1. { self.outgoing = None; }
+        let transition = self.outgoing.clone().map(|p| (p, progress));
+        let fade = if transition.is_some() { fade } else { fade * progress };
+        let is_ronin = pipeline.as_ref().is_some_and(|p| p.model.is_some());
+        let channel_size = if scenes::find(&key).is_some() {
+            [1536, 1024]
+        } else if is_ronin {
+            ronin::SIZE
+        } else {
+            self.cover_size
+        };
+        let time = self.start.elapsed().as_secs_f32();
         ShadertoyCallback {
             pipeline,
+            transition,
             shared: Arc::new(Shared {
                 bind_group: self.shared.bind_group.clone(),
                 uniforms: self.shared.uniforms.clone(),
@@ -851,10 +920,10 @@ impl Shadertoy {
             }),
             uniforms: Uniforms {
                 resolution: [0.0; 3], // filled per-frame in prepare
-                time: self.start.elapsed().as_secs_f32(),
+                time,
                 frame: self.frame,
                 fade,
-                ch1_size: [self.cover_size[0] as f32, self.cover_size[1] as f32],
+                ch1_size: channel_size.map(|x| x as f32),
                 mouse: self.mouse,
                 primary: palette[0],
                 corner: corner_radius,
@@ -874,11 +943,15 @@ impl Shadertoy {
                 presence: self.electric.strike(4),
                 disc: self.disc,
             },
-            spectrum: self
-                .smoothed
-                .iter()
-                .map(|&v| f16_bits(v.clamp(0.0, 1.0)))
-                .collect(),
+            spectrum: if is_ronin {
+                let mut data = self.ronin_bands.texture(song_tint && palette != DEFAULT_PALETTE);
+                if self.current == scenes::CRIMSON {
+                    self.candle_history.upload(&mut data, time, self.electric.pulse(), self.electric.strike(5));
+                }
+                data
+            } else {
+                self.smoothed.iter().map(|&v| f16_bits(v.clamp(0.0, 1.0))).collect()
+            },
             preview_size: None,
             blit_pipe: self.blit_pipe.clone(),
             blit_bgl: self.blit_bgl.clone(),
@@ -889,7 +962,7 @@ impl Shadertoy {
     /// The home renderer can fall back to another working shader on a compile
     /// error. Never present that fallback as the user's selected effect.
     pub fn selection_failed(&self) -> bool {
-        matches!(self.pipelines.get(&self.current), Some(None))
+        matches!(self.pipelines.get(scenes::key(&self.current, self.designs)), Some(None))
     }
 
     /// A visible home screen already owns this frame's uniform buffer and render
@@ -924,9 +997,15 @@ impl Shadertoy {
     /// nothing is drawn — showing a transient fallback flashed the
     /// default shader at startup before the real selection landed.
     /// The fallback only engages when `name` has failed permanently.
-    fn pipeline_for(&mut self, name: &str) -> Option<Arc<wgpu::RenderPipeline>> {
+    fn pipeline_for(&mut self, name: &str) -> Option<Arc<Program>> {
         while let Ok((n, p)) = self.build_rx.try_recv() {
             self.building.remove(&n);
+            if let Some(i) = scenes::find(&n)
+                && scenes::family(&self.current) != Some(i / 3) { continue; }
+            let p = p.map(|built| Arc::new(Program {
+                pipe: built.pipe,
+                model: built.portrait.map(|src| ronin::Model::upload(self, src)),
+            }));
             self.pipelines.insert(n, p);
         }
         // Pace one extra build whenever no compile is in flight — the
@@ -936,6 +1015,8 @@ impl Shadertoy {
             while self.warm_idx < self.order.len() {
                 let n = self.order[self.warm_idx].clone();
                 self.warm_idx += 1;
+                // Avoid decoding a portrait and allocating geometry at startup.
+                if scenes::family(&n).is_some() || (n == ronin::NAME && name != n) { continue; }
                 if !self.pipelines.contains_key(&n) && !self.building.contains(&n) {
                     self.spawn_build(&n);
                     break;
@@ -961,7 +1042,7 @@ impl Shadertoy {
             } else {
                 self.order[i - 1].as_str()
             };
-            if n == name {
+            if n == name || scenes::family(n).is_some() {
                 continue;
             }
             match self.pipelines.get(n) {
@@ -1000,17 +1081,25 @@ impl Shadertoy {
         std::thread::spawn(move || {
             crate::boot_mark(&format!("shader '{name}' build start"));
             let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Self::build_pipeline(&device, &bgl, &vs, OFFSCREEN_FORMAT, &src)
+                let mesh = name == ronin::NAME;
+                let src = if mesh { ronin::with_palette(&src) } else { src };
+                let pipe = Self::build_pipeline(&device, &bgl, &vs, OFFSCREEN_FORMAT, &src, false, false)?;
+                let portrait = if mesh || scenes::find(&name).is_some() {
+                    Some(ronin::Source::load(&device, &bgl, &vs, scenes::find(&name))?)
+                } else { None };
+                Some(Built { pipe, portrait })
             }))
             .ok()
-            .flatten()
-            .map(Arc::new);
+            .flatten();
             crate::boot_mark(&format!("shader '{name}' build end"));
             let _ = tx.send((name, p));
         });
     }
 
     fn source(&self, name: &str) -> Option<String> {
+        if let Some(i) = scenes::find(name) {
+            return Some(scenes::source(i, scenes::BACKDROP));
+        }
         let embedded = EMBEDDED
             .iter()
             .find(|(n, _)| *n == name)
@@ -1042,6 +1131,8 @@ impl Shadertoy {
         vs: &wgpu::ShaderModule,
         format: wgpu::TextureFormat,
         src: &str,
+        mesh: bool,
+        dissolve: bool,
     ) -> Option<wgpu::RenderPipeline> {
         let mut body = process_shader(src.trim_start_matches('\u{feff}'));
         body = replace_ident(&body, "iChannel0", "sampler2D(_ch0_tex, _ch0_sam)");
@@ -1072,24 +1163,31 @@ impl Shadertoy {
             bind_group_layouts: &[Some(bgl)],
             immediate_size: 0,
         });
+        let vertex = mesh.then(|| ronin::vertex_shader(device));
+        let layouts = [Some(ronin::LAYOUT)];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadertoy_pipeline"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: vs,
+                module: vertex.as_ref().unwrap_or(vs),
                 entry_point: Some("vs_main"),
-                buffers: &[],
+                buffers: if mesh { &layouts } else { &[] },
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &fs,
                 entry_point: Some("main"),
-                // REPLACE into the offscreen target — the blit pass
-                // owns alpha compositing so the surface result is
-                // identical to drawing the shader directly.
+                // Only the portrait blends over an existing scene.
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: None,
+                    blend: if dissolve {
+                        let component = wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Constant,
+                            dst_factor: wgpu::BlendFactor::OneMinusConstant,
+                            operation: wgpu::BlendOperation::Add,
+                        };
+                        Some(wgpu::BlendState { color: component, alpha: component })
+                    } else { mesh.then_some(wgpu::BlendState::ALPHA_BLENDING) },
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -1193,7 +1291,8 @@ impl egui_wgpu::CallbackTrait for ShadertoyCallback {
                 dimension: wgpu::TextureDimension::D2,
                 format: OFFSCREEN_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
                 view_formats: &[],
             });
             let view = tex.create_view(&Default::default());
@@ -1217,6 +1316,7 @@ impl egui_wgpu::CallbackTrait for ShadertoyCallback {
                 bind_group,
                 size,
                 has_frame: false,
+                ronin_target: None,
             });
         }
 
@@ -1225,6 +1325,15 @@ impl egui_wgpu::CallbackTrait for ShadertoyCallback {
         // cannot masquerade as the newly selected effect.
         res.has_frame = self.pipeline.is_some();
         if let Some(pipeline) = &self.pipeline {
+            if let Some(model) = &pipeline.model {
+                let mix = self.transition.as_ref().and_then(|(old, amount)| {
+                    old.model.as_ref()?.render(device, egui_encoder, &old.pipe, res, None);
+                    Some(*amount)
+                });
+                model.render(device, egui_encoder, &pipeline.pipe, res, mix);
+                return Vec::new();
+            }
+            res.ronin_target = None;
             let mut pass =
                 egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("shadertoy_offscreen_pass"),
@@ -1242,7 +1351,7 @@ impl egui_wgpu::CallbackTrait for ShadertoyCallback {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(&pipeline.pipe);
             pass.set_bind_group(0, &self.shared.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -1498,6 +1607,13 @@ fn cover_texture(
     h: u32,
     pixels: &[u8],
 ) -> (wgpu::Texture, wgpu::TextureView) {
+    let flipped = flip_rows(pixels, w as usize, h as usize);
+    upload_texture(device, queue, w, h, &flipped)
+}
+
+fn upload_texture(
+    device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, pixels: &[u8],
+) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("shadertoy_channel1"),
         size: wgpu::Extent3d {
@@ -1512,7 +1628,6 @@ fn cover_texture(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let flipped = flip_rows(pixels, w as usize, h as usize);
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &tex,
@@ -1520,7 +1635,7 @@ fn cover_texture(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &flipped,
+        pixels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(4 * w),
@@ -1632,9 +1747,27 @@ mod tests {
         validate_fragment(include_str!("../shaders/shadertoys/ElectricGalaxy.frag"));
     }
 
+    #[test]
+    fn portrait_scenes_compile() {
+        for i in 0..scenes::DESIGNS.len() {
+            for pass in [scenes::BACKDROP, scenes::BODY, scenes::FINISH] {
+                validate_fragment(&scenes::source(i, pass));
+            }
+        }
+    }
+
+    #[test]
+    fn neon_ronin_stages_compile() {
+        let (_, city) = EMBEDDED.iter().find(|(n, _)| *n == ronin::NAME).unwrap();
+        validate_fragment(&ronin::with_palette(city));
+        validate_fragment(&ronin::with_palette(include_str!("../shaders/ronin/portrait.glsl")));
+        validate_fragment(include_str!("../shaders/ronin/finish.glsl"));
+    }
+
     fn validate_fragment(src: &str) -> naga::Module {
         let body = process_shader(src.trim_start_matches('\u{feff}'));
         let body = replace_ident(&body, "iChannel0", "sampler2D(_ch0_tex, _ch0_sam)");
+        let body = replace_ident(&body, "iChannel1", "sampler2D(_ch1_tex, _ch1_sam)");
         let glsl = format!("{GLSL_PRELUDE}{body}\n{GLSL_MAIN}");
         let module = naga::front::glsl::Frontend::default()
             .parse(&naga::front::glsl::Options::from(naga::ShaderStage::Fragment), &glsl).unwrap();

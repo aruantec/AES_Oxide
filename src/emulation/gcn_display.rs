@@ -1,4 +1,6 @@
 //! Cross-device RGBA handoff. The surface queue stays on the UI thread.
+//! The cores draw with Vulkan. Only the window needs DX12, for the pictures of
+//! external emulators. DX12 is also the fallback of a driver without the sharing.
 //! A writer publishes after its COPY completes. The UI holds its lease
 //! through retirement of the read on the other queue.
 use std::sync::{Arc, mpsc};
@@ -104,6 +106,124 @@ pub(super) fn block_on<F: std::future::Future>(f: F) -> F::Output {
     }
 }
 
+/// The Vulkan adapter that is the same graphics chip as the DX12 device.
+fn vulkan_adapter(instance: &wgpu::Instance, target: &ID3D12Device) -> Option<wgpu::Adapter> {
+    use wgpu::hal::api::Vulkan;
+    // SAFETY: reads properties only.
+    let luid = unsafe { target.GetAdapterLuid() };
+    let wanted = [luid.LowPart.to_ne_bytes(), luid.HighPart.to_ne_bytes()].concat();
+    let all = block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+    all.into_iter().find(|adapter| {
+        if !adapter.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32) {
+            return false;
+        }
+        // SAFETY: the instance and the physical device live as long as the adapter.
+        unsafe {
+            let Some(hal) = adapter.as_hal::<Vulkan>() else { return false };
+            let mut id = ash::vk::PhysicalDeviceIDProperties::default();
+            let mut all = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+            hal.shared_instance()
+                .raw_instance()
+                .get_physical_device_properties2(hal.raw_physical_device(), &mut all);
+            id.device_luid_valid == ash::vk::TRUE && id.device_luid[..] == wanted[..]
+        }
+    })
+}
+
+/// Opens a shared DX12 texture in a Vulkan device as the target of copies.
+fn open_in_vulkan(
+    device: &Device,
+    handle: windows::Win32::Foundation::HANDLE,
+    size: wgpu::Extent3d,
+) -> Option<Texture> {
+    use ash::vk;
+    use wgpu::hal::{MemoryFlags, TextureDescriptor, api::Vulkan, vulkan::TextureMemory};
+    const KIND: vk::ExternalMemoryHandleTypeFlags =
+        vk::ExternalMemoryHandleTypeFlags::D3D12_RESOURCE;
+    let (format, dimension) = (wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureDimension::D2);
+    // SAFETY: the image describes the resource behind the handle. An import does not take
+    // the handle over. wgpu owns the image and its memory once they are wrapped, and
+    // before that every error path destroys them.
+    unsafe {
+        let hal = device.as_hal::<Vulkan>()?;
+        let raw = hal.raw_device();
+        let instance = hal.shared_instance().raw_instance();
+        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(KIND);
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: size.width, height: size.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
+            .push_next(&mut external);
+        let image = raw.create_image(&info, None).ok()?;
+        let memory = (|| {
+            let win32 = ash::khr::external_memory_win32::Device::new(instance, raw);
+            let mut allowed = vk::MemoryWin32HandlePropertiesKHR::default();
+            win32.get_memory_win32_handle_properties(KIND, handle.0 as _, &mut allowed).ok()?;
+            let need = raw.get_image_memory_requirements(image);
+            let bits = need.memory_type_bits & allowed.memory_type_bits;
+            let types = instance.get_physical_device_memory_properties(hal.raw_physical_device());
+            let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+            let list = types.memory_types_as_slice().iter().enumerate();
+            let kind = list
+                .filter(|(i, _)| bits >> i & 1 != 0)
+                .max_by_key(|(_, t)| t.property_flags.contains(local))?
+                .0;
+            let mut own = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let mut import = vk::ImportMemoryWin32HandleInfoKHR::default()
+                .handle_type(KIND)
+                .handle(handle.0 as _);
+            import.p_next = std::ptr::from_mut(&mut own).cast();
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(need.size)
+                .memory_type_index(kind as u32)
+                .push_next(&mut import);
+            let memory = raw.allocate_memory(&info, None).ok()?;
+            if raw.bind_image_memory(image, memory, 0).is_err() {
+                raw.free_memory(memory, None);
+                return None;
+            }
+            Some(memory)
+        })();
+        let Some(memory) = memory else {
+            raw.destroy_image(image, None);
+            return None;
+        };
+        let label = Some("Shared scanout");
+        let desc = TextureDescriptor {
+            label,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension,
+            format,
+            usage: TextureUses::COPY_SRC | TextureUses::COPY_DST,
+            memory_flags: MemoryFlags::empty(),
+            view_formats: vec![],
+        };
+        let texture = hal.texture_from_raw(image, &desc, None, TextureMemory::Dedicated(memory));
+        drop(hal);
+        Some(device.create_texture_from_hal::<Vulkan>(
+            texture,
+            &wgpu::TextureDescriptor {
+                label,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension,
+                format,
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            TextureUses::UNINITIALIZED,
+        ))
+    }
+}
+
 fn dx(device: &Device) -> Option<ID3D12Device> {
     // SAFETY: retain a COM reference and leave the wgpu-owned queue alone.
     unsafe {
@@ -118,20 +238,63 @@ fn dx(device: &Device) -> Option<ID3D12Device> {
 
 impl Display {
     pub fn open(ui: Device) -> Option<Self> {
+        Self::open_with(ui, |_| Default::default())
+    }
+    /// Widest and highest picture that the window can show.
+    pub fn limit(&self) -> u32 {
+        self.ui.limits().max_texture_dimension_2d
+    }
+    /// The Wii U renderer needs more of the device than the others.
+    pub fn open_wiiu(ui: Device) -> Option<Self> {
+        Self::open_with(ui, |adapter| wgpu::DeviceDescriptor {
+            label: Some("Wii U"),
+            required_features: aruangcx::wiiu::gpu_features(adapter),
+            required_limits: aruangcx::wiiu::gpu_limits(adapter),
+            ..Default::default()
+        })
+    }
+    fn open_with(
+        ui: Device,
+        desc: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
+    ) -> Option<Self> {
+        Self::open_vulkan(ui.clone(), &desc).or_else(|| Self::open_dx12(ui, &desc))
+    }
+    fn open_vulkan(
+        ui: Device,
+        desc: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
+    ) -> Option<Self> {
+        let mut inst = wgpu::InstanceDescriptor::new_without_display_handle();
+        inst.backends = wgpu::Backends::VULKAN;
+        let adapter = vulkan_adapter(&wgpu::Instance::new(inst), &dx(&ui)?)?;
+        let mut desc = desc(&adapter);
+        desc.required_features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32;
+        let (device, queue) = block_on(adapter.request_device(&desc)).ok()?;
+        let display = Self::start(ui, device, queue)?;
+        // Some drivers offer the extension but refuse a texture of DX12.
+        display.slot(wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 })?;
+        Some(display)
+    }
+    fn open_dx12(
+        ui: Device,
+        desc: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
+    ) -> Option<Self> {
         let target = dx(&ui)?;
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::DX12;
-        let instance = wgpu::Instance::new(desc);
+        let mut inst = wgpu::InstanceDescriptor::new_without_display_handle();
+        inst.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(inst);
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
         }))
         .ok()?;
-        let (device, queue) = block_on(adapter.request_device(&Default::default())).ok()?;
+        let (device, queue) = block_on(adapter.request_device(&desc(&adapter))).ok()?;
         // Cross-adapter heaps have different format and layout requirements.
         if unsafe { dx(&device)?.GetAdapterLuid() != target.GetAdapterLuid() } {
             return None;
         }
+        Self::start(ui, device, queue)
+    }
+    fn start(ui: Device, device: Device, queue: Queue) -> Option<Self> {
         let (tx, rx) = mpsc::sync_channel(6);
         let worker = device.clone();
         std::thread::Builder::new().name("gcn-present".into())
@@ -149,9 +312,18 @@ impl Display {
     pub fn attach(&self, core: &mut aruangcx::GameCube) {
         core.set_gpu_device(&self.device, &self.queue);
     }
+    pub fn attach_wiiu(&self, core: &mut aruangcx::wiiu::WiiU) -> aruangcx::wiiu::Scanout {
+        core.set_gpu(&self.device, &self.queue);
+        aruangcx::wiiu::Scanout::new(&self.device, &self.queue)
+    }
+    pub fn composer(&self) -> aruangcx::wiiu::screens::Composer {
+        aruangcx::wiiu::screens::Composer::new(&self.device, &self.queue)
+    }
     fn slot(&self, size: wgpu::Extent3d) -> Option<Slot> {
-        let writer = dx(&self.device)?;
+        let writer = dx(&self.device);
         let reader = dx(&self.ui)?;
+        // The window makes the texture if the core has no DX12 device.
+        let maker = writer.as_ref().unwrap_or(&reader);
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: size.width as u64,
@@ -163,7 +335,17 @@ impl Display {
                 Count: 1,
                 Quality: 0,
             },
+            // Another API leaves a texture in the common state. The window only copies from
+            // it, and with this flag that needs no change of the state.
+            Flags: match writer {
+                Some(_) => D3D12_RESOURCE_FLAG_NONE,
+                None => D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            },
             ..Default::default()
+        };
+        let state = match writer {
+            Some(_) => D3D12_RESOURCE_STATE_COPY_SOURCE,
+            None => D3D12_RESOURCE_STATE_COMMON,
         };
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -176,24 +358,20 @@ impl Display {
         // in COPY_SOURCE and the writer returns to it before publication.
         unsafe {
             let mut resource: Option<ID3D12Resource> = None;
-            writer
+            maker
                 .CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_SHARED,
                     &desc,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    state,
                     None,
                     &mut resource,
                 )
                 .ok()?;
             let resource = resource?;
-            let handle = writer
+            let handle = maker
                 .CreateSharedHandle(&resource, None, 0x10000000, windows::core::PCWSTR::null())
                 .ok()?;
-            let mut opened: Option<ID3D12Resource> = None;
-            let ok = reader.OpenSharedHandle(handle, &mut opened);
-            let _ = CloseHandle(handle);
-            ok.ok()?;
             let wrap = |dev: &Device, res, usage| {
                 let format = wgpu::TextureFormat::Rgba8Unorm;
                 let dimension = wgpu::TextureDimension::D2;
@@ -214,6 +392,16 @@ impl Display {
                     TextureUses::COPY_SRC,
                 )
             };
+            if writer.is_none() {
+                let writer = open_in_vulkan(&self.device, handle, size);
+                let _ = CloseHandle(handle);
+                let reader = Arc::new(wrap(&self.ui, resource, wgpu::TextureUsages::empty()));
+                return Some(Slot { writer: writer?, reader });
+            }
+            let mut opened: Option<ID3D12Resource> = None;
+            let ok = reader.OpenSharedHandle(handle, &mut opened);
+            let _ = CloseHandle(handle);
+            ok.ok()?;
             Some(Slot {
                 writer: wrap(&self.device, resource, wgpu::TextureUsages::COPY_DST),
                 reader: Arc::new(wrap(&self.ui, opened?, wgpu::TextureUsages::empty())),
@@ -298,9 +486,31 @@ impl Display {
     }
 }
 
+/// The pixels of a texture on the UI device, four bytes each.
+#[cfg(test)]
+pub(super) fn read(device: &Device, queue: &Queue, tex: &Texture) -> Vec<u8> {
+    let (row, rows) = (4 * tex.width(), tex.height());
+    let pitch = row.next_multiple_of(256);
+    let out = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(pitch * rows),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: None };
+    enc.copy_texture_to_buffer(tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo { buffer: &out, layout }, tex.size());
+    let id = queue.submit([enc.finish()]);
+    out.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::Wait { submission_index: Some(id), timeout: None }).unwrap();
+    let bytes = out.slice(..).get_mapped_range().unwrap();
+    bytes.chunks_exact(pitch as usize).flat_map(|line| &line[..row as usize]).copied().collect()
+}
+
 #[cfg(test)]
 #[test]
-#[ignore = "requires a DX12 GPU"]
+#[ignore = "requires a GPU with DX12 and Vulkan"]
 fn gamecube_display_holds_slots_across_resize() {
     let _guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -312,7 +522,19 @@ fn gamecube_display_holds_slots_across_resize() {
     }))
     .unwrap();
     let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
-    let mut display = Display::open(device.clone()).unwrap();
+    for vulkan in [true, false] {
+        let display = match vulkan {
+            true => Display::open_vulkan(device.clone(), |_| Default::default()),
+            false => Display::open_dx12(device.clone(), |_| Default::default()),
+        };
+        holds_slots(display.unwrap(), &device, &queue);
+    }
+    let display = Display::open(device).unwrap();
+    assert!(dx(&display.device).is_none(), "Vulkan comes first");
+}
+
+#[cfg(test)]
+fn holds_slots(mut display: Display, device: &Device, queue: &Queue) {
     let mut held = Vec::new();
     for width in [128, 64, 256, 64] {
         let size = wgpu::Extent3d {

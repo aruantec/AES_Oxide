@@ -51,6 +51,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ steps.resolve.outputs.sha }}
+          persist-credentials: false
 
       # The tag is the single version input. The app reports it through
       # AES_VERSION (updater::current_version: footer + updater). Cargo
@@ -72,9 +73,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/fetch-cores
         with:
-          shared-key: ${{ matrix.os }}
+          gi-token: ${{ secrets.AES_GI_READ_TOKEN }}
 
       - name: Linux system dependencies
         if: runner.os == 'Linux'

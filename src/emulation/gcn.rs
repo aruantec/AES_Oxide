@@ -8,6 +8,11 @@ use aruangcx::{Deinterlace, GameCube, Pad, PresentOpts};
 use eframe::egui;
 #[path = "gcn_saves.rs"]
 mod saves;
+#[path = "gcn_screens.rs"]
+mod screens;
+#[path = "gcn_wiiu.rs"]
+mod wiiu;
+pub(super) use screens::Screens;
 #[cfg(windows)]
 #[path = "gcn_display.rs"]
 mod display;
@@ -115,10 +120,13 @@ pub(super) fn bios_dir() -> std::io::Result<PathBuf> {
 #[derive(Default)]
 struct Shared {
     wii: bool,
+    wii_u: bool,
     ipl: Option<GcnIpl>,
     /// Wii common key candidates for retail discs (typed text or key file
     /// bytes). Handed to the core at load and never logged.
     wii_key: Vec<u8>,
+    /// Folder with the Mii data of the owner's Wii U.
+    mii: Option<PathBuf>,
     #[cfg(all(test, windows))]
     replay: Mutex<Option<replay::Replay>>,
     #[cfg(all(test, windows))]
@@ -135,7 +143,16 @@ struct Shared {
     options: Mutex<(u8, PresentOpts)>,
     active: AtomicU32,
     input: Mutex<Pad>,
-    /// Place in the picture the mouse points the Wii Remote at.
+    /// Clicks of the left (1) and right (2) stick of a Wii U GamePad.
+    clicks: AtomicU32,
+    /// The Wii U title cannot be played without a GamePad.
+    needs_gamepad: AtomicBool,
+    /// Layout of the screens of a Wii U.
+    screens: Mutex<Screens>,
+    /// The touch screen in the picture that is visible now.
+    touch: Mutex<screens::Touch>,
+    /// Place in the picture the mouse points the Wii Remote at, or where it touches the
+    /// GamePad of a Wii U.
     pointer: Mutex<Option<[f32; 2]>>,
     /// The running Wii game needs a Nunchuk.
     nunchuk: AtomicBool,
@@ -152,6 +169,10 @@ pub struct Session {
     shared: Arc<Shared>,
     worker: Option<std::thread::JoinHandle<()>>,
     mouse_armed: bool,
+    /// The state of the small second screen of a Wii U, as for the 3DS.
+    pub overlay: super::n3ds::overlay::Overlay,
+    /// Whether that screen is visible, and how far its animation is, 0 to 1.
+    inset: (bool, f32),
 }
 impl Session {
     pub fn quick_slot(&self) -> u8 {
@@ -184,7 +205,15 @@ impl Session {
     }
     pub fn start(game: &Path, ui: Option<wgpu::Device>, ipl: Option<GcnIpl>, wii: bool,
                  wii_key: Vec<u8>) -> Result<Self, String> {
-        let shared = Arc::new(Shared { ipl, wii, wii_key, ..Shared::default() });
+        Self::start_inner(game, ui, Shared { ipl, wii, wii_key, ..Shared::default() })
+    }
+    /// `mii` is the setting for the folder with the Mii data of a console.
+    pub fn start_wiiu(game: &Path, ui: Option<wgpu::Device>, keys: Vec<u8>, mii: &str) -> Result<Self, String> {
+        let mii = mii_dir(mii);
+        Self::start_inner(game, ui, Shared { wii_u: true, wii_key: keys, mii, ..Shared::default() })
+    }
+    fn start_inner(game: &Path, ui: Option<wgpu::Device>, settings: Shared) -> Result<Self, String> {
+        let shared = Arc::new(settings);
         let state = shared.clone();
         let path = game.to_owned();
         let worker = std::thread::Builder::new()
@@ -205,6 +234,8 @@ impl Session {
             gamepad: psx::Gamepad::new(),
             worker: Some(worker),
             mouse_armed: false,
+            overlay: Default::default(),
+            inset: (false, 0.),
             shared,
         })
     }
@@ -248,6 +279,7 @@ impl Session {
                 }
             }
         });
+        if self.shared.wii_u { return changed; }
         ui.menu_button("GameCube Filters", |ui| {
             changed |= ui.checkbox(&mut r.gcn_smooth, "Smoothing").changed();
             changed |= ui.checkbox(&mut r.gcn_aa, "Anti-aliasing").changed();
@@ -273,13 +305,50 @@ impl Session {
         }
         changed
     }
-    pub fn is_wii(&self) -> bool {
-        self.shared.wii
+    pub fn uses_pointer(&self) -> bool {
+        self.shared.wii || self.shared.wii_u
+    }
+    pub fn wii_u(&self) -> bool {
+        self.shared.wii_u
+    }
+    pub fn needs_gamepad(&self) -> bool {
+        self.shared.needs_gamepad.load(Relaxed)
+    }
+    pub fn set_screens(&self, screens: Screens) {
+        *self.shared.screens.lock().unwrap() = screens;
+    }
+    /// Whether the right stick of the gamepad or its key is pressed.
+    pub fn r3(&self, ui: &egui::Ui) -> bool {
+        let held = self.gamepad.dualshock_buttons();
+        ui.input(|i| wiiu::stick_clicks(held, |key| i.focused && !i.modifiers.command && i.key_down(key))[1])
+    }
+    /// Lays out the screens of a Wii U after the settings. R3 enlarges the small one. Call it
+    /// in each frame of the window with the time since the last one, true while it moves.
+    pub fn arrange(&mut self, cfg: &crate::settings::Emulation, r3: bool, enabled: bool, dt: f32) -> bool {
+        let mut screens = Screens::from_settings(cfg, self.needs_gamepad());
+        self.inset.0 = screens.layout == super::retro_layout::Layout::Overlay;
+        if !self.inset.0 && self.overlay.enlarged() {
+            self.overlay.toggle();
+        }
+        self.overlay.gamepad(enabled && self.inset.0, if r3 { aruanps2::pad::BTN_R3 } else { 0 });
+        let goal: f32 = if self.overlay.enlarged() { 1. } else { 0. };
+        let step = dt / 0.2;
+        self.inset.1 = if self.inset.0 { goal.clamp(self.inset.1 - step, self.inset.1 + step) } else { 0. };
+        screens.large = crate::ease_in_out_cubic(self.inset.1);
+        self.set_screens(screens);
+        self.inset.0 && self.inset.1 != goal
+    }
+    /// Place that the game gets for the mouse at `p`: in the picture for a Wii Remote, on
+    /// the touch screen for a GamePad, which the TV counts as too.
+    pub fn pointer_at(&self, map: (egui::Rect, egui::Rect), p: egui::Pos2) -> Option<[f32; 2]> {
+        let pos = wii_aim(map, p)?;
+        if self.shared.wii_u { self.shared.touch.lock().unwrap().at(pos) } else { Some(pos) }
     }
     pub fn release_input(&mut self) {
         self.mouse_armed = false;
         *self.shared.pointer.lock().unwrap() = None;
         *self.shared.input.lock().unwrap() = Pad::default();
+        self.shared.clicks.store(0, Relaxed);
         self.shared.turbo.store(false, Relaxed);
     }
     pub fn input(&mut self, ui: &egui::Ui, map: Option<(egui::Rect, egui::Rect)>) {
@@ -287,10 +356,10 @@ impl Session {
         let (main, c) = self.gamepad.sticks();
         let held = self.gamepad.dualshock_buttons();
         let nunchuk = self.shared.nunchuk.load(Relaxed);
-        let pos = if self.shared.wii {
+        let pos = if self.uses_pointer() {
             ui.input(|i| i.pointer.hover_pos().filter(|_| i.focused))
                 .filter(|&p| crate::input_gate::pointer_free(ui.ctx(), ui.layer_id(), p))
-                .and_then(|p| wii_aim(map?, p))
+                .and_then(|p| self.pointer_at(map?, p))
         } else {
             None
         };
@@ -307,7 +376,17 @@ impl Session {
                     pad.buttons |= aruangcx::buttons::Z;
                 }
             }
-            if self.shared.wii {
+            if self.shared.wii_u {
+                wiiu::shoulders(&mut pad, held, |key| !i.modifiers.command && i.key_down(key));
+                let [l, r] = wiiu::stick_clicks(held, |key| !i.modifiers.command && i.key_down(key));
+                // R3 belongs to the small screen while there is one.
+                let r = r && !self.inset.0;
+                self.shared.clicks.store(l as u32 | (r as u32) << 1, Relaxed);
+                let pressed = i.pointer.primary_pressed();
+                let held = crate::input_gate::held_gesture(&mut self.mouse_armed, pressed,
+                    i.pointer.primary_down(), pos.is_some());
+                *self.shared.pointer.lock().unwrap() = pos.filter(|_| pressed || held);
+            } else if self.shared.wii {
                 let pressed = i.pointer.primary_pressed();
                 let click = crate::input_gate::held_gesture(&mut self.mouse_armed, pressed,
                     i.pointer.primary_down(), pos.is_some());
@@ -329,7 +408,7 @@ impl Session {
             for k in [C, V, D, I, J, K, L, T] {
                 i.consume_key(egui::Modifiers::NONE, k);
             }
-            if nunchuk {
+            if nunchuk || self.shared.wii_u {
                 for k in [Backspace, F, H] {
                     i.consume_key(egui::Modifiers::NONE, k);
                 }
@@ -600,7 +679,37 @@ pub(super) fn wii_key_count(setting: &str) -> usize {
     aruangcx::wii_key_candidates(&wii_key_source(setting))
 }
 
+/// Shows the files on the SD card of the Wii U, which are in a folder of AES.
+pub(super) fn open_sd_card() -> std::io::Result<()> {
+    let root = bios_root().ok_or(std::io::ErrorKind::NotFound)?;
+    let dir = std::path::absolute(wiiu::sd_dir(&root))?;
+    std::fs::create_dir_all(&dir)?;
+    let manager = if cfg!(windows) { "explorer.exe" }
+        else if cfg!(target_os = "macos") { "open" }
+        else { "xdg-open" };
+    std::process::Command::new(manager).arg(dir).spawn().map(drop)
+}
+
+/// The same as `wii_key_count` for the keys of Wii U disc images.
+pub(super) fn wiiu_key_count(setting: &str) -> usize {
+    aruangcx::wiiu::key_count(&wii_key_source(setting))
+}
+
+/// The folder of the Mii data setting, if there is one.
+fn mii_dir(setting: &str) -> Option<PathBuf> {
+    let setting = setting.trim().trim_matches('"');
+    (!setting.is_empty()).then(|| PathBuf::from(setting))
+}
+
+/// Usable files with Mii data in the folder of the setting, for its status.
+pub(super) fn mii_file_count(setting: &str) -> usize {
+    mii_dir(setting).map_or(0, |dir| aruangcx::wiiu::mii_files(&dir))
+}
+
 fn run(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>) -> Result<(), String> {
+    if s.wii_u {
+        return wiiu::run(game, s, gpu, _ui);
+    }
     let mut core = if s.wii && game.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dol")) {
         GameCube::load_wii_dol(game)?
     } else {
@@ -876,6 +985,23 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn mii_setting_counts_usable_files_only() {
+        assert_eq!((mii_dir("  "), mii_file_count("")), (None, 0));
+        let dir = std::env::temp_dir().join(format!("aes-mii-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let setting = format!("\"{}\"", dir.display());
+        assert_eq!(mii_dir(&setting), Some(dir.clone()));
+        assert_eq!(mii_file_count(&setting), 0);
+        // Synthetic files: one with the identifier of the format and one without.
+        let mut data = vec![0; 0x5000];
+        fs::write(dir.join("FFLResHigh.dat"), &data).unwrap();
+        data[..4].copy_from_slice(b"FFRA");
+        fs::write(dir.join("FFLResMiddle.dat"), &data).unwrap();
+        assert_eq!(mii_file_count(&setting), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn wii_key_setting_accepts_typed_keys_and_key_files() {
         // Synthetic test keys only.
         assert!(wii_key_source("  ").is_empty());
@@ -890,6 +1016,10 @@ mod tests {
         fs::write(&text, "Normal: 101112131415161718191a1b1c1d1e1f\nOther: 202122232425262728292a2b2c2d2e2f\n").unwrap();
         assert_eq!(wii_key_source(&raw.to_string_lossy()), vec![7u8; 16]);
         assert_eq!(wii_key_count(&format!("\"{}\"", text.display())), 2);
+        // The same kinds of setting hold the keys of Wii U discs.
+        assert_eq!(wiiu_key_count(""), 0);
+        assert_eq!(wiiu_key_count(&text.to_string_lossy()), 2);
+        assert_eq!(wiiu_key_count(&text.with_file_name("missing.txt").to_string_lossy()), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -980,6 +1110,76 @@ mod tests {
     }
 
     #[test]
+    fn wiiu_r3_enlarges_the_small_screen_where_a_title_needs_it() {
+        use crate::settings::Emulation;
+        let mut session = Session {
+            shared: Arc::new(Shared { wii_u: true, ..Default::default() }),
+            game: PathBuf::new(), gamepad: psx::Gamepad::new(),
+            worker: None, mouse_armed: false,
+            overlay: Default::default(), inset: (false, 0.),
+        };
+        let layout = super::super::n3ds::pack_layout(super::super::retro_layout::Layout::Overlay, false);
+        let cfg = Emulation { wiiu_layout: layout, ..Default::default() };
+        let large = |s: &Session| s.shared.screens.lock().unwrap().large;
+        // A title that does not need the GamePad shows the TV alone, and R3 stays its own.
+        assert!(!session.arrange(&cfg, true, true, 0.1));
+        assert_eq!(*session.shared.screens.lock().unwrap(), Screens::default());
+        assert!(!session.inset.0);
+        session.arrange(&cfg, false, true, 0.1);
+
+        session.shared.needs_gamepad.store(true, Relaxed);
+        session.arrange(&cfg, false, true, 0.1);
+        assert!(session.inset.0 && large(&session) == 0.);
+        // One press moves it in 0.2 s, however long the button is down.
+        assert!(session.arrange(&cfg, true, true, 0.1));
+        assert_eq!(large(&session), 0.5);
+        assert!(!session.arrange(&cfg, true, true, 0.1) && large(&session) == 1.);
+        session.arrange(&cfg, false, true, 0.1);
+        // In a menu the button does nothing.
+        session.arrange(&cfg, true, false, 0.1);
+        session.arrange(&cfg, false, true, 0.1);
+        assert_eq!(large(&session), 1.);
+        session.arrange(&cfg, true, true, 0.2);
+        assert_eq!(large(&session), 0.);
+    }
+
+    #[test]
+    fn wiiu_mouse_touches_on_either_screen() {
+        use super::super::retro_layout::Layout;
+        use egui::{Context, Event, PointerButton, RawInput, Rect, pos2};
+        let ctx = Context::default();
+        let image = Rect::from_min_max(pos2(0., 0.), pos2(640., 720.));
+        let uv = Rect::from_min_max(pos2(0., 0.), pos2(1., 1.));
+        let mut session = Session {
+            shared: Arc::new(Shared { wii_u: true, ..Default::default() }),
+            game: PathBuf::new(), gamepad: psx::Gamepad::new(),
+            worker: None, mouse_armed: false,
+            overlay: Default::default(), inset: (false, 0.),
+        };
+        let layout = Screens { layout: Layout::Default, ..Default::default() };
+        *session.shared.touch.lock().unwrap() = layout.touch(layout.plan(1280).as_ref());
+        let frame = |s: &mut Session, events: Vec<Event>| {
+            let input = RawInput { screen_rect: Some(image), events, focused: true, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| s.input(ui, Some((image, uv))));
+            *s.shared.pointer.lock().unwrap()
+        };
+        let click = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        let (tv, pad) = (pos2(320., 180.), pos2(160., 540.));
+        frame(&mut session, vec![Event::PointerMoved(tv)]);
+        assert_eq!(frame(&mut session, vec![click(tv, true)]), Some([0.5, 0.5]));
+        assert_eq!(frame(&mut session, vec![click(tv, false)]), None);
+        frame(&mut session, vec![Event::PointerMoved(pad)]);
+        assert_eq!(frame(&mut session, vec![click(pad, true)]), Some([0.25, 0.5]));
+        // A line follows the mouse until the button is up.
+        assert_eq!(frame(&mut session, vec![Event::PointerMoved(pos2(480., 630.))]), Some([0.75, 0.75]));
+        assert_eq!(frame(&mut session, vec![click(pad, false)]), None);
+        // Beside the picture there is nothing to touch.
+        assert!(session.pointer_at((image, uv), pos2(700., 100.)).is_none());
+    }
+
+    #[test]
     fn wii_mouse_aims_clicks_and_yields_to_the_stick() {
         use egui::{Context, Event, PointerButton, RawInput, Rect, pos2};
         let ctx = Context::default();
@@ -989,6 +1189,7 @@ mod tests {
             shared: Arc::new(Shared { wii: true, ..Default::default() }),
             game: PathBuf::new(), gamepad: psx::Gamepad::new(),
             worker: None, mouse_armed: false,
+            overlay: Default::default(), inset: (false, 0.),
         };
         let frame = |s: &mut Session, events: Vec<Event>| {
             let input = RawInput { screen_rect: Some(image), events, focused: true, ..Default::default() };

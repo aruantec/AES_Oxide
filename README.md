@@ -13,6 +13,26 @@ AES Oxide brings console games, arcade games and music into one desktop library.
 system, launch a game from its box art and pick up where you left off with a save state.
 Switch to the music player to play an album or watch a visualizer react to the sound.
 
+## AruanGI (Aruan Game Intelligence)
+
+Open a system or import games to start background matching. The metadata editor
+shows game details, modes and a source link. Look in the images tab for Banner
+and Gameplay images when the catalogue supplies them. The carousel updates as
+missing titles and covers arrive. Select a game to see its banner fade in behind
+the cover. If there is no banner, AES uses a gameplay image or keeps the usual
+glow. Manual edits are preserved.
+
+AES uses its existing ROM databases, then checks the system and title against
+[GameDB](https://github.com/LizardByte/GameDB). The new online adapter requests
+short title buckets, game IDs and IGDB image files. Set `ARUANGI_OFFLINE=1` to
+limit this adapter to cached data. Existing AES cover searches remain separate.
+The local cover model compares small image samples from labelled examples.
+If a match is ambiguous, AES leaves the existing metadata alone.
+
+Cargo pins [AruanGI](https://github.com/aruantec/AES_GI) in `Cargo.lock`.
+After pushing an AruanGI update, run `cargo update -p aruangi` in AES and
+commit the updated lockfile to use that revision in CI.
+
 ## Licensing
 
 The AES Oxide frontend uses the [MIT License](LICENSE). The embedded
@@ -76,6 +96,27 @@ from 100% to 200% to resize the text, panel and graph across systems.
 AES switches to the game view during startup. The status shows the current
 stage. For PSX ZIP and 7z discs the progress bar measures extracted bytes.
 Other loaders show activity until the first frame arrives.
+
+## PlayStation HD textures
+
+In a built-in AruanPSX session, open **Render Settings → PlayStation → HD Textures**.
+Choose a fixed **2×** or higher internal resolution for testing. Auto also
+works while the scaled GPU renderer is active.
+
+1. Enable **Dump textures** and visit the scene you want to change. Turn
+   dumping off afterwards. Animated pages can generate many files.
+2. Select **Open dumps** and copy a PNG into **Open replacements**. Each
+   256×256 page can contain several textures. Keep its filename, transparency
+   and layout. Enlarge the whole square by an integer factor from 1 to 16.
+3. Enable **Texture replacement**. AES checks active pages for changes
+   during play. Delete the replacement or switch it off to see the original.
+
+AES saves the replacement preference. Dumping resets when the game closes.
+The folders live under `Emulators/PSX/AruanPSX/textures/<game name>/` in
+the AES data folder. The filename identifies the page contents and palette,
+so changing either can produce a new file. Replacement affects textured
+GPU draws only. Native 1× rendering, video playback and savestates keep
+the original game data.
 
 ## Compressed PlayStation discs
 
@@ -396,7 +437,9 @@ with Avalonia UI.
 
 Cargo fetches the embedded cores from their GitHub repositories at the
 revisions recorded in `Cargo.lock`. A fresh checkout needs network access
-for the initial fetch. No sibling repositories are required.
+for the initial fetch and Git read access to the private `aruantec/AES_GI`
+repository. Sign in with your Git credential manager before building.
+No sibling repositories are required. The compiled app needs no GitHub credentials.
 
 ```powershell
 cargo test --release --locked
@@ -407,6 +450,15 @@ cargo build --release --locked
 
 App data (settings, metadata/cover caches, stream cache) lives under
 `%LOCALAPPDATA%\AES_Oxide`.
+
+### GitHub Actions
+
+The Build and Release workflows use the `AES_GI_READ_TOKEN` Actions secret
+in `AES_Oxide`. Create a fine-grained GitHub token for `aruantec/AES_GI`
+only, with read-only **Contents** permission. Set the secret before pushing
+and replace it before the token expires. Only the dependency fetch step
+receives it. Builds skip fork pull requests and Dependabot runs because
+they lack the secret. Shared caches contain only public Cargo registry data.
 
 ## Testing
 

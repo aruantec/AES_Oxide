@@ -25,8 +25,8 @@ The network was trained on procedurally generated patterns.
 
 ### MIT terms for the frontend and MIT-licensed core revisions
 
-The following terms apply to the AES Oxide frontend and to earlier core
-revisions released under MIT by aruantec.
+The following terms apply to the AES Oxide frontend, AruanGI (Aruan Game
+Intelligence) and earlier core revisions released under MIT by aruantec.
 
 MIT License
 

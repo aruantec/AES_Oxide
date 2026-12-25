@@ -20,6 +20,17 @@ pub(super) fn publish(inset: &Inbox, top: &[u32], bottom: &[u32], k: usize, swap
     *inset.lock().unwrap_or_else(|p| p.into_inner()) = Some((swapped, image));
 }
 
+/// Width and opacity of the second screen, 0 to 1, at rest or enlarged.
+pub(crate) fn measures(cfg: ThreeDsOverlay, large: bool) -> (f32, f32) {
+    // A useful enlargement even when the resting size was set near its maximum.
+    let width = cfg.width.clamp(12, 45) as f32;
+    let opacity = cfg.opacity.clamp(10, 100) as f32;
+    (
+        if large { (width * 1.5).clamp(32., 65.) } else { width } / 100.,
+        if large { opacity.max(95.) } else { opacity } / 100.,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct View {
     width: f32,
@@ -36,14 +47,8 @@ impl View {
             BottomLeft => Vec2::Y,
             BottomRight => Vec2::splat(1.),
         };
-        // A useful enlargement even when the resting size was set near its maximum.
-        let width = cfg.width.clamp(12, 45) as f32;
-        let opacity = cfg.opacity.clamp(10, 100) as f32;
-        Self {
-            width: if large { (width * 1.5).clamp(32., 65.) } else { width } / 100.,
-            opacity: if large { opacity.max(95.) } else { opacity } / 100.,
-            anchor,
-        }
+        let (width, opacity) = measures(cfg, large);
+        Self { width, opacity, anchor }
     }
 
     fn interpolate(self, to: Self, t: f32) -> Self {

@@ -10,6 +10,29 @@ const SPINNER_SPOKES: usize = 12;
 const UNPLAYED: Color32 = Color32::from_gray(84);
 const INDICATOR: Color32 = Color32::WHITE;
 
+struct DesignPalette {
+    from: [Color32; 4],
+    to: [Color32; 4],
+    phase: f32,
+}
+
+impl DesignPalette {
+    fn current(&self) -> [Color32; 4] {
+        let t = self.phase * self.phase * (3. - 2. * self.phase);
+        std::array::from_fn(|i| self.from[i].lerp_to_gamma(self.to[i], t))
+    }
+
+    fn at([start, pin, near, far]: [Color32; 4], t: f32, progress: f32) -> Color32 {
+        if t <= progress {
+            start.lerp_to_gamma(pin, t / progress.max(f32::EPSILON))
+        } else {
+            let ahead = t - progress;
+            let tail = near.lerp_to_gamma(far, (ahead / (1. - progress)).sqrt());
+            pin.lerp_to_gamma(tail, (ahead / 0.028).min(1.))
+        }
+    }
+}
+
 struct WaveColors {
     start: Color32,
     tint: Color32,
@@ -172,6 +195,7 @@ impl Fill {
 #[derive(Default)]
 pub struct WaveformBar {
     fill: Option<Fill>,
+    design: Option<DesignPalette>,
     scrub: Option<f64>,
     /// Released scrub target shown until the player reports it — seek
     /// applies asynchronously, so reverting to `position` instantly
@@ -188,6 +212,22 @@ impl WaveformBar {
         self.fill = Some(Fill::default());
         self.pending = None;
         self.scrub = None;
+    }
+
+    // Both waveform views read the same transition. Never alter the song
+    // palette or touch the volume and seek sliders in the compact player.
+    pub fn set_design_palette(&mut self, target: Option<[Color32; 4]>, dt: f32) {
+        let Some(to) = target else {
+            self.design = None;
+            return;
+        };
+        let p = self.design.get_or_insert(DesignPalette { from: to, to, phase: 1. });
+        if p.to != to {
+            p.from = p.current();
+            p.to = to;
+            p.phase = 0.;
+        }
+        p.phase = (p.phase + dt / 0.4).min(1.);
     }
 
     // Tick once per app frame, including during transitions where both
@@ -220,6 +260,7 @@ impl WaveformBar {
         s: f32,
     ) -> Option<f64> {
         let colors = WaveColors::new(accent);
+        let design = self.design.as_ref().map(DesignPalette::current);
         let mut seek = None;
         let painter = ui.painter();
         let font = FontId::proportional(22. * s);
@@ -297,11 +338,11 @@ impl WaveformBar {
             let height = (0.075 + level * 0.695) * h;
             let t = (i as f32 + 0.5) / count as f32;
             let x = rect.left() + t * rect.width();
-            let color = colors.at(t, progress);
+            let color = design.map_or_else(|| colors.at(t, progress), |p| DesignPalette::at(p, t, progress));
             let bar = Rect::from_center_size(Pos2::new(x, center_y), Vec2::new(width, height));
             p.rect_filled(bar, width.min(height) * 0.5, color.gamma_multiply(alpha));
 
-            if color != UNPLAYED {
+            if color != UNPLAYED && (design.is_none() || t <= progress) {
                 let idx = glow.vertices.len() as u32;
                 let edge = (i.min(count - 1 - i) as f32 * 0.5).min(1.);
                 let lit = color.gamma_multiply((0.035 + 0.155 * level) * alpha * edge);
@@ -327,7 +368,7 @@ impl WaveformBar {
         let pin = Pos2::new(indicator_x, rect.top() + h * 0.09);
         let stem = Rect::from_min_max(Pos2::new(pin.x - 1.9 * s, pin.y),
             Pos2::new(pin.x + 1.9 * s, rect.bottom()));
-        let halo = colors.tint;
+        let halo = design.map_or(colors.tint, |p| p[1]);
         for (r, strength) in [(11., 0.07), (6., 0.16), (3., 0.32)] {
             let tint = halo.gamma_multiply(alpha * strength);
             painter.rect_filled(stem.expand2(Vec2::new(r * s, 0.)), r * s, tint);
@@ -513,6 +554,22 @@ impl WaveformBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn design_palette_blends_and_preserves_played_contrast() {
+        let mut bar = WaveformBar::new();
+        let a = [Color32::RED, Color32::LIGHT_RED, Color32::DARK_RED, UNPLAYED];
+        let b = [Color32::BLUE; 4];
+        bar.set_design_palette(Some(a), 0.);
+        assert_eq!(DesignPalette::at(a, 0.5, 0.5), a[1]);
+        assert_eq!(DesignPalette::at(a, 1., 0.5), a[3]);
+        bar.set_design_palette(Some(b), 0.2);
+        assert_eq!(bar.design.as_ref().unwrap().current()[0], a[0].lerp_to_gamma(b[0], 0.5));
+        bar.set_design_palette(Some(b), 0.2);
+        assert_eq!(bar.design.as_ref().unwrap().current(), b);
+        bar.set_design_palette(None, 0.);
+        assert!(bar.design.is_none());
+    }
 
     #[test]
     fn waveform_mirrors_full_width_bars_at_both_player_sizes() {

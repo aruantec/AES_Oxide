@@ -71,7 +71,7 @@ fn save_cached_title(rom: &Path, title: &str) {
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let tmp = p.with_extension("tmp");
+    let tmp = p.with_extension("title.tmp");
     if std::fs::write(&tmp, title).is_ok() {
         let _ = std::fs::rename(&tmp, &p);
     }
@@ -82,12 +82,22 @@ fn save_cover(rom: &Path, bytes: &[u8]) -> Option<PathBuf> {
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let tmp = p.with_extension("tmp");
+    let tmp = p.with_extension("img.tmp");
     if std::fs::write(&tmp, bytes).is_err() {
         return None;
     }
     std::fs::rename(&tmp, &p).ok()?;
     Some(p)
+}
+
+// A manual pick may have landed while an online request was in flight.
+fn save_auto_cover(rom: &Path, bytes: &[u8]) -> Option<PathBuf> {
+    let _guard = intelligence::COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = load_meta(rom).unwrap_or_default();
+    if cover_is_manual(&doc) {
+        return cover_path(rom).is_file().then(|| cover_path(rom));
+    }
+    save_cover(rom, bytes)
 }
 
 /// Lazily inflates a gzip'd title database (build.rs compresses
@@ -999,8 +1009,14 @@ pub(crate) fn ps4_ids(path: &Path) -> (Option<String>, Option<String>) {
 /// `{key}.title` resolved name) so the resolver starts over. The
 /// `.meta` doc and `.k*` editor images are user data — preserved.
 pub fn clear_cache(rom: &Path) {
-    let _ = std::fs::remove_file(cover_path(rom));
-    let _ = std::fs::remove_file(meta_path(rom));
+    let _guard = intelligence::COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = load_meta(rom).unwrap_or_default();
+    if !cover_is_manual(&doc) {
+        let _ = std::fs::remove_file(cover_path(rom));
+    }
+    if !doc.user_edited {
+        let _ = std::fs::remove_file(meta_path(rom));
+    }
 }
 
 /// Files a disc descriptor references — the scanner collapses these
@@ -1940,10 +1956,14 @@ fn fbn_title(path: &Path) -> Option<String> {
 // ------------------------------------------------------------------
 
 mod arcade_art;
+pub(super) mod intelligence;
 
 fn arcade_title(path: &Path) -> Option<String> {
     arcade_local_title(path).or_else(|| arcade_art::title(path))
-        .or_else(|| hash_db_resolve_file(path, &["arcade.json"]))
+        // The Arcade library includes the former FBNeo section. Read
+        // the archive once for both catalogs; repacks can differ bytewise.
+        .or_else(|| hash_db_resolve_file(path, &["arcade.json", "fbn.json"]))
+        .or_else(|| arcade_art::cps_title(path).map(str::to_owned))
 }
 
 fn arcade_local_title(path: &Path) -> Option<String> {
@@ -4141,6 +4161,64 @@ fn n64_game_code_in(head: &[u8]) -> Option<String> {
         .then(|| code.iter().map(|&b| b as char).collect())
 }
 
+/// GameTDB's six-character key includes both the region and the publisher.
+/// Refuse to construct a lookup from the filename or an unverified header.
+fn gamecube_id(path: &Path) -> Option<String> {
+    let hdr = dolphin_disc_header(path)?;
+    if hdr[0x1C..0x20] != GC_DISC_MAGIC.to_be_bytes()
+        || !hdr[..6].iter().all(u8::is_ascii_alphanumeric)
+    {
+        return None;
+    }
+    Some(std::str::from_utf8(&hdr[..6]).ok()?.to_ascii_uppercase())
+}
+
+fn gamecube_title(path: &Path) -> Option<String> {
+    let title = dolphin_disc_title(path)?;
+    // Some discs store only a subtitle. Expand it only if the English
+    // serial sibling agrees with the entire subtitle, never by prefix alone.
+    if let Some(id) = gamecube_id(path) {
+        let serial = format!("{}E", &id[..3]);
+        for candidate in serial_names("GCN", &serial) {
+            let full = natural_title(&candidate);
+            if full.split_once(": ").is_some_and(|(_, sub)| sub.eq_ignore_ascii_case(&title)) {
+                return Some(full);
+            }
+        }
+    }
+    Some(title)
+}
+
+fn gamecube_cover(agent: &ureq::Agent, path: &Path, cancel: &std::sync::atomic::AtomicBool) -> Option<PathBuf> {
+    let id = gamecube_id(path)?;
+    let locale = match id.as_bytes()[3] {
+        b'D' => "DE", b'F' => "FR", b'I' => "IT", b'S' => "ES", b'J' => "JA",
+        b'E' => "US", b'P' => "EN", b'K' => "KO", b'A' => "EN", _ => return None,
+    };
+    let url = format!("https://art.gametdb.com/wii/coverfullHQ/{locale}/{id}.png");
+    let bytes = agent.get(&url).header("User-Agent", "AES_Oxide").call().ok()?
+        .body_mut().with_config().limit(5 * 1024 * 1024).read_to_vec().ok()?;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+    // Standard GameTDB DVD wrap: back 484, spine 56, front 484.
+    let reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
+    if reader.into_dimensions().ok()? != (1024, 680) { return None; }
+    let wrap = image::load_from_memory(&bytes).ok()?;
+    let mut front = std::io::Cursor::new(Vec::new());
+    wrap.crop_imm(540, 0, 484, 680).write_to(&mut front, image::ImageFormat::Png).ok()?;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+    let title = gamecube_title(path);
+    let _guard = intelligence::COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = load_meta(path).unwrap_or_default();
+    if cover_is_manual(&doc) || doc.user_edited || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let saved = save_cover(path, front.get_ref())?;
+    if let Some(title) = title {
+        intelligence::remember(path, "Nintendo GameCube", &title, Some(front.get_ref()));
+    }
+    Some(saved)
+}
+
 /// GameCube/Wii disc game code — the first four chars of the volume
 /// header's game id ("GZLE01" → "GZLE"), the Redump serial core.
 fn dolphin_game_code(path: &Path) -> Option<String> {
@@ -4166,7 +4244,6 @@ fn cover_queries(title: &str, platform: &str) -> Vec<String> {
     for q in [
         format!("{title} {platform} cover"),
         format!("{title} {platform} box art"),
-        format!("{title} cover"),
     ] {
         let q = q.split_whitespace().collect::<Vec<_>>().join(" ");
         if !q.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(&q)) {
@@ -4495,7 +4572,7 @@ fn web_image_fetch(
         reachable = true;
         match pick_cover(agent, &candidates, aspects, cancel) {
             Some((b, CoverClass::Good)) => {
-                return (ok().then(|| save_cover(rom, &b)).flatten(), true);
+                return (ok().then(|| save_auto_cover(rom, &b)).flatten(), true);
             }
             Some((b, c)) => {
                 if fallback.as_ref().is_none_or(|(_, f)| c.rank() < f.rank()) {
@@ -4505,7 +4582,7 @@ fn web_image_fetch(
             None => {}
         }
     }
-    let saved = fallback.and_then(|(b, _)| ok().then(|| save_cover(rom, &b)).flatten());
+    let saved = fallback.and_then(|(b, _)| ok().then(|| save_auto_cover(rom, &b)).flatten());
     (saved, reachable)
 }
 
@@ -4908,8 +4985,27 @@ pub fn spawn_resolver(
     let platform_name = search_platform(&section_key, platform_name);
     let items = std::sync::Arc::new(items);
     let cursor = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Keep catalog requests off the fast path for cached carousel cards.
+    let (catalog, jobs) = mpsc::channel::<(PathBuf, Option<String>, bool)>();
+    let jobs = std::sync::Arc::new(std::sync::Mutex::new(jobs));
+    for _ in 0..2.min(items.len()) {
+        let (jobs, tx, key, platform, cancel) = (
+            jobs.clone(), tx.clone(), section_key.clone(), platform_name.clone(), cancel.clone(),
+        );
+        std::thread::Builder::new().name("aruangi".into()).spawn(move || {
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(8))).build().into();
+            while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok((path, title, has_cover)) = job else { break };
+                if let Some(update) = intelligence::enrich(&agent, &key, &platform, &path, title.as_deref(), has_cover, &cancel)
+                    && tx.send(update).is_err() { break; }
+            }
+        }).expect("AruanGI worker");
+    }
     let workers = 6usize.min(items.len());
     for _ in 0..workers {
+        let catalog = catalog.clone();
         let (tx, items, cursor, key, platform, cancel) = (
             tx.clone(),
             items.clone(),
@@ -4946,11 +5042,13 @@ pub fn spawn_resolver(
                         cover: None,
                         cover_replaced: false,
                     });
+                    let job = (path, info.title.clone(), info.cover.is_some());
                     if key == "ARCADE" || info.title.is_some() || info.cover.is_some() {
                         if tx.send(info).is_err() {
                             break;
                         }
                     }
+                    let _ = catalog.send(job);
                 }
             })
             .expect("emu-meta resolver thread");
@@ -4964,6 +5062,15 @@ pub fn spawn_resolver(
 /// mirror for the dead thumbnail CDN.
 const COVER_REV: u32 = 1;
 const ARCADE_COVER_REV: u32 = 2;
+const GCN_COVER_REV: u32 = 2;
+
+fn cover_revision(section: &str) -> u32 {
+    match section {
+        "ARCADE" => ARCADE_COVER_REV,
+        "GCN" => GCN_COVER_REV,
+        _ => COVER_REV,
+    }
+}
 /// Bumped when an auto title reader improves (3DS: the long SMDH
 /// title); a stale auto title re-resolves once.
 const TITLE_REV: u32 = 1;
@@ -4985,15 +5092,20 @@ fn resolve_one(
     // title from an older reader (the short SMDH title) is re-read
     // once — the binary inspection replaces both (Lacrima's self-
     // heal). User-edited titles are never touched.
-    let sidecar = cached_title(path);
+    let sidecar = if doc.user_edited && !doc.title.trim().is_empty() {
+        Some(doc.title.clone())
+    } else {
+        cached_title(path)
+    };
     let stale_arcade = section_key == "ARCADE" && !doc.user_edited
         && (doc.cover_rev < ARCADE_COVER_REV || sidecar.as_ref().is_some_and(|s| {
             path.file_stem().and_then(|v| v.to_str()).is_some_and(|id| id.eq_ignore_ascii_case(s))
         }));
+    let stale_gcn = section_key == "GCN" && !doc.user_edited && doc.cover_rev < GCN_COVER_REV;
     let stale_3ds = section_key == "3DS" && !doc.user_edited && doc.title_rev < TITLE_REV;
     let title = sidecar
         .clone()
-        .filter(|t| !stale_arcade && (section_key != "3DS" || (!looks_like_3ds_product_code(t) && !stale_3ds)))
+        .filter(|t| !stale_arcade && !stale_gcn && (section_key != "3DS" || (!looks_like_3ds_product_code(t) && !stale_3ds)))
         .or_else(|| {
             let t = match section_key {
                 "X360" => x360_title(path),
@@ -5002,7 +5114,8 @@ fn resolve_one(
                 "PS2" => ps2_title(path),
                 // GC + Wii share Dolphin's volume-header reader — the
                 // disc magic picks the console, not the section.
-                "GCN" | "WII" => dolphin_disc_title(path),
+                "GCN" => gamecube_title(path),
+                "WII" => dolphin_disc_title(path),
                 // Wii U installed folders carry meta.xml; bare files
                 // resolve via their package dir or stem.
                 "WIIU" => wiiu_title(path),
@@ -5049,10 +5162,10 @@ fn resolve_one(
     let manual = cover_is_manual(&doc);
     let have = cached.exists();
     let arcade = section_key == "ARCADE";
-    let revision = if arcade { ARCADE_COVER_REV } else { COVER_REV };
+    let revision = cover_revision(section_key);
     let local_arcade = (arcade && !(manual && have)).then(|| arcade_local_cover(path)).flatten();
     let keep = have && (manual || (doc.cover_rev >= revision
-        && if arcade {
+        && if arcade || section_key == "GCN" {
             std::fs::read(&cached).is_ok_and(|bytes| is_cover_image(&bytes))
         } else { cached_is_front(&cached, section_key) }));
     let mut cover_replaced = false;
@@ -5088,7 +5201,9 @@ fn cover_is_manual(doc: &RomMetaDoc) -> bool {
 /// Record that the current pipeline produced (or confirmed) the auto
 /// cover — the one-time re-fetch is done.
 fn stamp_cover_rev(rom: &Path, revision: u32) {
+    let _guard = intelligence::COMMIT.lock().unwrap_or_else(|e| e.into_inner());
     let mut doc = load_meta(rom).unwrap_or_default();
+    if cover_is_manual(&doc) { return; }
     if doc.cover_rev != revision || doc.cover_manual {
         doc.cover_rev = revision;
         doc.cover_manual = false;
@@ -5165,6 +5280,9 @@ fn fetch_cover(
     if !ok() {
         return (None, false);
     }
+    if section_key == "GCN" && let Some(file) = gamecube_cover(agent, path, cancel) {
+        return (Some(file), true);
+    }
     // PS3 dumps ship their own art — ICON0.PNG is the icon RPCS3's
     // game list shows; PS4 dumps sce_sys/icon0.png. Guaranteed correct
     // and instant; it wins over the web lottery.
@@ -5178,7 +5296,7 @@ fn fetch_cover(
         if let Some(d) = dst.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        return (std::fs::copy(&icon, &dst).ok().map(|_| dst), true);
+        return (std::fs::read(icon).ok().and_then(|b| save_auto_cover(path, &b)), true);
     }
     let stem = path
         .file_stem()
@@ -5219,7 +5337,7 @@ fn fetch_cover(
                 return (None, false);
             }
             if let Some(b) = libretro_bytes(agent, folder, &n) {
-                return (ok().then(|| save_cover(path, &b)).flatten(), true);
+                return (ok().then(|| save_auto_cover(path, &b)).flatten(), true);
             }
         }
     }
@@ -5231,6 +5349,12 @@ fn fetch_cover(
         .or_else(|| title.map(|t| natural_title(&clean_rom_stem(t))))
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| natural_title(&clean_rom_stem(&stem)));
+    if let Some(cover) = intelligence::catalog_cover(agent, section_key, platform, path, &query, cancel) {
+        return (Some(cover), true);
+    }
+    // A movie or merchandise poster can pass every shape check. For
+    // GameCube, require a disc, console thumbnail or platform catalog hit.
+    if section_key == "GCN" { return (None, false); }
     web_image_fetch(agent, &query, platform, path, cover_aspects(section_key, hint), cancel)
 }
 
@@ -5370,6 +5494,9 @@ pub struct RomMetaDoc {
     /// reader so the container walk doesn't re-run.
     pub switch_title_id: String,
     pub user_edited: bool,
+    pub catalog_id: u64,
+    pub catalog_modes: String,
+    pub catalog_checked: u64,
     /// ArcadeLockedPillarboxCrop{Left,Right,FrameWidth} — a
     /// user-locked pillarbox crop measured at `crop_fw` pixels wide;
     /// re-scaled to the live frame width when applied.
@@ -6375,6 +6502,46 @@ mod tests {
 
     /// GC + Wii disc headers resolve their internal names through
     /// the plain reader; magic validates the layout.
+    #[test]
+    fn gamecube_subtitle_uses_verified_disc_identity() {
+        let dir = std::env::temp_dir().join(format!("aes_gcn_id_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ambiguous.iso");
+        let mut header = [0u8; 128];
+        header[..6].copy_from_slice(b"GLOD69");
+        header[32..46].copy_from_slice(b"The Two Towers");
+        std::fs::write(&path, header).unwrap();
+        assert_eq!(gamecube_id(&path), None);
+        header[28..32].copy_from_slice(&GC_DISC_MAGIC.to_be_bytes());
+        std::fs::write(&path, header).unwrap();
+        assert_eq!(gamecube_id(&path).as_deref(), Some("GLOD69"));
+        assert_eq!(gamecube_title(&path).as_deref(), Some("The Lord of the Rings: The Two Towers"));
+        assert!(cover_queries("The Two Towers", "Nintendo GameCube").iter().all(|q| q.contains("GameCube")));
+        header[..6].copy_from_slice(b"GZLE01");
+        std::fs::write(&path, header).unwrap();
+        assert_eq!(gamecube_title(&path).as_deref(), Some("The Two Towers"));
+    }
+
+    #[test]
+    #[ignore = "requires a German Two Towers GameCube disc and online artwork"]
+    fn gamecube_cover_refresh_live() {
+        let path = PathBuf::from(std::env::var_os("AES_GCN_TEST_DISC").unwrap());
+        assert_eq!(gamecube_id(&path).as_deref(), Some("GLOD69"));
+        save_cached_title(&path, "The Two Towers");
+        save_cover(&path, include_bytes!("../../assets/consoles/Arcade.png")).unwrap();
+        save_meta(&path, &RomMetaDoc { cover_rev: 1, ..Default::default() }).unwrap();
+        let agent = ureq::Agent::new_with_defaults();
+        let result = resolve_one(&agent, "GCN", "Nintendo GameCube", None, &path, &Default::default());
+        assert_eq!(result.title.as_deref(), Some("The Lord of the Rings: The Two Towers"));
+        assert!(result.cover_replaced);
+        let file = result.cover.unwrap();
+        assert_eq!(image::ImageReader::open(&file).unwrap().with_guessed_format().unwrap().into_dimensions().unwrap(), (484, 680));
+        assert_eq!(load_meta(&path).unwrap().cover_rev, GCN_COVER_REV);
+        eprintln!("Verified cover: {}", file.display());
+        let again = resolve_one(&agent, "GCN", "Nintendo GameCube", None, &path, &true.into());
+        assert!(!again.cover_replaced && again.cover.is_some());
+    }
+
     #[test]
     fn dolphin_iso_reads_internal_title() {
         let dir = std::env::temp_dir().join(format!("aes_test_gc_{}", std::process::id()));

@@ -13,6 +13,8 @@ env:
 
 jobs:
   build:
+    # Fork PRs and Dependabot don't receive the private core's read token.
+    if: github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     name: ${{ matrix.os == 'ubuntu-24.04' && 'Linux-24.04' || matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -23,12 +25,14 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/fetch-cores
         with:
-          shared-key: ${{ matrix.os }}
+          gi-token: ${{ secrets.AES_GI_READ_TOKEN }}
 
       - name: Linux system dependencies
         if: runner.os == 'Linux'
@@ -64,6 +68,9 @@ jobs:
           host="$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
           cargo metadata --format-version 1 --locked --filter-platform "$host" |
             python .github/check-core-sources.py
+
+      - name: Test AruanGI
+        run: cargo test -p aruangi --locked
 
       - name: Test
         run: cargo test --release --locked

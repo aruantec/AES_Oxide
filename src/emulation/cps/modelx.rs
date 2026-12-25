@@ -91,7 +91,12 @@ impl Session {
                 probe: checks::Capture::new(&game),
                 board,
             };
-            run_native_panel(runner, w, unpack, |g| g.board.dimensions())
+            let lift = runner.board.lift.clone();
+            let panel = move |packet| {
+                lift.store(height(packet), Ordering::Relaxed);
+                unpack(packet)
+            };
+            run_native_panel(runner, w, panel, |g| g.board.dimensions())
         })?;
         session.modelx = Some((kind, waiting));
         if model3::Model3::MAX_SCALE > 1 {
@@ -158,6 +163,8 @@ fn load_third(path: &Path, rev: usize, resolution: Arc<Resolution>, w: &super::W
         id,
         storage,
         stereo: Vec::new(),
+        lift: Arc::new(AtomicU8::new(128)),
+        wheel: Wheel::default(),
     }))
 }
 
@@ -357,6 +364,7 @@ trait NativeOnly {
     const MAX_SCALE: u8 = 1;
     fn set_resolution_scale(&mut self, _: u8) {}
     fn expansion_fault(&self) -> bool { false }
+    fn has_wheel(&self) -> bool { false }
 }
 impl NativeOnly for model3::Model3 {}
 
@@ -399,6 +407,49 @@ impl FrameTiming {
     }
 }
 
+/// The steering wheel of the driving cabinets. A real one stays where the
+/// driver leaves it, and the course and car menus read its position. A stick
+/// springs back to the center, which took the selection with it. In menus the
+/// stick therefore turns the wheel; in a race it is the wheel.
+struct Wheel {
+    at: f32,
+    /// Frames the pedals have been held for, or left alone.
+    held: u16,
+    idle: u16,
+    racing: bool,
+}
+impl Default for Wheel {
+    fn default() -> Self {
+        Self { at: 0., held: 0, idle: 0, racing: false }
+    }
+}
+impl Wheel {
+    /// From one end to the other in a second and a half; faster, and a tap
+    /// jumps over a course.
+    const TURN: f32 = 1. / 45.;
+    fn step(&mut self, axis: u8, pedals: bool) -> u8 {
+        if pedals {
+            (self.held, self.idle) = (self.held.saturating_add(1), 0);
+        } else {
+            (self.held, self.idle) = (0, self.idle.saturating_add(1));
+        }
+        // Choosing takes a tap on the pedal, driving a steady foot.
+        if self.held >= 45 {
+            self.racing = true;
+        } else if self.idle >= 180 {
+            self.racing = false;
+        }
+        let stick = f32::from(axis) - 128.;
+        self.at = if self.racing {
+            // Reach the stick within a few frames when the race begins.
+            stick.clamp(self.at - 24., self.at + 24.)
+        } else {
+            (self.at + stick * Self::TURN).clamp(-115., 115.)
+        };
+        (self.at + 128.).round() as u8
+    }
+}
+
 struct Third {
     resolution: Arc<Resolution>,
     timing: FrameTiming,
@@ -406,6 +457,9 @@ struct Third {
     id: u32,
     storage: Option<CabinetStorage>,
     stereo: Vec<(i16, i16)>,
+    /// Vertical travel of the stick, for the Star Wars Trilogy lever.
+    lift: Arc<AtomicU8>,
+    wheel: Wheel,
 }
 impl Drop for Third {
     fn drop(&mut self) {
@@ -433,13 +487,14 @@ impl NativeBoard for Third {
             self.resolution.active.store(scale, Ordering::Relaxed);
         }
         let start = std::time::Instant::now();
+        let wheel = if self.main.has_wheel() { self.wheel.step(axis, bits & (b::L2 | b::R2) != 0) } else { axis };
         self.main.set_inputs(
             0,
             model3::Inputs {
                 digital: model3_digital(bits, axis),
                 analog: [
-                    axis,
-                    128,
+                    wheel,
+                    self.lift.load(Ordering::Relaxed),
                     128,
                     128,
                     255 * u8::from(bits & b::L2 != 0),
@@ -482,16 +537,21 @@ impl NativeBoard for Third {
 }
 
 // One atomic update per sample. Zero packet also means released and centred.
-pub(super) fn packet(bits: u16, x: f32) -> u32 {
-    let x = if bits & (b::LEFT | b::RIGHT) != 0 {
-        i32::from(bits & b::RIGHT != 0) as f32 - i32::from(bits & b::LEFT != 0) as f32
-    } else if x.is_finite() {
-        x.signum() * ((x.abs() - 0.12) / 0.88).clamp(0., 1.)
-    } else {
-        0.
+pub(super) fn packet(bits: u16, [x, y]: [f32; 2]) -> u32 {
+    let travel = |low: u16, high: u16, stick: f32| {
+        // The stick also sets the vertical switches. Its own travel is finer.
+        let stick = if stick.is_finite() { stick.signum() * ((stick.abs() - 0.12) / 0.88).clamp(0., 1.) } else { 0. };
+        let pressed = f32::from(u8::from(bits & high != 0)) - f32::from(u8::from(bits & low != 0));
+        let at = if stick == 0. || bits & (b::LEFT | b::RIGHT) & (low | high) != 0 { pressed } else { stick };
+        u32::from((at * 115.).round() as i8 as u8)
     };
-    let axis = (x * 115.).round() as i8;
-    bits as u32 | ((axis as u8 as u32) << 16)
+    // Up is positive on the stick and the low end of the cabinet's scale.
+    let up = travel(b::DOWN, b::UP, y) as u8 as i8;
+    u32::from(bits) | travel(b::LEFT, b::RIGHT, x) << 16 | u32::from(-up as u8) << 24
+}
+/// The vertical travel in a packet: 128 at rest, less is up.
+fn height(packet: u32) -> u8 {
+    ((packet >> 24) as u8).wrapping_add(128)
 }
 fn unpack(packet: u32) -> (u16, u8) {
     (packet as u16, ((packet >> 16) as u8).wrapping_add(128))
@@ -679,7 +739,7 @@ mod tests {
                             60..=65 => b::CIRCLE,
                             _ => 0,
                         },
-                    if frame < 60 { -0.33 } else { 0.5 },
+                    [if frame < 60 { -0.33 } else { 0.5 }, 0.],
                 ));
                 let block = board.run_frame(bits, axis).unwrap();
                 assert_eq!(block.len(), 800);
@@ -806,11 +866,11 @@ mod tests {
     #[test]
     fn motorcycle_steering_stays_analog_and_releases_to_center() {
         assert_eq!(unpack(0), (0, 128));
-        assert_eq!(unpack(packet(0, 0.11)), (0, 128));
-        assert_eq!(unpack(packet(0, f32::NAN)), (0, 128));
-        let half = unpack(packet(0, 0.5)).1;
-        assert!(half > 128 && half < unpack(packet(0, 1.)).1);
-        assert!(unpack(packet(b::LEFT, 1.)).1 < 128);
+        assert_eq!(unpack(packet(0, [0.11, 0.])), (0, 128));
+        assert_eq!(unpack(packet(0, [f32::NAN; 2])), (0, 128));
+        let half = unpack(packet(0, [0.5, 0.])).1;
+        assert!(half > 128 && half < unpack(packet(0, [1., 0.])).1);
+        assert!(unpack(packet(b::LEFT, [1., 0.])).1 < 128);
         let mut steer = 128;
         for _ in 0..16 {
             controls(&mut steer, 0, half);
@@ -825,14 +885,14 @@ mod tests {
     fn motorcycle_right_lowers_the_steering_adc() {
         // Owner report: left and right were swapped in Motor Raid.
         for (bits, x) in [(b::RIGHT, 0.), (0, 1.)] {
-            let (bits, axis) = unpack(packet(bits, x));
+            let (bits, axis) = unpack(packet(bits, [x, 0.]));
             let mut steer = 128;
             for _ in 0..32 {
                 controls(&mut steer, bits, axis);
             }
             assert!(steer < 128, "right steers below centre, got {steer}");
         }
-        let (bits, axis) = unpack(packet(b::LEFT, 0.));
+        let (bits, axis) = unpack(packet(b::LEFT, [0.; 2]));
         let mut steer = 128;
         for _ in 0..32 {
             controls(&mut steer, bits, axis);
@@ -851,9 +911,38 @@ mod tests {
         assert_eq!(model3_digital(b::START, 128), 2);
     }
     #[test]
+    fn the_wheel_stays_put_in_menus_and_follows_the_stick_in_a_race() {
+        let mut wheel = Wheel::default();
+        let run = |w: &mut Wheel, axis, pedals, frames| (0..frames).map(|_| w.step(axis, pedals)).last().unwrap();
+        let right = run(&mut wheel, 243, false, 10);
+        assert!((145..=165).contains(&right), "{right}");
+        assert_eq!(run(&mut wheel, 128, false, 120), right, "released");
+        assert_eq!(run(&mut wheel, 128, true, 12), right, "the tap that chooses");
+        assert_eq!(run(&mut wheel, 128, false, 60), right);
+        assert_eq!(run(&mut wheel, 243, false, 60), 243, "end of travel");
+        assert_eq!(run(&mut wheel, 13, false, 100), 13);
+        // Driving: centered with the stick, and at once everywhere.
+        assert_eq!(run(&mut wheel, 128, true, 60), 128);
+        assert_eq!(run(&mut wheel, 243, true, 6), 243);
+        assert_eq!(run(&mut wheel, 128, false, 60), 128, "coasting into a bend");
+        assert_eq!(run(&mut wheel, 128, false, 180), 128);
+        assert!(run(&mut wheel, 13, false, 2) > 110, "a menu again");
+    }
+    #[test]
+    fn the_lever_moves_up_and_down_with_the_stick_and_the_pad() {
+        assert_eq!((height(0), height(packet(0, [1., 0.1]))), (128, 128));
+        let (full, half) = (height(packet(0, [0., 1.])), height(packet(0, [0., 0.5])));
+        assert!(full < 20 && half > full && half < 128, "{full} {half}");
+        assert!(height(packet(0, [0., -1.])) > 235);
+        // The switch that the stick itself closes leaves its travel alone.
+        assert_eq!(height(packet(b::UP, [0., 0.5])), half);
+        assert_eq!(height(packet(b::UP, [0.; 2])), full);
+        assert_eq!(unpack(packet(b::DOWN, [0., -1.])), (b::DOWN, 128));
+    }
+    #[test]
     fn motorcycle_buttons_reach_correct_lanes() {
         for gas in [b::CROSS, b::UP, b::R2] {
-            let (bits, x) = unpack(packet(gas | b::SELECT | b::TRIANGLE, 0.));
+            let (bits, x) = unpack(packet(gas | b::SELECT | b::TRIANGLE, [0.; 2]));
             assert_eq!(controls(&mut 128, bits, x), ([255, 0, 128], [0, 1, 16, 0]));
         }
         assert_eq!(

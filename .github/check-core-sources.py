@@ -10,6 +10,7 @@ REPOS = {
     'aruancpsx': 'AES_CPS-X',
     'aruangcx': 'AES_GCX',
     'aruangen': 'AES_GEN',
+    'aruangi': 'AES_GI',
     'aruanmodelx': 'AES_ModelX',
     'aruanmodel3': 'AES_ModelX',
     'aruanmodel-sound': 'AES_ModelX',

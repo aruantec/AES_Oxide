@@ -69,7 +69,7 @@ impl Capture {
             .iter()
             .filter(|&&(start, end, _)| (start..=end).contains(&self.frame))
             .fold(0, |bits, &(_, _, held)| bits | held);
-        Some(unpack(packet(bits, 0.0)))
+        Some(unpack(packet(bits, [0.0; 2])))
     }
     pub(super) fn video<B: ModelVideo>(&mut self, board: &B) {
         let pixels = board.framebuffer();
@@ -179,7 +179,7 @@ fn modelx_embedded_collection() {
                     990..=1020 => b::R2 | b::LEFT,
                     _ => 0,
                 };
-                session.pad.store(packet(bits, 0.), Ordering::Relaxed);
+                session.pad.store(packet(bits, [0.; 2]), Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(1));
             };
             if let Some((_, progress)) = &session.modelx {

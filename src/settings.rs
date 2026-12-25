@@ -139,6 +139,11 @@ pub struct Effects {
     /// SelectedShadertoy — the shader's file-stem name).
     pub show_shadertoy: bool,
     pub shadertoy: String,
+    /// Independent selections for Sakura Frequency and Crimson Nocturne.
+    pub shader_designs: [u8; 2],
+    pub shader_widget_anchor: Option<[f32; 2]>,
+    pub shader_widget_size: Option<[f32; 2]>,
+    pub hide_shader_widget: bool,
     /// Album tiles keep their bottom title bar + count badge painted.
     /// Off hides them behind a per-tile hover reveal (fade in/out) so
     /// the strip shows bare covers.
@@ -146,7 +151,7 @@ pub struct Effects {
 }
 
 /// The background shader used when none is chosen.
-pub const DEFAULT_SHADERTOY: &str = "ElectricGalaxy";
+pub const DEFAULT_SHADERTOY: &str = "Neon Ronin";
 
 /// No background shader chosen (an empty name): the default one.
 fn unset_shadertoy_to_default(e: &mut Effects) {
@@ -166,6 +171,10 @@ impl Default for Effects {
             animate_title: true,
             show_shadertoy: true,
             shadertoy: DEFAULT_SHADERTOY.to_string(),
+            shader_designs: [0, 1],
+            shader_widget_anchor: None,
+            shader_widget_size: None,
+            hide_shader_widget: false,
             show_album_title_bar: true,
         }
     }
@@ -545,6 +554,23 @@ pub struct Emulation {
     /// BootMii keys list). Empty leaves retail discs locked. Only handed to
     /// AruanGCX at launch, never logged.
     pub wii_key: String,
+    /// Keys for Wii U disc images (.wud, .wux): the path of a keys.txt with
+    /// one key per line, or one key typed as 32 hex digits. Only handed to
+    /// AruanGCX at launch, never logged.
+    pub wiiu_keys: String,
+    /// Folder with the Mii data of the owner's Wii U (FFLRes*.dat). Empty uses the
+    /// data built into AruanGCX, which runs the games but has no Mii heads.
+    pub wiiu_mii_dir: String,
+    /// Layout of the TV and the GamePad, packed like that of the 3DS. Only the TV at first,
+    /// which takes touches too. The name differs from that of the first builds, whose
+    /// default was the overlay.
+    #[serde(rename = "WiiuScreens")]
+    pub wiiu_layout: u8,
+    pub wiiu_overlay: ThreeDsOverlay,
+    /// Show the GamePad also in Wii U games that can be played without it.
+    pub wiiu_gamepad_always: bool,
+    /// Play on the screen of the GamePad, in every Wii U game.
+    pub wiiu_gamepad_mode: bool,
     /// The Dreamcast's system language (what games read from the
     /// console's settings): 0 = Default (English with the built-in
     /// start-up, the BIOS's own setting with the real BIOS), 1-6 =
@@ -793,6 +819,11 @@ pub struct RenderOpts {
     /// Reconstruct PSX bitmap lettering in the scaled GPU draw stream.
     /// Independent of AruanNR's postprocessing text protection.
     pub psx_smart_hd_text: bool,
+    #[serde(default)]
+    pub psx_hd_textures: bool,
+    /// Optional field character meshes, independent of HD texture pages.
+    #[serde(default)]
+    pub psx_character_models: bool,
     /// N64 video-interface filters (anti-alias, divot, de-dither): on =
     /// the console's own soft picture, off = crisper (the N64 "VI
     /// Filters" context menu).
@@ -888,6 +919,8 @@ impl Default for RenderOpts {
             pgxp: false,
             // The core's launch override seeds missing preferences only.
             psx_smart_hd_text: std::env::var("PSX_SMART_HD_TEXT").as_deref() == Ok("1"),
+            psx_hd_textures: false,
+            psx_character_models: false,
             vi_filters: true,
             n64_upscale: 0,
             n3ds_upscale: 0,
@@ -957,6 +990,13 @@ impl Default for Emulation {
             gcn_real_bios: true,
             gcn_ipl_region: GcnIpl::Builtin,
             wii_key: String::new(),
+            wiiu_keys: String::new(),
+            wiiu_mii_dir: String::new(),
+            // Only the TV.
+            wiiu_layout: 1,
+            wiiu_overlay: ThreeDsOverlay::default(),
+            wiiu_gamepad_always: false,
+            wiiu_gamepad_mode: false,
             dc_language: 0,
             ps2_language: 0,
             selected_snes_core: String::new(),
@@ -1055,7 +1095,8 @@ impl Default for Settings {
             window: Window::default(),
             widget_canvas: [0.0; 2],
             clock: Clock::default(),
-            player: Player::default(),
+            // Keep the separate Player Info controls visible over the shader.
+            player: Player { visible: false, ..Player::default() },
             player_info: Player::default(),
             effects: Effects::default(),
             library: Library::default(),
@@ -1183,18 +1224,22 @@ pub fn save(settings: &Settings) {
 
 #[cfg(test)]
 mod tests {
-    /// ElectricGalaxy is the background shader whenever none is set:
-    /// fresh settings, a settings file without the field, or an empty
-    /// name. A saved choice stays.
     #[test]
-    fn electric_galaxy_is_the_default_shadertoy() {
-        assert_eq!(super::DEFAULT_SHADERTOY, "ElectricGalaxy");
-        assert_eq!(super::Effects::default().shadertoy, "ElectricGalaxy");
+    fn neon_ronin_is_the_default_shadertoy() {
+        let fresh = Settings::default();
+        assert!(fresh.effects.show_shadertoy);
+        assert_eq!(fresh.effects.shadertoy, "Neon Ronin");
+        assert!(!fresh.player.visible && fresh.player_info.visible);
+        let restored: Settings = serde_json::from_str(
+            r#"{"Player":{"Visible":true},"Effects":{"Shadertoy":"ElectricGalaxy"}}"#,
+        ).unwrap();
+        assert!(restored.player.visible);
+        assert_eq!(restored.effects.shadertoy, "ElectricGalaxy");
         let missing: super::Effects = serde_json::from_str("{}").unwrap();
-        assert_eq!(missing.shadertoy, "ElectricGalaxy");
+        assert_eq!(missing.shadertoy, "Neon Ronin");
         let mut empty: super::Effects = serde_json::from_str(r#"{"Shadertoy": ""}"#).unwrap();
         super::unset_shadertoy_to_default(&mut empty);
-        assert_eq!(empty.shadertoy, "ElectricGalaxy");
+        assert_eq!(empty.shadertoy, "Neon Ronin");
         let mut chosen: super::Effects = serde_json::from_str(r#"{"Shadertoy": "AnimatedBackground"}"#).unwrap();
         super::unset_shadertoy_to_default(&mut chosen);
         assert_eq!(chosen.shadertoy, "AnimatedBackground");
@@ -1295,9 +1340,23 @@ mod tests {
     fn wii_key_defaults_empty_and_round_trips() {
         let mut e: Emulation = serde_json::from_str(r#"{"GcnRealBios":true}"#).unwrap();
         assert!(e.wii_key.is_empty());
+        assert!(e.wiiu_keys.is_empty() && e.wiiu_mii_dir.is_empty());
+        assert_eq!((e.wiiu_layout, e.wiiu_overlay), (1, ThreeDsOverlay::default()));
+        let old: Emulation = serde_json::from_str(r#"{"WiiuLayout":4}"#).unwrap();
+        assert_eq!(old.wiiu_layout, 1);
+        assert!(!e.wiiu_gamepad_always && !e.wiiu_gamepad_mode);
         e.wii_key = r"C:\keys\keys.txt".into();
+        e.wiiu_keys = r"C:\keys\wiiu\keys.txt".into();
+        e.wiiu_mii_dir = r"C:\mii".into();
+        e.wiiu_layout = 0x84;
+        e.wiiu_overlay.width = 30;
+        e.wiiu_gamepad_mode = true;
         let stored: Emulation = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
         assert_eq!(stored.wii_key, e.wii_key);
+        assert!(stored.wiiu_gamepad_mode);
+        assert_eq!(stored.wiiu_keys, e.wiiu_keys);
+        assert_eq!(stored.wiiu_mii_dir, e.wiiu_mii_dir);
+        assert_eq!((stored.wiiu_layout, stored.wiiu_overlay), (0x84, e.wiiu_overlay));
     }
 
     #[test]

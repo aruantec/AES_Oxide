@@ -1,3 +1,7 @@
+[net]
+# Use the developer's Git credential manager for the private AES_GI repository.
+git-fetch-with-cli = true
+
 [alias]
 # Fast feedback for UI edits. Each filter after -- selects matching Rust tests.
 # Plain cargo test and the release CI jobs still run the complete suite.

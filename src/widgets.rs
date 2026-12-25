@@ -13,6 +13,9 @@ use eframe::egui::{
 };
 use std::time::{Duration, Instant};
 
+mod shader;
+pub use shader::ShaderWidget;
+
 pub const SEGOE_LIGHT_FAMILY: &str = "SegoeLight";
 
 const EDIT_MARGIN: f32 = 8.0;
@@ -34,7 +37,8 @@ fn player_default(content: Rect, _frame: Rect, _s: f32) -> Rect {
     let diameter = (content.height() * 0.506).min(content.width() * 0.60);
     let size = Vec2::new(1.25, 1.15) * diameter;
     let d = disc_layout(Rect::from_min_size(Pos2::ZERO, size));
-    let center = content.center_top() + Vec2::Y * content.height() * 0.33;
+    // Leave the upper half of the extra caption space clear of the record.
+    let center = content.center_top() + Vec2::Y * content.height() * 0.31;
     Rect::from_min_size(center - d.center.to_vec2(), size)
 }
 
@@ -45,11 +49,11 @@ fn widget_bounds(content: Rect) -> Rect {
 
 /// Only migrate the legacy centered disc and full-width caption at startup.
 /// Reset geometry, never visibility, and leave individually arranged pairs alone.
-pub fn upgrade_home_layout(clock: &mut WidgetFrame, disc: &mut WidgetFrame, info: &mut WidgetFrame, canvas: [f32; 2]) {
+pub fn upgrade_home_layout(clock: &mut WidgetFrame, disc: &mut WidgetFrame, info: &mut PlayerInfoWidget, canvas: [f32; 2]) {
     if canvas[0] > 0. && canvas[1] > 0.
         && disc.anchor.is_some_and(|a| (a - Vec2::splat(0.5)).length() < 0.001)
         && info.anchor.is_some_and(|a| (a.x - 0.5).abs() < 0.001
-            && ((1. - a.y)*canvas[1] - info.preferred.y*0.5 - 160.).abs() < 4.)
+            && ((1. - a.y)*canvas[1] - info.saved_size().y*0.5 - 160.).abs() < 4.)
         && info.preferred.x >= canvas[0] * 0.97
     {
         disc.anchor = None;
@@ -433,14 +437,35 @@ impl ClockWidget {
 // ---------------------------------------------------------------------------
 
 const PLAYER_INFO_MIN: Vec2 = Vec2::new(220.0, 60.0);
+// Settings store height in the original 244-unit layout. Add room for
+// the two gaps without changing the saved scale of text, waveform or icons.
+const INFO_HEIGHT: f32 = 284.;
+const INFO_HEIGHT_RATIO: f32 = INFO_HEIGHT / 244.;
 
 fn player_info_default(content: Rect, _frame: Rect, _s: f32) -> Rect {
-    Rect::from_center_size(content.center_top() + Vec2::Y * content.height() * 0.728,
-        Vec2::new(content.width() * 0.88, content.height() * 0.232))
+    Rect::from_center_size(content.center_top() + Vec2::Y * content.height() * 0.723,
+        Vec2::new(content.width() * 0.88, content.height() * 0.252 * INFO_HEIGHT_RATIO))
+}
+
+// Restore visibility independently from placement. Fresh and legacy
+// layouts have no usable anchor, but may still have a visibility choice.
+fn player_layout(p: &crate::settings::Player) -> Option<(Vec2, Vec2, bool)> {
+    ((0.0..=1.5).contains(&p.left) && (-0.5..=1.5).contains(&p.top)
+        && p.width > 4. && p.height > 4.)
+        .then(|| (Vec2::new(p.left, p.top), Vec2::new(p.width, p.height), p.visible))
 }
 
 pub struct PlayerInfoWidget {
     pub frame: WidgetFrame,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum MediaControl {
+    Stop,
+    Previous,
+    PlayPause,
+    Next,
+    Repeat,
 }
 
 impl std::ops::Deref for PlayerInfoWidget {
@@ -457,7 +482,22 @@ impl std::ops::DerefMut for PlayerInfoWidget {
 }
 
 impl PlayerInfoWidget {
-    pub fn new(saved: Option<(Vec2, Vec2, bool)>) -> Self {
+    pub fn from_settings(p: &crate::settings::Player) -> Self {
+        let mut info = Self::new(player_layout(p).map(|(anchor, mut size, visible)| {
+            size.y *= INFO_HEIGHT_RATIO;
+            (anchor, size, visible)
+        }));
+        info.visible = p.visible;
+        info
+    }
+
+    pub fn saved_size(&self) -> Vec2 {
+        let mut size = self.preferred_size();
+        size.y /= INFO_HEIGHT_RATIO;
+        size
+    }
+
+    fn new(saved: Option<(Vec2, Vec2, bool)>) -> Self {
         Self {
             frame: WidgetFrame::new(
                 saved,
@@ -482,30 +522,31 @@ impl PlayerInfoWidget {
         position: f64,
         duration: f64,
         playing: bool,
+        repeat: crate::transport::RepeatMode,
         waveform: &[f32],
         accent: Option<Color32>,
         interactive: bool,
         bar: &mut crate::waveform_bar::WaveformBar,
-    ) -> (WidgetOut, crate::transport::Step, Option<f64>, bool) {
-        use crate::transport::{self, Step};
-        let mut step = Step::None;
-        let mut toggle = false;
+    ) -> (WidgetOut, Option<MediaControl>, Option<f64>) {
+        use crate::transport::{self, RepeatMode};
+        use MediaControl::*;
+        let mut action = None;
         let mut seek = None;
         if !self.frame.visible {
-            return (WidgetOut::default(), step, seek, toggle);
+            return (WidgetOut::default(), action, seek);
         }
         let rect = self.frame.rect;
         if let Some((title, artist, album)) = track {
-            let k = (rect.height() / 220.).min(rect.width() / 600.);
+            let k = (rect.height() / INFO_HEIGHT).min(rect.width() / 620.);
             let center = rect.center().x;
-            let at = |y: f32| Pos2::new(center, rect.center().y + (y - 110.) * k);
+            let at = |y: f32| Pos2::new(center, rect.center().y + y * k);
             let p = ui.painter().with_clip_rect(rect);
             let subtitle = if artist.is_empty() { album.to_owned() }
                 else if album.is_empty() || album.eq_ignore_ascii_case(artist) { artist.to_owned() }
                 else { format!("{artist}   ·   {album}") };
             for (text, y, font, color) in [
-                (title, 25., crate::carousel::oxide::bold(&p, (37.*k).round().max(1.)), Color32::WHITE),
-                (subtitle.as_str(), 72., FontId::proportional((21.*k).round().max(1.)), Color32::from_gray(200)),
+                (title, -118., crate::carousel::oxide::bold(&p, (37.*k).round().max(1.)), Color32::WHITE),
+                (subtitle.as_str(), -61., FontId::proportional((21.*k).round().max(1.)), Color32::from_gray(200)),
             ] {
                 let short = crate::ellipsize(&p, text, &font, rect.width() - 10.*k);
                 crate::emoji::rich_text_centered(&p, at(y), &short, &font, color);
@@ -515,36 +556,56 @@ impl PlayerInfoWidget {
                 }
             }
             let active = interactive && !edit_mode;
-            let wave = Rect::from_center_size(at(119.), Vec2::new(rect.width().min(880.*k), 46.*k));
-            seek = bar.ui(ui, wave, waveform, accent, position, duration, false, 1., active, k * 0.74);
-            for i in -1..=1 {
-                let c = at(181.) + Vec2::X * (i as f32 * 94.*k);
-                let mut size = if i == 0 { 52. } else { 22. };
+            let wave = Rect::from_center_size(at(-10.), Vec2::new(rect.width().min(1080.*k), 46.*k));
+            seek = bar.ui(ui, wave, waveform, accent, position, duration, false, 1., active, k * 0.96);
+            let repeat_label = match repeat {
+                RepeatMode::Off => "Repeat off",
+                RepeatMode::All => "Repeat all",
+                RepeatMode::One => "Repeat one",
+            };
+            for (control, offset, label) in [
+                (Stop, -256., "Stop"),
+                (Previous, -128., "Previous"),
+                (PlayPause, 0., if playing { "Pause" } else { "Play" }),
+                (Next, 128., "Next"),
+                (Repeat, 256., repeat_label),
+            ] {
+                let c = at(89.) + Vec2::X * (offset * k);
+                let side = matches!(control, Stop | Repeat);
+                let size = if side { Vec2::new(92., 68.) } else { Vec2::splat(98.) };
+                let hit = Rect::from_center_size(c, size * k);
+                let mut scale = k;
                 if active {
-                    let response = ui.interact(Rect::from_center_size(c, Vec2::splat(62.*k)),
-                        ui.scope_id().with(("home-controls", i)), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    if response.hovered() { size *= 1.08; }
-                    if response.clicked() {
-                        match i { -1 => step = Step::Prev, 1 => step = Step::Next, _ => toggle = true }
-                    }
+                    let response = ui.interact(hit, ui.scope_id().with(("home-controls", control)), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
+                    if response.is_pointer_button_down_on() { scale *= 0.94; }
+                    else if response.hovered() { scale *= 1.04; }
+                    if response.clicked() { action = Some(control); }
                 }
-                let button = Rect::from_center_size(c, Vec2::splat(size*k));
-                match i {
-                    -1 => transport::icon_prev(&p, button, 1.),
-                    1 => transport::icon_next(&p, button, 1.),
-                    _ => {
-                        let tint = accent.map(crate::waveform_bar::readable_accent)
-                            .unwrap_or(crate::carousel::oxide::ICE);
-                        crate::home_dock::play_glow(&p, button, tint);
-                        transport::icon_play(&p, button, playing, 1.);
+                let icon = |d| Rect::from_center_size(c, Vec2::splat(d * scale));
+                match control {
+                    Stop => transport::icon_stop(&p, icon(44.), 1.),
+                    Previous => transport::icon_prev(&p, icon(44.), 1.),
+                    Next => transport::icon_next(&p, icon(44.), 1.),
+                    Repeat => {
+                        transport::repeat_symbol(&p, icon(44.), repeat, Color32::WHITE);
+                        // Keep repeat-all distinct from off without tinting the arrows.
+                        if repeat == RepeatMode::All {
+                            p.circle_filled(c, 3.*scale, Color32::WHITE);
+                        }
+                    }
+                    PlayPause => {
+                        // Only the soft halo may extend outside the widget.
+                        crate::home_dock::play_glow(ui.painter(), icon(98.), Color32::WHITE);
+                        p.circle_stroke(c, 45.*scale, Stroke::new(4.5*scale, Color32::WHITE));
+                        transport::play_symbol(&p, icon(86.), playing, 1.);
                     }
                 }
             }
         }
         let out = if edit_mode { self.frame.chrome(ui, content, frame, elapsed, s) }
             else { self.frame.dragging = false; WidgetOut::default() };
-        (out, step, seek, toggle)
+        (out, action, seek)
     }
 }
 
@@ -747,7 +808,13 @@ impl PlayerWidget {
             cover, self.rotation_deg, position, duration);
     }
 
-    pub fn new(saved: Option<(Vec2, Vec2, bool)>) -> Self {
+    pub fn from_settings(p: &crate::settings::Player) -> Self {
+        let mut player = Self::new(player_layout(p));
+        player.visible = p.visible;
+        player
+    }
+
+    fn new(saved: Option<(Vec2, Vec2, bool)>) -> Self {
         Self {
             frame: WidgetFrame::new(saved, player_default, PLAYER_MIN, "player", |r| {
                 disc_layout(r).center
@@ -1320,7 +1387,9 @@ mod tests {
     fn home_dock_upgrades_old_centered_layout_once() {
         let mut clock = ClockWidget::new(false, Some((Vec2::new(0.06,0.134), CLOCK_DEFAULT_SIZE, true)));
         let mut disc = PlayerWidget::new(Some((Vec2::new(0.49974,0.49992),Vec2::new(904.,890.),true)));
-        let mut info = PlayerInfoWidget::new(Some((Vec2::new(0.5,0.81761),Vec2::new(2099.,210.52),false)));
+        let mut info = PlayerInfoWidget::from_settings(&crate::settings::Player {
+            left: 0.5, top: 0.81761, width: 2099., height: 210.52, visible: false,
+        });
         let mut canvas = [2135.91,1454.39];
         upgrade_home_layout(&mut clock, &mut disc, &mut info, canvas);
         assert!(disc.anchor.is_none() && info.anchor.is_none() && !info.visible);
@@ -1411,53 +1480,108 @@ mod tests {
     }
 
     #[test]
+    fn home_widgets_restore_visibility_without_a_saved_position() {
+        let mut settings = crate::settings::Settings::default();
+        assert!(!PlayerWidget::from_settings(&settings.player).visible);
+        assert!(PlayerInfoWidget::from_settings(&settings.player_info).visible);
+        settings.player.visible = true;
+        settings.player_info.visible = false;
+        assert!(PlayerWidget::from_settings(&settings.player).visible);
+        assert!(!PlayerInfoWidget::from_settings(&settings.player_info).visible);
+    }
+
+    #[test]
+    fn player_info_spacing_preserves_saved_control_scale() {
+        let mut saved = crate::settings::Player {
+            left: 0.51, top: 0.765, width: 1550., height: 244. * 1.22, visible: true,
+        };
+        for scale in [1., 0.6, 0.35, 1.] {
+            let mut info = PlayerInfoWidget::from_settings(&saved);
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920., 1200.) * scale);
+            info.begin(screen, screen, scale);
+            let k = info.rect.height() / 284.;
+            assert!((k - 1.22 * scale).abs() < 0.001);
+            assert!((info.rect.center().y - screen.height() * saved.top).abs() < 0.01);
+            saved.height = info.saved_size().y;
+        }
+    }
+
+    #[test]
     fn home_dock_info_controls_and_edit_mode() {
+        use crate::transport::RepeatMode;
+        use MediaControl::*;
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1536., 972.));
         let mut info = PlayerInfoWidget::new(None);
         info.frame.reset(screen, screen, 1.);
         let rect = info.rect;
-        let k = rect.height()/220.;
+        let k = rect.height()/284.;
+        let mut repeat = RepeatMode::Off;
+        for expected in [RepeatMode::All, RepeatMode::One, RepeatMode::Off] {
+            repeat.cycle();
+            assert!(repeat == expected);
+        }
         let mut bar = crate::waveform_bar::WaveformBar::new();
         // The home waveform should use the gap above the control hit boxes.
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let _ = info.ui(ui, screen, screen, false, 0., 1.,
-                Some(("Track", "Artist", "Album")), 5., 60., true, &[0.5;64], Some(Color32::GREEN), true, &mut bar);
+                Some(("Track", "Artist", "Album")), 5., 60., true, repeat, &[0.5;64], Some(Color32::GREEN), true, &mut bar);
         });
         output.textures_delta.clear();
-        let tint = crate::waveform_bar::readable_accent(Color32::GREEN);
+        // Even a bright green track keeps the home controls and halo white.
         let halo = output.shapes.iter().find_map(|sh| match &sh.shape {
-            egui::Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == tint.gamma_multiply(0.85))
+            egui::Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == Color32::WHITE.gamma_multiply(0.85))
                 => Some(m),
             _ => None,
-        }).expect("play button should glow in the track color");
+        }).expect("play button should glow white");
         assert!(halo.is_valid());
         let bounds = halo.calc_bounds();
-        assert!(bounds.center().distance(rect.center() + Vec2::Y * 71. * k) < 0.01);
-        assert!(bounds.width() > 52. * k && bounds.width() < 94. * k);
-        assert!(output.shapes.iter().any(|shape| {
-            let clip = shape.clip_rect;
-            clip.width() > 300.*k && clip.height() >= 44.*k
-                && clip.top() > rect.top() + 85.*k && clip.bottom() < rect.top() + 150.*k
-        }));
+        assert!(bounds.center().distance(rect.center() + Vec2::Y * 89. * k) < 0.01);
+        assert!(bounds.width() > 145. * k && bounds.width() < 158. * k);
+        assert!(output.shapes.iter().any(|sh| matches!(&sh.shape,
+            egui::Shape::Circle(c) if c.center.distance(bounds.center()) < 0.1
+                && (c.radius - 45.*k).abs() < 0.1 && c.stroke.color == Color32::WHITE)));
+        let stop = bounds.center() - Vec2::X * (256.*k);
+        let repeat_center = bounds.center() + Vec2::X * (256.*k);
+        assert!(!output.shapes.iter().any(|sh| matches!(&sh.shape,
+            egui::Shape::Rect(r) if r.rect.width() > 44.*k
+                && (r.rect.contains(stop) || r.rect.contains(repeat_center)))));
+        assert!(output.shapes.iter().any(|sh| matches!(&sh.shape,
+            egui::Shape::Rect(r) if r.rect.center().distance(stop) < 0.1 && r.fill == Color32::WHITE)));
+        assert!(output.shapes.iter().any(|sh| matches!(&sh.shape,
+            egui::Shape::LineSegment { points, stroke } if points[0].distance(repeat_center) < 25.*k
+                && stroke.color == Color32::WHITE)));
+        let wave = output.shapes.iter().map(|sh| sh.clip_rect).find(|clip|
+            clip.width() > 880.*k && (clip.height() - 46.*k).abs() < 0.1
+        ).expect("waveform");
+        // The seek pin extends to the bottom of the waveform. Leave room for
+        // both the ring and its glow even when the pointer enlarges the button.
+        let gap = bounds.center().y - 47.25*k - wave.bottom();
+        assert!((28.*k..30.*k).contains(&gap));
+        let text_y = |label: &str| output.shapes.iter().find_map(|sh| match &sh.shape {
+            egui::Shape::Text(t) if t.galley.text().contains(label) =>
+                Some(t.pos.y + t.galley.size().y * 0.5),
+            _ => None,
+        }).expect("track metadata");
+        assert!(text_y("Artist") - text_y("Track") > 54.*k);
         for edit in [false, true] {
-            for i in -1..=1 {
-                let pos = rect.center()+Vec2::new(i as f32 * 94.,71.)*k;
-                let mut hit = false;
+            for (offset, expected) in [(-256., Stop), (-128., Previous), (0., PlayPause), (128., Next), (256., Repeat)] {
+                let pos = rect.center()+Vec2::new(offset,89.)*k;
+                let mut hit = None;
                 for press in [None, Some(true), Some(false)] {
                     let mut events = vec![egui::Event::PointerMoved(pos)];
                     if let Some(pressed) = press {
                         events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
                     }
                     let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
-                        let (_, step, _, toggle) = info.ui(ui, screen, screen, edit, 0., 1.,
-                            Some(("Track", "Artist", "Album")), 5., 60., true, &[0.5;64], None, true, &mut bar);
-                        hit |= match i { -1 => step == crate::transport::Step::Prev,
-                            1 => step == crate::transport::Step::Next, _ => toggle };
+                        let (_, action, seek) = info.ui(ui, screen, screen, edit, 0., 1.,
+                            Some(("Track", "Artist", "Album")), 5., 60., true, repeat, &[0.5;64], None, true, &mut bar);
+                        assert!(seek.is_none());
+                        hit = action.or(hit);
                     });
                     frame.textures_delta.clear();
                 }
-                assert_eq!(hit, !edit);
+                assert_eq!(hit, (!edit).then_some(expected));
             }
         }
     }
