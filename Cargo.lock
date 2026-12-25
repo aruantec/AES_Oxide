@@ -457,16 +457,19 @@ dependencies = [
 [[package]]
 name = "aruangcx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GCX?branch=main#e67b9f53e4a90e0245981964c12efc645ab45ea9"
+source = "git+https://github.com/aruantec/AES_GCX?branch=main#90be5b8c85d976db334d0725b655ac2600bea8a8"
 dependencies = [
  "bincode",
  "bytemuck",
  "crc32fast",
  "dynasmrt",
+ "flate2",
+ "libloading",
  "png 0.18.1",
  "pollster 0.4.0",
  "serde",
  "wgpu",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
@@ -691,7 +694,7 @@ dependencies = [
 [[package]]
 name = "aruanpsx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PSX?branch=main#e8e180f7970127c4fd20e29b496756dccf6613c7"
+source = "git+https://github.com/aruantec/AES_PSX?branch=main#fb79fb7f79ea3e44d3b6a7725abf8caf504daa63"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
