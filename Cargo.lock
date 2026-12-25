@@ -524,18 +524,20 @@ dependencies = [
 [[package]]
 name = "aruanmodel-sound"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_ModelX?branch=main#3cb4a358d4dff79bcc1e8df29fe78396d89bcf6a"
+source = "git+https://github.com/aruantec/AES_ModelX?branch=main#a11a3301c107402d66d996e1265e9b0db9eb3eba"
 dependencies = [
  "aruan-m68k",
  "aruan-snap",
+ "aruan-z80",
  "aruangen",
  "crc32fast",
+ "symphonia",
 ]
 
 [[package]]
 name = "aruanmodel3"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_ModelX?branch=main#3cb4a358d4dff79bcc1e8df29fe78396d89bcf6a"
+source = "git+https://github.com/aruantec/AES_ModelX?branch=main#a11a3301c107402d66d996e1265e9b0db9eb3eba"
 dependencies = [
  "aruan-m68k",
  "aruan-snap",
@@ -545,7 +547,7 @@ dependencies = [
 [[package]]
 name = "aruanmodelx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_ModelX?branch=main#3cb4a358d4dff79bcc1e8df29fe78396d89bcf6a"
+source = "git+https://github.com/aruantec/AES_ModelX?branch=main#a11a3301c107402d66d996e1265e9b0db9eb3eba"
 dependencies = [
  "aruanarcade",
  "aruanmodel-sound",
