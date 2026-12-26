@@ -35,8 +35,11 @@ commit the updated lockfile to use that revision in CI.
 
 ## Licensing
 
-The AES Oxide frontend uses the [MIT License](LICENSE). The embedded
-emulator cores have their own licenses. For builds that include
+The AES Oxide frontend and [AES Companion](https://github.com/aruantec/AES_Companion)
+use the [MIT License](LICENSE). The current revisions of [AruanGI](https://github.com/aruantec/AES_GI)
+and [AruanNR](https://github.com/aruantec/AES_NR) use
+[PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0).
+The embedded emulator cores have their own licenses. For builds that include
 [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)
 cores, commercial use of those cores requires separate permission unless
 the license permits that use. See the [distribution notices](THIRD_PARTY_NOTICES.md)

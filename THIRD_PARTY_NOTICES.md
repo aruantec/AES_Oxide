@@ -2,7 +2,7 @@
 
 ## AES Oxide and embedded cores
 
-The AES Oxide frontend is licensed under MIT. Each embedded core keeps
+The AES Oxide frontend and AES Companion are licensed under MIT. Each embedded core keeps
 the license of the revision used to build the application.
 
 AruanPS2, AruanPS4, AruanGCX, AruanPSX, AruanPSP, AruanNEX, AruanBX, AruanDOS,
@@ -14,6 +14,14 @@ third-party components retain their own terms.
 
 Copyright (c) 2026 aruantec
 
+### AruanGI (Aruan Game Intelligence)
+
+Copyright (c) 2026 Joel Fung
+
+The current AruanGI code is licensed under
+[PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0).
+Earlier AruanGI revisions released under MIT retain the MIT terms below.
+
 ### AruanNR 0.4.0
 
 The bundled AruanNR model and shaders in src/emulation/anr.wgsl,
@@ -23,10 +31,10 @@ are Copyright (c) 2026 aruantec, licensed separately under
 [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0).
 The network was trained on procedurally generated patterns.
 
-### MIT terms for the frontend and MIT-licensed core revisions
+### MIT terms for AES Oxide, AES Companion and earlier MIT revisions
 
-The following terms apply to the AES Oxide frontend, AruanGI (Aruan Game
-Intelligence) and earlier core revisions released under MIT by aruantec.
+The following terms apply to the AES Oxide frontend, AES Companion and
+earlier revisions of AruanGI and the cores released under MIT.
 
 MIT License
 

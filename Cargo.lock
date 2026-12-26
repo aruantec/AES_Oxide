@@ -589,7 +589,7 @@ dependencies = [
 [[package]]
 name = "aruangi"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GI?branch=main#ef733260e9151da9c4d45aa68735179b4a9c0e34"
+source = "git+https://github.com/aruantec/AES_GI?branch=main#656fa9d92f89b2389a9c67ab1422b3898ae8979b"
 dependencies = [
  "serde_json",
 ]
