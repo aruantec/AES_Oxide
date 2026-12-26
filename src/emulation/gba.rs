@@ -5,8 +5,7 @@
 //! (keyboard + gilrs merge) and is remapped to the GBA buttons here.
 //!
 //! The core needs no BIOS dump (it brings its own); a file it can't load
-//! is "not ours": with no pinned GBA default the launch falls back to
-//! RetroArch.
+//! is rejected by the loader.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -464,8 +463,6 @@ mod tests {
         assert_eq!(i.keys, button::B | button::L | button::R | button::SELECT);
     }
 
-    /// Non-GBA files are refused by the loader — that refusal is what
-    /// routes an unpinned GBA launch to RetroArch.
     #[test]
     fn load_refuses_non_gba_files() {
         let dir = std::env::temp_dir().join("aes_gba_load_test");

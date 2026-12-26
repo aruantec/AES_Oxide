@@ -66,6 +66,11 @@ pub fn cached_title(rom: &Path) -> Option<String> {
         .filter(|t| !t.is_empty() && !t.contains('\u{FFFD}'))
 }
 
+static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn revision() -> u64 {
+    REVISION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn save_cached_title(rom: &Path, title: &str) {
     let p = meta_path(rom);
     if let Some(d) = p.parent() {
@@ -87,6 +92,7 @@ fn save_cover(rom: &Path, bytes: &[u8]) -> Option<PathBuf> {
         return None;
     }
     std::fs::rename(&tmp, &p).ok()?;
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(p)
 }
 
@@ -5586,7 +5592,9 @@ pub fn save_meta(rom: &Path, doc: &RomMetaDoc) -> std::io::Result<()> {
     }
     let tmp = p.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_string(doc)?)?;
-    std::fs::rename(&tmp, &p)
+    std::fs::rename(&tmp, &p)?;
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
 }
 
 /// Lacrima's ArcadePillarboxCropMetadataHelper — a user-locked
@@ -5785,22 +5793,6 @@ pub fn gather_image_candidates(query: &str) -> Vec<String> {
     let mut out = image_candidates(&agent, query, &[0.72], Duration::from_millis(5000));
     out.truncate(24);
     out
-}
-
-/// Box-art bytes for a game title — the ROM fetcher's candidate
-/// ladder (flat front cover > landscape scan > product photo) minus
-/// the sidecar save, for callers that cache under their own dir
-/// (the decomp catalog does, per project).
-pub fn boxart_bytes(query: &str) -> Option<Vec<u8>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(8)))
-        .http_status_as_error(true)
-        .build()
-        .into();
-    let aspects: &'static [f32] = &[0.72];
-    let candidates = image_candidates(&agent, query, aspects, Duration::from_millis(4500));
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    pick_cover(&agent, &candidates, aspects, &cancel).map(|(b, _)| b)
 }
 
 /// Download + decode-validate an image URL for the editor (`Add

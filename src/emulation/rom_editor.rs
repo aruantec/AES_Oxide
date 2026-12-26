@@ -1,12 +1,5 @@
-//! ROM metadata editor — a compact port of Lacrima's
-//! `EmulationMetadataOverlay` + `MetadataImageSearchOverlay`.
-//!
-//! Full-content overlay: "Metadata Editor" header, a two-column panel
-//! (Details left, Images right) and a Save/Close footer — same chrome
-//! as `tag_editor` but with the ROM field set (Developer, Platform,
-//! Game Info, Gameplay URL, read-only console ids) and the
-//! clipboard/URL/web-search cover sources. Saves land in the per-ROM
-//! `.meta` + `.img` + `.title` sidecars (`emu_meta`).
+//! Game metadata uses the audio editor's glass panel, tabs and artwork controls.
+//! Changes are stored in the per-game .meta, .img and .title sidecars.
 
 use eframe::egui::{self, CornerRadius, Margin, Rect, Stroke, UiBuilder};
 use std::collections::{HashMap, HashSet};
@@ -14,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use crate::emulation::emu_meta;
-use crate::tag_editor::{cover_uv, scale_style, TagEditor as T};
+use crate::tag_editor::{cover_uv, TagEditor as T, desktop::{self, Action}};
 
 // Palette shared with tag_editor (MetadataOverlay.axaml colors).
 const SUBTEXT: egui::Color32 = egui::Color32::from_rgb(0xD8, 0xD8, 0xD8);
@@ -289,7 +282,12 @@ struct LoadedDoc {
 // ------------------------------------------------------------------
 // The editor
 // ------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab { Details, Info, Gameplay, Artwork }
+
 pub struct RomEditor {
+    tab: Tab,
+    selected_image: Option<usize>,
     open: bool,
     shown: bool,
     saved: Option<PathBuf>,
@@ -333,6 +331,8 @@ impl RomEditor {
             open: false,
             shown: false,
             saved: None,
+            tab: Tab::Details,
+            selected_image: None,
             path: PathBuf::new(),
             platform: String::new(),
             load_rx: None,
@@ -491,6 +491,7 @@ impl RomEditor {
         } else {
             kind
         };
+        self.selected_image = Some(self.images.len());
         self.images.push(Img {
             kind,
             data,
@@ -637,214 +638,145 @@ impl RomEditor {
             self.open = self.shown;
             return;
         }
-        ui.painter().rect_filled(
-            content,
-            0.0,
-            egui::Color32::from_black_alpha((230.0 * fade) as u8),
-        );
-        let _ = ui.interact(content, egui::Id::unique("rom_scrim"), egui::Sense::click());
-
-        let area = Rect::from_min_max(
-            content.min + egui::vec2(24.0, 16.0) * s,
-            content.max - egui::vec2(24.0, 20.0) * s,
-        );
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(area)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-            |ui| {
-                ui.set_opacity(fade);
-                scale_style(ui.style_mut(), s);
-                let head = ui
-                    .scope_builder(
-                        UiBuilder::new()
-                            .max_rect(area.with_min_x(area.min.x + 6.0 * s))
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                        |ui| self.header(ui, s),
-                    )
-                    .response
-                    .rect;
-                let footer = Rect::from_min_max(
-                    egui::pos2(area.min.x + 6.0 * s, area.max.y - 36.0 * s),
-                    area.max,
-                );
-                let panel = Rect::from_min_max(
-                    egui::pos2(area.min.x, head.max.y + 12.0 * s),
-                    egui::pos2(area.max.x, footer.min.y - 12.0 * s),
-                );
-                self.panel(ui, panel, s);
-                self.footer(ui, footer, s);
-            },
-        );
-
-        // The results overlay paints above the editor itself.
+        if !content.is_positive() { return; }
+        let mut editor = ui.new_child(UiBuilder::new().id_salt("game-metadata").max_rect(content));
+        editor.set_opacity(fade);
+        if !self.shown || self.search.open { editor.disable(); }
+        self.desktop(&mut editor, content, s);
         if self.search.open {
             self.search_ui(ui, content, s);
         }
-        if self.shown && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.search.open {
-                self.search.open = false;
-            } else {
-                self.shown = false;
+        if self.shown && !egui::Popup::is_any_open(&ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.back();
+        }
+    }
+
+    pub(crate) fn back(&mut self) {
+        if self.search.open { self.search.open = false; } else { self.shown = false; }
+    }
+
+    fn desktop(&mut self, ui: &mut egui::Ui, area: Rect, s: f32) {
+        use egui::{vec2, Align2, FontId, Color32};
+        let (r, k, dismiss) = desktop::header(ui, area, s, &mut self.tab, [
+            (Tab::Details, "Details"), (Tab::Info, "Game Info"),
+            (Tab::Gameplay, "Gameplay"), (Tab::Artwork, "Artwork"),
+        ]);
+        let rect = |x, y, w, h| Rect::from_min_size(r.min + vec2(x, y) * k, vec2(w, h) * k);
+        let ready = self.load_rx.is_none();
+        if !ready {
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Loading metadata...",
+                FontId::proportional(22. * k), Color32::WHITE);
+        } else {
+            if desktop::action(ui, rect(40., 434., 300., 50.), k, Action::Artwork, true).clicked() {
+                self.tab = Tab::Artwork;
+            }
+            self.preview(ui, r, k);
+            match self.tab {
+                Tab::Details => {
+                    let field = desktop::metadata_field;
+                    self.dirty |= field(ui, k, rect(509., 109., 551., 50.), "Title", &mut self.title, &[]);
+                    self.dirty |= field(ui, k, rect(509., 188., 551., 50.), "Developer", &mut self.developer, &[]);
+                    self.dirty |= field(ui, k, rect(509., 267., 551., 50.), "Platform", &mut self.platform, &[]);
+                    self.dirty |= field(ui, k, rect(385., 376., 150., 50.), "Year", &mut self.year, &[]);
+                    self.dirty |= field(ui, k, rect(560., 376., 500., 50.), "Genre", &mut self.genre,
+                        &["Action", "Adventure", "Arcade", "Fighting", "Platform", "Puzzle", "Racing",
+                          "Role-playing (RPG)", "Shooter", "Simulator", "Sport", "Strategy", "Survival Horror"]);
+                }
+                Tab::Info => {
+                    let extra = self.catalog_id != 0 || !self.tid.is_empty() || !self.mid.is_empty();
+                    self.dirty |= desktop::metadata_field(ui, k, rect(385., 108., 675., if extra { 213. } else { 321. }),
+                        "Game Info", &mut self.comment, &[]);
+                    if extra {
+                        let mut info = ui.new_child(UiBuilder::new().max_rect(rect(385., 334., 675., 100.))
+                            .layout(egui::Layout::top_down(egui::Align::Min)));
+                        egui::ScrollArea::vertical().id_salt("game-ids").show(&mut info, |ui| {
+                            for (name, value) in [("Title ID", &self.tid), ("Media ID", &self.mid), ("Modes", &self.catalog_modes)] {
+                                if !value.is_empty() {
+                                    ui.add(egui::Label::new(format!("{name}    {value}")).selectable(true));
+                                }
+                            }
+                            if self.catalog_id != 0 {
+                                ui.hyperlink_to("AruanGI / GameDB / IGDB",
+                                    format!("https://app.lizardbyte.dev/GameDB/games/{}.json", self.catalog_id));
+                            }
+                        });
+                    }
+                }
+                Tab::Gameplay => {
+                    self.dirty |= desktop::metadata_field(ui, k, rect(385., 145., 675., 50.),
+                        "Gameplay URL", &mut self.video_url, &[]);
+                    if desktop::action(ui, rect(385., 226., 264., 50.), k, Action::Find, true).clicked() {
+                        self.search.start(ui.ctx(), SearchMode::Gameplay, format!("{} gameplay", self.title.trim()));
+                    }
+                    if desktop::action(ui, rect(670., 226., 195., 50.), k, Action::Remove, !self.video_url.is_empty()).clicked() {
+                        self.video_url.clear();
+                        self.dirty = true;
+                    }
+                }
+                Tab::Artwork => self.artwork_tools(ui, r, k),
+            }
+        }
+        let (apply, cancel) = desktop::footer(ui, r, k, &self.path, self.err.as_deref(), ready);
+        if dismiss || cancel { self.shown = false; }
+        if apply {
+            match self.save() {
+                Ok(()) => {
+                    self.saved = Some(self.path.clone());
+                    self.dirty = false;
+                    self.err = None;
+                    self.shown = false;
+                }
+                Err(e) => self.err = Some(e),
             }
         }
     }
 
-    fn header(&self, ui: &mut egui::Ui, s: f32) {
-        ui.spacing_mut().item_spacing.y = 4.0 * s;
-        ui.label(
-            egui::RichText::new("Metadata Editor")
-                .size(42.0 * s)
-                .strong()
-                .color(egui::Color32::WHITE),
-        );
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0 * s;
-            ui.label(egui::RichText::new("Title").size(20.0 * s).color(SUBTEXT));
-            ui.label(
-                egui::RichText::new(&self.title)
-                    .size(20.0 * s)
-                    .color(egui::Color32::WHITE),
-            );
-            ui.label(
-                egui::RichText::new("Platform")
-                    .size(20.0 * s)
-                    .color(SUBTEXT),
-            );
-            ui.label(
-                egui::RichText::new(&self.platform)
-                    .size(20.0 * s)
-                    .color(egui::Color32::WHITE),
-            );
-        });
-    }
-
-    fn field(&mut self, ui: &mut egui::Ui, s: f32, label: &str, wide: f32, min_h: f32, ro: bool) {
-        ui.label(egui::RichText::new(label).size(14.0 * s).color(SUBTEXT));
-        let v = match label {
-            "Title" => &mut self.title,
-            "Developer" => &mut self.developer,
-            "Platform" => &mut self.platform,
-            "Year" => &mut self.year,
-            "Genre" => &mut self.genre,
-            "Game Info" => &mut self.comment,
-            "Gameplay URL" => &mut self.video_url,
-            "Title ID" => &mut self.tid,
-            "Media ID" => &mut self.mid,
-            _ => return,
-        };
-        let changed = if ro {
-            T::text_box(
-                ui,
-                s,
-                egui::Id::unique(("romf", label)),
-                &mut v.as_str(),
-                wide,
-                min_h,
-                14.0,
-                "",
-            )
-            .changed()
-        } else {
-            T::text_box(
-                ui,
-                s,
-                egui::Id::unique(("romf", label)),
-                v,
-                wide,
-                min_h,
-                16.0,
-                "",
-            )
-            .changed()
-        };
-        self.dirty |= changed && !ro;
-        ui.add_space(6.0 * s);
-    }
-
-    fn details(&mut self, ui: &mut egui::Ui, s: f32) {
-        ui.spacing_mut().item_spacing.y = 8.0 * s;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0 * s;
-            ui.label(
-                egui::RichText::new("Details")
-                    .size(22.0 * s)
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            );
-            if self.load_rx.is_some() {
-                ui.add(
-                    egui::Spinner::new()
-                        .size(16.0 * s)
-                        .color(egui::Color32::from_rgb(0x2E, 0xB5, 0xFF)),
-                );
-                ui.label(
-                    egui::RichText::new("Loading metadata…")
-                        .size(13.0 * s)
-                        .color(egui::Color32::from_rgb(0x2E, 0xB5, 0xFF)),
-                );
+    fn image_texture(img: &mut Img, ui: &egui::Ui, i: usize) {
+        if img.tex.is_some() || img.tex_failed { return; }
+        match image::load_from_memory(&img.data) {
+            Ok(c) => {
+                let rgba = c.to_rgba8();
+                let (tw, th) = rgba.dimensions();
+                img.tex = Some(crate::shared_tex::load_tex(ui.ctx(), format!("rom_img_{i}"),
+                    egui::ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], &rgba),
+                    egui::TextureOptions::LINEAR));
             }
-        });
-        egui::ScrollArea::vertical()
-            .id_salt("rom_details_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0 * s;
-                let wide = ui.available_width();
-                self.field(ui, s, "Title", wide, 0.0, false);
-                self.field(ui, s, "Developer", wide, 0.0, false);
-                self.field(ui, s, "Platform", wide, 0.0, false);
-                self.field(ui, s, "Year", (120.0 * s).min(wide), 0.0, false);
-                self.field(ui, s, "Genre", wide, 0.0, false);
-                self.field(ui, s, "Game Info", wide, 90.0 * s, false);
-                if self.catalog_id != 0 {
-                    if !self.catalog_modes.is_empty() {
-                        ui.label(format!("Modes · {}", self.catalog_modes));
+            Err(_) => img.tex_failed = true,
+        }
+    }
+
+    fn preview(&mut self, ui: &mut egui::Ui, r: Rect, k: f32) {
+        use egui::{vec2, Vec2, Sense};
+        let active = self.images.iter().position(|im| im.kind == ImgKind::Cover);
+        let mut index = if self.tab == Tab::Artwork { self.selected_image.or(active) } else { active }
+            .unwrap_or(0).min(self.images.len().saturating_sub(1));
+        let ph = self.placeholder.get_or_insert_with(|| crate::shared_tex::load_tex(ui.ctx(),
+            "rom_cover_ph", crate::library::placeholder_image(), egui::TextureOptions::LINEAR));
+        if let Some(img) = self.images.get_mut(index) { Self::image_texture(img, ui, index); }
+        let tex = self.images.get(index).and_then(|im| im.tex.as_ref()).unwrap_or(ph);
+        let preview = Rect::from_min_size(r.min + vec2(40., 108.) * k, Vec2::splat(300. * k));
+        desktop::artwork(ui, preview, tex, k, true);
+        if self.tab != Tab::Artwork { return; }
+        let rect = |x, y, w, h| Rect::from_min_size(r.min + vec2(x, y) * k, vec2(w, h) * k);
+        let mut strip = ui.new_child(UiBuilder::new().max_rect(rect(385., 221., 675., 124.)));
+        egui::ScrollArea::horizontal().id_salt("art-filmstrip").show(&mut strip, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 11. * k;
+                for (j, im) in self.images.iter_mut().enumerate() {
+                    let (tile, resp) = ui.allocate_exact_size(Vec2::splat(96. * k), Sense::click());
+                    if resp.clicked() {
+                        index = j;
+                        self.selected_image = Some(j);
                     }
-                    ui.hyperlink_to("AruanGI · GameDB / IGDB", format!("https://app.lizardbyte.dev/GameDB/games/{}.json", self.catalog_id));
-                }
-                // File Path — read-only, wrapping.
-                ui.label(
-                    egui::RichText::new("File Path")
-                        .size(14.0 * s)
-                        .color(SUBTEXT),
-                );
-                let fp = self.path.to_string_lossy().to_string();
-                T::text_box(
-                    ui,
-                    s,
-                    egui::Id::unique("rom_file_path"),
-                    &mut fp.as_str(),
-                    wide,
-                    0.0,
-                    14.0,
-                    "",
-                );
-                ui.add_space(6.0 * s);
-                // Gameplay URL + Add/Remove Gameplay buttons.
-                self.field(ui, s, "Gameplay URL", wide, 0.0, false);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0 * s;
-                    let pad = egui::vec2(12.0, 8.0) * s;
-                    let bw = (wide - 8.0 * s) / 2.0;
-                    if T::button(ui, "Add Gameplay", egui::vec2(bw, 0.0), pad).clicked() {
-                        let q = format!("{} gameplay", self.title);
-                        self.search
-                            .start(ui.ctx(), SearchMode::Gameplay, q.trim().to_string());
+                    if ui.is_rect_visible(tile) {
+                        Self::image_texture(im, ui, j);
+                        desktop::artwork(ui, tile, im.tex.as_ref().unwrap_or(ph), k, j == index || resp.has_focus());
                     }
-                    if T::button(ui, "Remove Gameplay", egui::vec2(bw, 0.0), pad).clicked() {
-                        self.video_url.clear();
-                        self.dirty = true;
-                    }
-                });
-                ui.add_space(6.0 * s);
-                if !self.tid.is_empty() {
-                    self.field(ui, s, "Title ID", wide, 0.0, true);
-                }
-                if !self.mid.is_empty() {
-                    self.field(ui, s, "Media ID", wide, 0.0, true);
                 }
             });
+        });
+        self.selected_image = (!self.images.is_empty()).then_some(index);
     }
 
     /// Kind combobox (EmulationImageKinds).
@@ -876,38 +808,48 @@ impl RomEditor {
         changed
     }
 
-    fn panel(&mut self, ui: &mut egui::Ui, rect: Rect, s: f32) {
-        ui.painter().rect(
-            rect,
-            CornerRadius::same((10.0 * s).round() as u8),
-            PANEL_BG,
-            Stroke::new(1.0, PANEL_LINE),
-            egui::StrokeKind::Inside,
-        );
-        let inner = rect.shrink(13.0 * s);
-        let gap = 12.0 * s;
-        let left_w = (340.0 * s).min((inner.width() - gap) * 0.5);
-        let details = Rect::from_min_size(inner.min, egui::vec2(left_w, inner.height()));
-        let images = Rect::from_min_max(egui::pos2(details.max.x + gap, inner.min.y), inner.max);
-        let loading = self.load_rx.is_some();
-        for (r, left) in [(details, true), (images, false)] {
-            ui.scope_builder(
-                UiBuilder::new()
-                    .max_rect(r)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-                |ui| {
-                    ui.set_clip_rect(r.expand(2.0).intersect(ui.clip_rect()));
-                    // Fields stay greyed while the doc is loading so an
-                    // early edit/Save can't clobber unloaded values.
-                    ui.add_enabled_ui(!loading, |ui| {
-                        if left {
-                            self.details(ui, s);
-                        } else {
-                            self.images_ui(ui, s);
-                        }
-                    });
-                },
-            );
+    fn artwork_tools(&mut self, ui: &mut egui::Ui, r: Rect, k: f32) {
+        use egui::{vec2, Align2, FontId};
+        let rect = |x, y, w, h| Rect::from_min_size(r.min + vec2(x, y) * k, vec2(w, h) * k);
+        let index = self.selected_image.unwrap_or(0);
+        let old = self.images.get(index).map_or(self.add_kind, |im| im.kind);
+        let mut kind = old;
+        ui.painter().text(rect(385., 119., 0., 0.).min, Align2::LEFT_CENTER,
+            "Image type", FontId::proportional(20. * k), SUBTEXT);
+        super::ice_combo(ui, rect(385., 148., 675., 48.), k, "rom-kind", kind.label(), |ui| {
+            for &value in ImgKind::ALL { ui.selectable_value(&mut kind, value, value.label()); }
+        });
+        let add = desktop::action(ui, rect(385., 371., 192., 48.), k, Action::Add, true);
+        let before = self.images.len();
+        egui::Popup::menu(&add).width(545. * k)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                self.images_ui(ui, k);
+                if self.images.len() != before || self.search.open { ui.close(); }
+            });
+        if before == 0 {
+            if old != kind { self.add_kind = kind; }
+            return;
+        }
+        if old == ImgKind::Cover {
+            ui.painter().text(rect(599., 371., 242., 48.).center(), Align2::CENTER_CENTER,
+                "Active cover", FontId::proportional(20. * k), GREEN);
+        } else if desktop::action(ui, rect(599., 371., 242., 48.), k, Action::Promote, true).clicked() {
+            kind = ImgKind::Cover;
+        }
+        if kind != old {
+            if kind == ImgKind::Cover {
+                for im in &mut self.images {
+                    if im.kind == ImgKind::Cover { im.kind = ImgKind::BoxArt; }
+                }
+            }
+            self.images[index].kind = kind;
+            self.dirty = true;
+        }
+        if desktop::action(ui, rect(863., 371., 197., 48.), k, Action::Remove, true).clicked() {
+            self.images.remove(index);
+            self.selected_image = None;
+            self.dirty = true;
         }
     }
 
@@ -1041,188 +983,6 @@ impl RomEditor {
                 }
             });
 
-        // Image cards — same wrap grid as the audio editor.
-        egui::ScrollArea::vertical()
-            .id_salt("rom_images_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if self.placeholder.is_none() {
-                    self.placeholder = Some(crate::shared_tex::load_tex(
-                        ui.ctx(),
-                        "rom_cover_ph",
-                        crate::library::placeholder_image(),
-                        egui::TextureOptions::LINEAR,
-                    ));
-                }
-                let ph = self.placeholder.clone();
-                let card_w = 220.0 * s;
-                let gap = 8.0 * s;
-                let inner_w = card_w - 26.0 * s;
-                let cols = ((ui.available_width() + gap) / (card_w + gap))
-                    .floor()
-                    .max(1.0) as usize;
-                let mut front = None;
-                let mut remove = None;
-                let active = self.images.iter().position(|i| i.kind == ImgKind::Cover);
-                for start in (0..self.images.len()).step_by(cols) {
-                    let end = (start + cols).min(self.images.len());
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for i in start..end {
-                            let img = &mut self.images[i];
-                            egui::Frame::new()
-                                .fill(BOX_BG)
-                                .stroke(Stroke::new(1.0, BOX_LINE))
-                                .corner_radius(CornerRadius::same((8.0 * s).round() as u8))
-                                .inner_margin(Margin::same((12.0 * s).round() as i8))
-                                .show(ui, |ui| {
-                                    ui.vertical(|ui| {
-                                        ui.set_width(inner_w);
-                                        ui.spacing_mut().item_spacing.y = 8.0 * s;
-                                        if Self::kind_combo(
-                                            ui,
-                                            s,
-                                            ("rom_kind", i),
-                                            inner_w,
-                                            &mut img.kind,
-                                        ) && img.kind == ImgKind::Cover
-                                        {
-                                            front = Some(i);
-                                        }
-                                        let (r, _) = ui.allocate_exact_size(
-                                            egui::vec2(inner_w, 160.0 * s),
-                                            egui::Sense::hover(),
-                                        );
-                                        if img.tex.is_none() && !img.tex_failed {
-                                            match image::load_from_memory(&img.data) {
-                                                Ok(c) => {
-                                                    let rgba = c.to_rgba8();
-                                                    let (tw, th) = rgba.dimensions();
-                                                    img.tex = Some(crate::shared_tex::load_tex(
-                                                        ui.ctx(),
-                                                        format!("rom_img_{i}"),
-                                                        egui::ColorImage::from_rgba_unmultiplied(
-                                                            [tw as usize, th as usize],
-                                                            &rgba,
-                                                        ),
-                                                        egui::TextureOptions::LINEAR,
-                                                    ));
-                                                }
-                                                Err(_) => img.tex_failed = true,
-                                            }
-                                        }
-                                        if let Some(t) = img.tex.as_ref().or(ph.as_ref()) {
-                                            ui.painter().image(
-                                                t.id(),
-                                                r,
-                                                cover_uv(t.size_vec2(), r.size()),
-                                                egui::Color32::WHITE,
-                                            );
-                                        }
-                                        if active == Some(i) {
-                                            ui.label(
-                                                egui::RichText::new("Active cover")
-                                                    .size(13.0 * s)
-                                                    .strong()
-                                                    .color(GREEN),
-                                            );
-                                        } else if T::button(
-                                            ui,
-                                            "Use as Cover",
-                                            egui::vec2(inner_w, 0.0),
-                                            pad,
-                                        )
-                                        .clicked()
-                                        {
-                                            front = Some(i);
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Min),
-                                            |ui| {
-                                                if T::button(ui, "Remove", egui::Vec2::ZERO, pad)
-                                                    .clicked()
-                                                {
-                                                    remove = Some(i);
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-                        }
-                    });
-                    ui.add_space(gap);
-                }
-                if let Some(i) = front {
-                    for (j, im) in self.images.iter_mut().enumerate() {
-                        if j != i && im.kind == ImgKind::Cover {
-                            im.kind = ImgKind::BoxArt;
-                        }
-                    }
-                    self.images[i].kind = ImgKind::Cover;
-                    self.dirty = true;
-                }
-                if let Some(i) = remove {
-                    self.images.remove(i);
-                    self.dirty = true;
-                }
-            });
-    }
-
-    fn footer(&mut self, ui: &mut egui::Ui, rect: Rect, s: f32) {
-        let mut clicked = None;
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(rect)
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0 * s;
-                let pad = egui::vec2(14.0, 8.0) * s;
-                let loading = self.load_rx.is_some();
-                if T::button(ui, "Close", egui::Vec2::ZERO, pad).clicked() {
-                    clicked = Some(0);
-                }
-                // Save stays off until the doc lands — saving half-
-                // loaded fields would write them back over real data.
-                ui.add_enabled_ui(!loading, |ui| {
-                    if T::button(ui, "Save", egui::Vec2::ZERO, pad).clicked() {
-                        clicked = Some(1);
-                    }
-                });
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new("Edit metadata and images for the selected game.")
-                                .size(18.0 * s)
-                                .color(SUBTEXT),
-                        )
-                        .truncate(),
-                    );
-                    if let Some(e) = &self.err {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(e.clone())
-                                    .size(14.0 * s)
-                                    .color(egui::Color32::LIGHT_RED),
-                            )
-                            .truncate(),
-                        );
-                    }
-                });
-            },
-        );
-        match clicked {
-            Some(0) => self.shown = false,
-            Some(1) => match self.save() {
-                Ok(()) => {
-                    self.saved = Some(self.path.clone());
-                    self.dirty = false;
-                    self.err = None;
-                    self.shown = false;
-                }
-                Err(e) => self.err = Some(e),
-            },
-            _ => {}
-        }
     }
 
     // --------------------------------------------------------------

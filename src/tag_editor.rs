@@ -1,6 +1,6 @@
 //! Music metadata and artwork editor with a compact single-column fallback.
 
-mod desktop;
+pub(crate) mod desktop;
 
 use eframe::egui::{self, CornerRadius, Margin, Rect, Stroke, UiBuilder};
 use lofty::config::WriteOptions;
@@ -100,6 +100,7 @@ pub struct TagEditor {
     lyrics: String,
     images: Vec<ImageEntry>,
     selected_image: Option<usize>,
+    tab: desktop::Tab,
     add_kind: PictureType,
     add_path: String,
     err: Option<String>,
@@ -133,6 +134,7 @@ impl TagEditor {
             lyrics: String::new(),
             images: Vec::new(),
             selected_image: None,
+            tab: desktop::Tab::Details,
             add_kind: PictureType::CoverFront,
             add_path: String::new(),
             err: None,
@@ -439,6 +441,17 @@ impl TagEditor {
             }
         }
 
+        if !compact && content.is_positive() {
+            let mut child = ui.new_child(UiBuilder::new().id_salt("audio-tags").max_rect(content));
+            child.set_opacity(fade);
+            if !self.shown { child.disable(); }
+            self.desktop(&mut child, content, s);
+            if self.shown && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.shown = false;
+            }
+            return;
+        }
+
         // Scrim (#E6000000) + click swallow so nothing under the overlay
         // keeps receiving pointer input.
         ui.painter().rect_filled(
@@ -470,10 +483,6 @@ impl TagEditor {
                     v.corner_radius = CornerRadius::same((10. * s) as u8);
                 }
                 // Header StackPanel: Margin 6,0,0,12.
-                if !compact && content.width() >= 930. * s && content.height() >= 580. * s {
-                    self.desktop(ui, content, s);
-                    return;
-                }
                 let head = ui
                     .scope_builder(
                         UiBuilder::new()

@@ -784,6 +784,7 @@ pub struct HwRenderer {
     /// Last replayed frame seq â€” repaints of an unchanged frame skip
     /// the whole op pass and only re-scanout.
     rendered_seq: u64,
+    remote: Option<aes_companion::Scanout>,
     surface_format: wgpu::TextureFormat,
     /// Overlay-shader input: the display crop alone, opaque, at
     /// `crop * scale` px â€” `(w, h, texture, view)`. See `display_view`.
@@ -1219,6 +1220,7 @@ impl HwRenderer {
             bind_linear,
             bind_nearest,
             rendered_seq: 0,
+            remote: None,
             surface_format,
             rows,
             display: None,
@@ -1265,6 +1267,32 @@ impl HwRenderer {
                 view
             }
         }
+    }
+
+    pub(super) fn draw_frame(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
+                             frame: &HwFrame, filter: u8, true_color: bool) {
+        if self.rendered_seq != frame.seq {
+            self.poses.clone_from(&frame.poses);
+            self.replay(queue, encoder, &frame.ops, &frame.vram, filter, true_color);
+            self.rendered_seq = frame.seq;
+        }
+    }
+
+    pub(super) fn stream_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+                               encoder: &mut wgpu::CommandEncoder, frame: &HwFrame) -> bool {
+        if !aes_companion::control::send_video() {
+            self.remote = None;
+            return false;
+        }
+        let (x, y, right, bottom) = frame.crop;
+        let (w, h) = (right.saturating_sub(x), bottom.saturating_sub(y));
+        if w == 0 || h == 0 { return false; }
+        let view = self.display_view(w, h);
+        self.blit_display(queue, encoder, frame.crop);
+        let scan = self.remote.get_or_insert_with(|| aes_companion::Scanout::new(device));
+        scan.record(device, encoder, &view, [w * self.scale, h * self.scale],
+                    super::psx::PSX_DISPLAY_ASPECT, frame.seq);
+        true
     }
 
     /// Copy the display crop into the `display_view` texture through
@@ -1935,22 +1963,12 @@ impl egui_wgpu::CallbackTrait for PsxGpuCallback {
             let _ = original.prepare(device, queue, screen_descriptor, egui_encoder, callback_resources);
         }
         let mut r = self.renderer.lock().unwrap_or_else(|p| p.into_inner());
-        if r.rendered_seq != self.frame.seq {
-            r.poses.clone_from(&self.frame.poses);
-            r.replay(
-                queue,
-                egui_encoder,
-                &self.frame.ops,
-                &self.frame.vram,
-                self.texture_filter,
-                self.true_color,
-            );
-            r.rendered_seq = self.frame.seq;
-        }
+        r.draw_frame(queue, egui_encoder, &self.frame, self.texture_filter, self.true_color);
+        let copied = r.stream_frame(device, queue, egui_encoder, &self.frame);
         // The overlay-shader draw samples the crop-only display
         // texture (see `display_view`) and needs its own uniforms.
         if let Some(s) = &self.shader {
-            r.blit_display(queue, egui_encoder, self.frame.crop);
+            if !copied { r.blit_display(queue, egui_encoder, self.frame.crop); }
             return s.prepare(device, queue, screen_descriptor, egui_encoder, callback_resources);
         }
         let (x0, y0, x1, y1) = self.frame.crop;

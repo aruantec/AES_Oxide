@@ -6,8 +6,6 @@
 //! the keyboard and the gamepad's sticks (`pad_from`) and hands it over
 //! packed in one atomic word.
 //!
-//! A ROM the core refuses is "not ours": with no pinned N64 default the
-//! launch falls back to RetroArch.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -818,9 +816,7 @@ impl Session {
         self.status.lock().unwrap_or_else(|p| p.into_inner()).status.clone()
     }
 
-    /// The loader's refusal of the game, once the worker gave up on it
-    /// (not a ROM, unsupported format) — the cue for the RetroArch
-    /// fallback.
+    /// The reason the worker could not load a game.
     pub fn load_error(&self) -> Option<String> {
         let sh = self.status.lock().unwrap_or_else(|p| p.into_inner());
         match &sh.status {
@@ -829,8 +825,7 @@ impl Session {
         }
     }
 
-    /// The worker has the game loaded (the launch can no longer fall
-    /// back to RetroArch).
+    /// The worker has loaded the game.
     pub fn loaded(&self) -> bool {
         self.status.lock().unwrap_or_else(|p| p.into_inner()).loaded
     }
@@ -1932,8 +1927,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Non-N64 files are refused by the loader — that refusal is what
-    /// routes an unpinned N64 launch to RetroArch.
     #[test]
     fn load_refuses_non_n64_files() {
         let dir = std::env::temp_dir().join("aes_n64_load_test");

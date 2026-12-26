@@ -180,6 +180,9 @@ pub struct AudioPlayer {
     _decode: JoinHandle<()>,
     /// Post-EQ samples for the spectrum analyzer, drained by the UI.
     spectrum_ring: HeapCons<f32>,
+    meter_count: Arc<AtomicU32>,
+    meter_input: Option<HeapCons<f32>>,
+    meter_thread: Option<std::thread::Thread>,
     out_rate: u32,
 }
 
@@ -245,6 +248,9 @@ impl AudioPlayer {
         // Spectrum tap ring: small, drop-oldest is fine.
         let spec_ring = HeapRb::<f32>::new(out_rate as usize / 2);
         let (mut spec_prod, spec_cons) = spec_ring.split();
+        let (mut meter_prod, meter_input) = HeapRb::<f32>::new(out_rate as usize / 4).split();
+        let meter_count = Arc::new(AtomicU32::new(0));
+        let meter = meter_count.clone();
 
         // Decode thread waits for Load commands.
         let (tx, rx) = mpsc::channel::<Cmd>();
@@ -268,6 +274,8 @@ impl AudioPlayer {
         // silence instead of slamming.
         let fade_len = out_rate as usize / 2;
         let mut fade_pos = 0usize;
+        let mut remote = aes_companion::SoundTap::default();
+        let mut stereo = Vec::new();
         let data_cb = move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
             // Decoder bumped the flush counter (new track/seek): drop
             // any stale PCM still in the ring.
@@ -308,6 +316,9 @@ impl AudioPlayer {
             } else {
                 1.0
             };
+            let send = aes_companion::send_music() && !muted;
+            let measure = !paused && meter.load(Ordering::Relaxed) != 0;
+            stereo.clear();
             for frame in data.chunks_mut(channels) {
                 let (mut l, mut r) = if muted {
                     (0.0, 0.0)
@@ -366,8 +377,12 @@ impl AudioPlayer {
                     }
                 }
                 eq.process(&mut l, &mut r);
+                if send { stereo.extend_from_slice(&[l * rg_lin, r * rg_lin]); }
                 let _ = spec_prod.try_push(l);
                 let _ = spec_prod.try_push(r);
+                if measure && meter_prod.vacant_len() >= 2 {
+                    meter_prod.push_slice(&[l, r]);
+                }
                 smoothed += (target - smoothed) * alpha;
                 frame[0] = l * smoothed;
                 if channels > 1 {
@@ -376,6 +391,10 @@ impl AudioPlayer {
                         *s = 0.0;
                     }
                 }
+            }
+            if send {
+                remote.push(&stereo, out_rate, 2, |v| v);
+                if aes_companion::mute_local() { data.fill(0.); }
             }
         };
         let stream = device.build_output_stream(
@@ -392,6 +411,9 @@ impl AudioPlayer {
             _stream: stream,
             _decode: decode,
             spectrum_ring: spec_cons,
+            meter_count,
+            meter_input: Some(meter_input),
+            meter_thread: None,
             out_rate,
         })
     }
@@ -644,6 +666,52 @@ impl AudioPlayer {
 
     pub(crate) fn about_sound(&self) -> crate::about::Sound {
         self.shared.about.clone()
+    }
+
+    /// The Windows event loop can throttle hidden windows. The phone needs a
+    /// separate reader at audio cadence, without doing FFT work on the callback.
+    pub(crate) fn phone_meter(&mut self, enabled: bool, cfg: &crate::settings::Spectrum) {
+        use crate::spectrum_bar::{bar_count, SpectrumBar};
+        use std::time::Instant;
+        let count = if enabled && self.state() == PlayerState::Playing {
+            bar_count(cfg.bar_width, cfg.bar_spacing) as u32
+        } else { 0 };
+        if self.meter_count.load(Ordering::Relaxed) == count { return; }
+        self.meter_count.store(count, Ordering::Relaxed);
+        if let Some(thread) = &self.meter_thread {
+            thread.unpark();
+            return;
+        }
+        let Some(mut input) = self.meter_input.take() else { return };
+        let request = self.meter_count.clone();
+        let rate = self.out_rate;
+        let worker = std::thread::Builder::new().name("aes-phone-spectrum".into()).spawn(move || {
+            let period = Duration::from_millis(32);
+            let mut analyzer = super::Spectrum::new(rate as f32);
+            let mut bars = SpectrumBar::new();
+            let mut pcm = vec![0.; rate as usize / 4];
+            let mut last = Instant::now() - period;
+            while input.write_is_held() {
+                let count = request.load(Ordering::Relaxed) as usize;
+                if count == 0 {
+                    input.clear();
+                    std::thread::park_timeout(Duration::from_secs(1));
+                    continue;
+                }
+                let now = Instant::now();
+                let n = input.pop_slice(&mut pcm);
+                if n > 0 && let Some(client) = aes_companion::control::client()
+                    && client.wants_spectrum()
+                {
+                    analyzer.feed(&pcm[..n]);
+                    let dt = now.duration_since(last).as_secs_f32().min(0.1);
+                    client.spectrum(bars.phone_frame(analyzer.bars(), dt, count));
+                    last = now;
+                }
+                std::thread::park_timeout(period.saturating_sub(now.elapsed()));
+            }
+        });
+        self.meter_thread = worker.ok().map(|w| w.thread().clone());
     }
 
     /// Output device sample rate — the rate spectrum PCM arrives at.

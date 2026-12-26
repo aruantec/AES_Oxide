@@ -68,6 +68,9 @@ pub(super) struct Router {
     #[cfg(windows)]
     source: crate::settings::PadSource,
     pub buttons: u16,
+    pub(super) menu_bits: u16,
+    pub(super) menu_chord: bool,
+    pub(super) menu_enabled: bool,
     pub(super) quick_state: Option<psx::StateReq>,
     pub directions: u16,
     pub sticks: [[f32; 2]; 2],
@@ -112,6 +115,8 @@ impl Router {
         self.taps.clear();
         self.quick_state = None;
         self.buttons = 0;
+        self.menu_bits = 0;
+        self.menu_chord = false;
         self.directions = 0;
         self.sticks = Default::default();
     }
@@ -174,6 +179,17 @@ impl Router {
         let previous = self.samples[i].held;
         raw.pressed |= raw.held & !previous;
         self.samples[i] = raw;
+        if self.menu_enabled {
+            self.menu_bits |= raw.held;
+            let y = raw.sticks[0][1];
+            if y > 0.6 { self.menu_bits |= 1<<4; }
+            if y < -0.6 { self.menu_bits |= 1<<6; }
+            const BOTH: u16 = aruanps2::pad::BTN_L3 | aruanps2::pad::BTN_R3;
+            if raw.held & BOTH == BOTH {
+                self.menu_chord = true;
+                self.blocked[i] |= BOTH;
+            }
+        }
         if self.editing {
             self.blocked[i] = raw.held;
             self.center[i] = raw.sticks.map(|s| strength(s) > 0.16);
@@ -212,6 +228,14 @@ impl Router {
         self.merge(remap(&self.maps[i], raw.held & !self.blocked[i]), sticks);
     }
 
+    pub(super) fn remote(&mut self) {
+        if self.editing || !aes_companion::streaming() { return; }
+        let pad = aes_companion::pad();
+        let mut sticks = pad.sticks;
+        if self.maps[0].swap_sticks { sticks.swap(0, 1); }
+        self.merge(remap(&self.maps[0], pad.held), sticks);
+    }
+
     fn merge(&mut self, bits: u16, sticks: [[f32; 2]; 2]) {
         self.buttons |= bits;
         let [x, y] = sticks[0];
@@ -233,6 +257,7 @@ impl Session {
         Some(match self {
             Self::External(_) => return None,
             Self::Psx(s) => &mut s.gamepad,
+            Self::Ps4(s) => &mut s.gamepad,
             Self::Ps2(s) => &mut s.gamepad,
             Self::Psp(s) => &mut s.gamepad,
             Self::Gcn(s) => &mut s.gamepad,
@@ -281,6 +306,12 @@ impl Session {
             return t;
         }
         match self {
+            Self::Ps4(_) => {
+                t[0] = "Touchpad";
+                t[1] = "L3";
+                t[2] = "R3";
+                t[3] = "Options";
+            }
             Self::Ps2(_) => {
                 t[1] = "L3";
                 t[2] = "R3";
@@ -329,6 +360,25 @@ impl Session {
 mod tests {
     use super::*;
     use aruanpsx::buttons as b;
+
+    #[test]
+    fn quick_menu_requires_both_sticks_on_one_pad_and_blocks_until_release() {
+        use aruanps2::pad::{BTN_L3 as L, BTN_R3 as R};
+        let mut router = Router::default();
+        router.menu_enabled = true;
+        let mut tick = |first, second| {
+            router.begin_frame();
+            router.route(0, Sample { held: first, ..Default::default() });
+            router.route(1, Sample { held: second, ..Default::default() });
+            (router.menu_chord, router.buttons)
+        };
+        assert_eq!(tick(R, 0), (false, R));
+        assert_eq!(tick(R, L), (false, R | L));
+        assert_eq!(tick(L | R, 0), (true, 0));
+        assert_eq!(tick(R, 0), (false, 0));
+        assert_eq!(tick(0, 0), (false, 0));
+        assert_eq!(tick(L, 0), (false, L));
+    }
 
     #[test]
     fn quick_states_use_one_pad_and_consume_the_shoulder_until_release() {

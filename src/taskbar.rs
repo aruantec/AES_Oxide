@@ -54,7 +54,7 @@ pub fn taskbar_progress(np: &NowPlaying) -> Option<(bool, u64)> {
 }
 
 #[cfg(windows)]
-pub use imp::Media;
+pub use imp::{Media, activate_existing};
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use crate::mpris::Media;
@@ -138,6 +138,19 @@ mod imp {
     /// after Explorer announces the button (and again if it restarts).
     static BUTTON_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
     static NEED_BUTTONS: AtomicBool = AtomicBool::new(false);
+    static ACTIVATE: OnceLock<u32> = OnceLock::new();
+
+    fn activation_message() -> u32 {
+        *ACTIVATE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("AES.Oxide.Activate")) })
+    }
+
+    pub fn activate_existing() {
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, PostMessageW};
+        let msg = activation_message();
+        if msg != 0 {
+            let _ = unsafe { PostMessageW(Some(HWND_BROADCAST), msg, WPARAM(0), LPARAM(0)) };
+        }
+    }
 
     const THBN_CLICKED: usize = 0x1800;
     const ID_PREV: u32 = 1;
@@ -159,6 +172,12 @@ mod imp {
         _id: usize,
         _data: usize,
     ) -> LRESULT {
+        if umsg != 0 && umsg == activation_message() {
+            if let Some(ctx) = CTX.get() {
+                crate::emulation::host::activate(ctx);
+            }
+            return LRESULT(0);
+        }
         let created = BUTTON_CREATED_MSG.load(Ordering::Relaxed);
         if created != 0 && umsg == created {
             NEED_BUTTONS.store(true, Ordering::Relaxed);

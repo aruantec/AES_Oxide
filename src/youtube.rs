@@ -494,6 +494,23 @@ pub fn channel_url(input: &str) -> Option<String> {
     Some(format!("https://www.youtube.com/{root}"))
 }
 
+// Only use a playlist ID from a YouTube link. A shared watch link often
+// includes both v= and list= and should follow the list in an Album Feed.
+pub(crate) fn feed_playlist_id(input: &str) -> Option<String> {
+    let url = input.trim().split('#').next()?;
+    let address = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
+    let (host, rest) = address.split_once('/')?;
+    let path = rest.split('?').next()?.trim_end_matches('/');
+    match host.to_ascii_lowercase().as_str() {
+        "www.youtube.com" | "youtube.com" | "music.youtube.com" | "m.youtube.com"
+            if matches!(path, "playlist" | "watch") || path.starts_with("shorts/") => {}
+        "youtu.be" if path.len() == 11 && path.bytes().all(is_id_char) => {}
+        _ => return None,
+    }
+    let id = query_param(url, "list")?;
+    (!id.is_empty() && id.len() <= 128 && id.bytes().all(is_id_char)).then_some(id)
+}
+
 use innertube_rs::models::playlist::PlaylistVideoItem;
 
 pub const CHANNEL_BATCH: usize = 50;
@@ -509,18 +526,39 @@ pub struct Uploads {
 }
 
 impl Uploads {
+    pub fn open_feed(url: &str) -> Result<Self, String> {
+        let Some(list) = feed_playlist_id(url) else {
+            return Self::open_channel(channel_url(url).ok_or("Enter a playlist link, channel link or @handle")?);
+        };
+        let yt = client().ok_or("Could not connect to the video service")?;
+        let first = run(playlist::get_playlist(&yt, &list)).and_then(Result::ok)
+            .ok_or("Could not load this playlist. Check that it is accessible without signing in.")?;
+        let mut feed = Self {
+            id: format!("playlist:{list}"),
+            name: first.title,
+            videos: first.videos.into(),
+            token: first.continuation_token,
+            ..Default::default()
+        };
+        feed.filter();
+        Ok(feed)
+    }
+
     pub fn open(url: &str) -> Result<Self, String> {
-        let url = channel_url(url).ok_or("Enter a YouTube channel link")?;
-        let yt = client().ok_or("Could not connect to YouTube")?;
+        Self::open_channel(channel_url(url).ok_or("Enter a channel link")?)
+    }
+
+    fn open_channel(url: String) -> Result<Self, String> {
+        let yt = client().ok_or("Could not connect to the video service")?;
         let id = if let Some((_, id)) = url.split_once("/channel/") {
             id.to_owned()
         } else {
             run(innertube_rs::endpoints::navigation::resolve_url(&yt, &url))
                 .and_then(Result::ok).and_then(|endpoint| endpoint.browse)
-                .ok_or("Could not find that YouTube channel")?.browse_id
+                .ok_or("Could not find that channel")?.browse_id
         };
         if !id.starts_with("UC") || id.len() != 24 || !id.bytes().all(is_id_char) {
-            return Err("Invalid YouTube channel ID".into());
+            return Err("Invalid channel ID".into());
         }
         // The channel's public uploads playlist includes videos beyond
         // the first grid of cards and supplies the track labels directly.
@@ -566,9 +604,9 @@ impl Uploads {
     /// Keep a page's unused entries in memory until the user accepts.
     pub fn next_batch(&mut self) -> Result<Vec<PlaylistVideoItem>, String> {
         self.take_with(|token| {
-            let yt = client().ok_or("Could not reconnect to YouTube")?;
+            let yt = client().ok_or("Could not reconnect to the video service")?;
             let page = run(playlist::get_playlist_continuation(&yt, token))
-                .and_then(Result::ok).ok_or("Could not load more uploads. Reopen the channel to resume.")?;
+                .and_then(Result::ok).ok_or("Could not load the next page of videos. Try again later.")?;
             Ok((page.videos, page.continuation_token))
         })
     }
@@ -583,7 +621,7 @@ impl Uploads {
             if batch.len() == CHANNEL_BATCH { break; }
             let Some(token) = self.token.take() else { break };
             if !self.pages.insert(token.clone()) {
-                return Err("YouTube repeated a page of uploads. Reopen the channel to resume.".into());
+                return Err("The feed returned a duplicate page. Try again later.".into());
             }
             let (page, next) = fetch(&token)?;
             self.videos = page.into();
@@ -592,6 +630,37 @@ impl Uploads {
         }
         Ok(batch)
     }
+}
+
+// Only definitive item-level answers qualify for automatic removal.
+// Login, age/region checks, upcoming streams, generic errors and failed
+// requests are inconclusive. Never request media to verify availability.
+fn removal_status(status: &str, reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    matches!(status, "ERROR" | "UNPLAYABLE" | "LOGIN_REQUIRED")
+        && (reason.contains("video has been removed") || reason.contains("video was removed")
+            || reason.contains("video has been deleted") || reason.contains("video is private")
+            || reason.contains("private video") || reason.contains("video is no longer available")
+            || reason.contains("account associated with this video has been terminated"))
+}
+
+/// Only the publication metadata is needed for a user-ordered playlist.
+pub(crate) fn published_at(id: &str) -> Option<i64> {
+    let yt = client()?;
+    let info = player(&yt, id, Some("IOS"))?;
+    let date = info.publish_date().or_else(|| info.upload_date())?;
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(date) {
+        return Some(t.timestamp());
+    }
+    Some(chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?
+        .and_hms_opt(0, 0, 0)?.and_utc().timestamp())
+}
+
+pub(crate) fn confirmed_removed(id: &str) -> bool {
+    let Some(yt) = client() else { return false };
+    let Some(info) = player(&yt, id, Some("IOS")) else { return false };
+    let status = info.playability_status;
+    removal_status(&status.status, status.reason.as_deref().unwrap_or(""))
 }
 
 pub fn cache_video(v: PlaylistVideoItem) -> String {
@@ -780,6 +849,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_explicit_removal_reasons_prune_feed_items() {
+        assert!(super::removal_status("ERROR", "This video has been removed by the uploader"));
+        assert!(super::removal_status("LOGIN_REQUIRED", "This video is private."));
+        assert!(!super::removal_status("ERROR", "Video unavailable"));
+        assert!(!super::removal_status("LOGIN_REQUIRED", "Sign in to confirm your age"));
+        assert!(!super::removal_status("LIVE_STREAM_OFFLINE", "This live event will begin soon"));
+    }
+
+    #[test]
     fn only_channel_links_are_expanded_as_uploads() {
         let link = "https://www.youtube.com/@BOOMBAPEMPIRE-k3e";
         for input in [link, "@BOOMBAPEMPIRE-k3e", "m.youtube.com/@BOOMBAPEMPIRE-k3e/videos?view=0"] {
@@ -789,6 +867,22 @@ pub(crate) mod tests {
             "https://youtube.com/playlist?list=PL123", "https://other.example/@music",
             "https://youtube.com.example/@music", "https://youtube.com/@"] {
             assert_eq!(channel_url(other), None);
+        }
+    }
+
+    #[test]
+    fn album_feed_recognizes_playlist_shares_without_treating_track_ids_as_lists() {
+        for url in [
+            "https://www.youtube.com/playlist?list=PLabc-123_Z&si=test",
+            "https://music.youtube.com/playlist?list=PLabc-123_Z",
+            "https://m.youtube.com/watch?v=abcdefghijk&list=PLabc-123_Z&index=2",
+            "https://youtu.be/abcdefghijk?list=PLabc-123_Z#time",
+        ] {
+            assert_eq!(feed_playlist_id(url).as_deref(), Some("PLabc-123_Z"));
+        }
+        for url in ["https://example.com/playlist?list=PLabc", "@music", "youtube.com/playlist?list=",
+                    "youtube.com/watch?v=abcdefghijk", "youtube.com/playlist?list=PL/bad"] {
+            assert_eq!(feed_playlist_id(url), None);
         }
     }
 

@@ -223,7 +223,6 @@ pub enum Kind {
     Dolphin,
     Cemu,
     Eden,
-    RetroArch,
     /// A re/decomp PC port — a native game exe spawned bare (no CLI
     /// args, cwd = the install dir). Window resolution spans the
     /// spawned pid, its descendants (launcher → game handoffs) and
@@ -282,8 +281,6 @@ impl Session {
     /// `profile_xuid` (Xenia only) is passed as
     /// `--logged_profile_slot_0_xuid` so a provisioned profile signs
     /// in without the (unclickable through capture) NoProfileDialog.
-    /// `retroarch_core` (RetroArch kind only) is the selected
-    /// Libretro core library RetroArch loads via `-L`.
     /// `match_root` (Decomp kind only) is the install root — also the
     /// working dir — and the path scope the window resolver matches
     /// process images against (launchers spawn the game outside the
@@ -297,7 +294,6 @@ impl Session {
         low_latency: bool,
         profile_xuid: Option<u64>,
         kind: Kind,
-        retroarch_core: Option<PathBuf>,
         match_root: Option<PathBuf>,
     ) -> Result<Self, String> {
         session_log(&format!(
@@ -500,53 +496,6 @@ impl Session {
                 }
                 cmd.arg("-g").arg(game);
             }
-            // RetroArch (RetroArchHandler.BuildRetroArchStartInfo):
-            // --appendconfig <focus overrides> -L <core> <rom>. The
-            // core is the managed 3DS Libretro download the user
-            // picked; no --fullscreen — the window is hidden/cloaked
-            // like the other launches.
-            Kind::RetroArch => {
-                let core = retroarch_core.as_ref().ok_or_else(|| {
-                    "No 3DS core installed — press Download all cores in Settings → Emulation"
-                        .to_string()
-                })?;
-                // Linux: RA ignores the compositor-driven fullscreen
-                // configure (commits a windowed-size surface) —
-                // request fullscreen client-side so it fills the
-                // nested output. Windows stays windowed (WGC captures
-                // the hidden window).
-                #[cfg(not(windows))]
-                cmd.arg("--fullscreen");
-                if let Some(cfg_path) =
-                    retroarch_append_config(&exe_path, retroarch_core.as_deref())
-                {
-                    cmd.arg("--appendconfig").arg(cfg_path);
-                }
-                if let Some(log_path) = retroarch_log_path(retroarch_core.as_deref()) {
-                    cmd.arg("--verbose").arg("--log-file").arg(&log_path);
-                    // The worker's resolve-failure read pulls the
-                    // last [ERROR] line from this file — per-section,
-                    // like the cores themselves.
-                    transcript = Some(log_path);
-                }
-                cmd.arg("-L").arg(core).arg(game);
-                // Never inherit our std handles — after the
-                // watchdog's AttachConsole/FreeConsole cycle ours
-                // can be dangling, and CreateProcess fails the spawn
-                // outright with ERROR_INVALID_HANDLE (os error 6).
-                cmd.stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                // Lacrima's CreateNoWindow — "hides the console log
-                // window". --verbose makes RA AllocConsole() when the
-                // parent has none; the flag keeps that console
-                // invisible instead of flashing a cmd window.
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-                }
-            }
             // xemu mounts disc images via -dvd_path (XemuHandler's
             // BuildStartInfo); other file types pass bare.
             Kind::Xemu
@@ -695,9 +644,9 @@ impl Session {
         // On Linux, route emulator stdout/stderr to a transcript —
         // without it, "Failed to initialize GTK+" and friends are
         // invisible. Skip kinds that already own a transcript
-        // (shadPS4, RetroArch) and null-io RetroArch.
+        // (e.g. shadPS4).
         #[cfg(not(windows))]
-        if transcript.is_none() && kind != Kind::RetroArch {
+        if transcript.is_none() {
             let log_path = crate::settings::data_root()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join("emu-launch.log");
@@ -1506,145 +1455,6 @@ fn ensure_eden_setup() {
     }
 }
 
-/// `<data>/Emulators/3DS` — the section dir shared by the managed
-/// RetroArch install (`RetroArch/`) and the Libretro cores
-/// (`Libretro/`).
-fn three_ds_root() -> Option<PathBuf> {
-    crate::settings::data_root().map(|d| d.join("Emulators").join("3DS"))
-}
-
-/// The section root a RetroArch launch belongs to — the managed
-/// core path is `<root>/Libretro/cores/<id>/<lib>`, so its
-/// `Libretro` ancestor's parent IS the section dir (3DS, N64).
-/// User-configured core paths outside the managed tree fall back
-/// to the 3DS section.
-fn retroarch_root(core: Option<&Path>) -> Option<PathBuf> {
-    core.and_then(|c| {
-        c.ancestors()
-            .find(|a| a.file_name().is_some_and(|n| n == "Libretro"))
-            .and_then(|a| a.parent().map(|p| p.to_path_buf()))
-    })
-    .or_else(three_ds_root)
-}
-
-/// RetroArchHandler's focus-override appendconfig — a hidden window
-/// never has focus, so pause_nonactive stays off and game-focus
-/// hotkey grabs are disabled. On Windows RA runs plain windowed (the
-/// parked window is the capture surface); on Linux it fullscreens
-/// onto the nested compositor's output. video_threaded is off so the
-/// core's retro_run stays on the main thread — azahar's threaded
-/// video path faulted inside amdvlk under capture. The system dir
-/// follows the resolved frontend (`<launcher>/system` — Lacrima's
-/// GetRetroArchSystemDirectories shape: BIOS/firmware is shared
-/// across every section's cores); save/state dirs stay under the
-/// section's Libretro tree so core data survives regardless of which
-/// retroarch.exe the handler resolves to. Written under the AES data
-/// dir (always writable — a user-installed RetroArch may sit in
-/// Program Files).
-fn retroarch_append_config(exe: &Path, core: Option<&Path>) -> Option<PathBuf> {
-    let root = retroarch_root(core)?;
-    let libretro = root.join("Libretro");
-    let path = root.join("retroarch-aes.cfg");
-    let mut lines = vec![
-        "pause_nonactive = \"false\"".to_string(),
-        "input_auto_game_focus = \"0\"".to_string(),
-        // Windowed on Windows (the parked window is the capture
-        // surface); fullscreen on Linux so RA's toplevel fills the
-        // nested compositor's output.
-        format!(
-            "video_fullscreen = \"{}\"",
-            if cfg!(windows) { "false" } else { "true" }
-        ),
-        "video_threaded = \"false\"".to_string(),
-        format!(
-            "system_directory = \"{}\"",
-            exe.parent()
-                .unwrap_or(&libretro)
-                .join("system")
-                .display()
-        ),
-        format!(
-            "savefile_directory = \"{}\"",
-            libretro.join("saves").display()
-        ),
-        format!(
-            "savestate_directory = \"{}\"",
-            libretro.join("states").display()
-        ),
-    ];
-    // PPSSPP's bundled GLEW can't init under RA's glcore driver (core
-    // profile) — `gl` gives it the compatibility context its G3D
-    // backend needs. PSP-section launches only, Linux only (Windows
-    // keeps glcore — D3D/GPU capture doesn't hit the GLEW path).
-    if !cfg!(windows) && root.file_name().is_some_and(|n| n == "PSP") {
-        lines.push("video_driver = \"gl\"".to_string());
-    }
-    let body = lines.join("\n") + "\n";
-    if std::fs::read_to_string(&path).ok().as_deref() != Some(body.as_str()) {
-        std::fs::create_dir_all(&root).ok()?;
-        std::fs::write(&path, body).ok()?;
-    }
-    // RA ignores a *_directory override that doesn't exist
-    // ("savefile_directory is not a directory, ignoring") — the dirs
-    // must exist BEFORE spawn or saves silently fall back to the
-    // frontend's own dirs.
-    let _ = std::fs::create_dir_all(exe.parent().unwrap_or(&root).join("system"));
-    let _ = std::fs::create_dir_all(libretro.join("saves"));
-    let _ = std::fs::create_dir_all(libretro.join("states"));
-    Some(path)
-}
-
-/// RetroArchHandler.SaturnBiosFileNames — the Saturn IPL dumps
-/// Beetle/Yabause-family cores load from the frontend system dir.
-const SATURN_BIOS_FILES: [&str; 3] = ["saturn_bios.bin", "sega_101.bin", "mpr-17933.bin"];
-
-/// RequiresSaturnBios — Lacrima gates on the core filename matching
-/// saturn/yabause/yabasanshiro/beetle (empty selection counts).
-fn saturn_core_needs_bios(core: &Path) -> bool {
-    let name = core
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    name.is_empty()
-        || name.contains("saturn")
-        || name.contains("yabause")
-        || name.contains("yabasanshiro")
-        || name.contains("beetle")
-}
-
-/// TryGetSaturnBiosValidationError — the pre-launch firmware gate for
-/// the Saturn handler. The effective system dir is the one our
-/// appendconfig writes: `<frontend>/system` (the shared
-/// `Emulators/RetroArch/system` for managed installs). Returns the
-/// actionable multi-line message when no region's dump is there.
-pub fn saturn_bios_error(exe: &Path, core: &Path) -> Option<String> {
-    if !saturn_core_needs_bios(core) {
-        return None;
-    }
-    let sys = exe.parent()?.join("system");
-    if SATURN_BIOS_FILES.iter().any(|f| sys.join(f).is_file()) {
-        return None;
-    }
-    Some(format!(
-        "Sega Saturn BIOS files are missing.\n\n\
-         Copy legally obtained BIOS dumps into this RetroArch system folder:\n\
-         {}\n\n\
-         Required files (at least one region):\n\
-           - saturn_bios.bin\n  - sega_101.bin\n  - mpr-17933.bin\n\n\
-         US: saturn_bios.bin | Japan: sega_101.bin | Europe: mpr-17933.bin",
-        sys.display()
-    ))
-}
-
-/// The `--verbose --log-file` target — retroarch-launch.log under
-/// the section dir (RetroArchHandler's GetRetroArchLogFilePath
-/// shape). The launch-failure path reads its last error line.
-fn retroarch_log_path(core: Option<&Path>) -> Option<PathBuf> {
-    let root = retroarch_root(core)?;
-    let _ = std::fs::create_dir_all(&root);
-    Some(root.join("retroarch-launch.log"))
-}
-
 /// EdenHandler's WaitForRenderReadyOutputAsync — eden-cli logs
 /// "RenderReady" once the render surface exists; the resolve gate
 /// reads the launch transcript incrementally so the token can skip
@@ -1827,11 +1637,7 @@ fn worker_main(
         // Dolphin's CaptureStartupDelayMs — its Qt shell churns
         // through several windows before the render surface exists.
         Kind::Dolphin => 1800,
-        // CemuHandler.CaptureStartupDelayMs = 250; Eden's is 250
-        // too (EdenHandler.CaptureStartupDelayMs). RetroArch's is
-        // 200 (RetroArchHandler.CaptureStartupDelayMs).
         Kind::Cemu | Kind::Eden => 250,
-        Kind::RetroArch => 200,
         _ => 0,
     };
     let poll = if matches!(
@@ -1843,7 +1649,6 @@ fn worker_main(
             | Kind::Dolphin
             | Kind::Cemu
             | Kind::Eden
-            | Kind::RetroArch
             | Kind::Decomp
     ) {
         25
@@ -2317,19 +2122,8 @@ fn worker_main(
     }
 
     if hwnd.is_invalid() {
-        let failure = if stop.load(Ordering::Relaxed) {
+        let failure = if stop.load(Ordering::Relaxed) || !alive(proc) {
             Status::Exited
-        } else if !alive(proc) {
-            if kind == Kind::RetroArch {
-                let reason = transcript
-                    .as_ref()
-                    .and_then(|p| std::fs::read_to_string(p).ok())
-                    .and_then(|s| retroarch_error_notice(&s))
-                    .unwrap_or_else(|| "RetroArch exited before creating its window".into());
-                Status::Failed(reason)
-            } else {
-                Status::Exited
-            }
         } else {
             Status::Failed("no render window found".into())
         };
@@ -2368,10 +2162,7 @@ fn worker_main(
     //    ORIGINAL saved state — re-preparing would snapshot the
     //    stripped/hidden style and break the failure-path restore.
     let saved = hidden.remove(&(hwnd.0 as usize)).unwrap_or_else(|| {
-        // PrepareWindowForCapture is a no-op for Eden — an
-        // unswept target just gets state-snapshotted, never
-        // restyled mid-boot (same reason Lacrima no-ops it).
-        if matches!(kind, Kind::Eden | Kind::RetroArch) {
+        if kind == Kind::Eden {
             snapshot_window(hwnd)
         } else {
             prepare_window_for_capture(hwnd)
@@ -2413,17 +2204,13 @@ fn worker_main(
             }
         }
         set_cloaked(hwnd, true);
-    } else if kind != Kind::RetroArch {
+    } else {
         hide_window(hwnd);
     }
     // Cemu: never send into the wx UI thread (SetMenu blocks while
     // it's busy) — the menubar goes away under RemoveWindow-
-    // Decorations + the game render anyway. RetroArch has no HMENU;
-    // sending SetMenu/DrawMenuBar into its busy window thread mid-
-    // boot is the same blocking hazard. Decomp games skip it for the
-    // same reason — an arbitrary game's window thread can stall
-    // under load, and game windows carry no HMENU anyway.
-    if !matches!(kind, Kind::Cemu | Kind::RetroArch | Kind::Decomp) {
+    // Decorations. Decomp window threads can also block during setup.
+    if !matches!(kind, Kind::Cemu | Kind::Decomp) {
         strip_menu(hwnd);
     }
     // Catch anything that appeared since the last poll.
@@ -2436,24 +2223,9 @@ fn worker_main(
         &mut console_t,
     );
 
-    if kind == Kind::RetroArch {
-        // The sweep has had the whole process cloaked since spawn —
-        // move the target to the corner BEFORE uncloaking so nothing
-        // ever flashes on-screen. Lacrima's WgcCaptureControl runs
-        // Win32API.RestoreWindow (ShowWindow SW_RESTORE) right before
-        // StartCapture: RA creates its window WITHOUT WS_VISIBLE and
-        // shows it a beat later — attach during the hidden window
-        // fails CreateForWindow with E_INVALIDARG and leaves the game
-        // running uncaptured. SW_RESTORE forces it visible.
-        park_retroarch_window(hwnd);
-        set_cloaked(hwnd, false);
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-    }
     // 3. Attach WGC — frames land in the shared slots (CPU mirror +
     //    zero-copy GPU ring).
-    let mut capture = wgc::Capture::start(
+    let capture = wgc::Capture::start(
         hwnd,
         frames.clone(),
         gpu.clone(),
@@ -2461,14 +2233,6 @@ fn worker_main(
         low_latency,
     );
     set_status(Status::Capturing);
-    if kind == Kind::RetroArch {
-        // RetroArchHandler: Prepare*ForCapture are no-ops so the
-        // Vulkan window renders until the capture exists; the window
-        // handler then runs Win32API.MoveAway — a bare SetWindowPos to
-        // the virtual-screen corner and NOTHING else.
-        undecorate_retroarch_window(hwnd);
-        park_retroarch_window(hwnd);
-    }
 
     // 4. Monitor: stop request, process exit, or capture failure.
     //    The sweep keeps parking late windows (dialogs, consoles) the
@@ -2493,24 +2257,12 @@ fn worker_main(
             app_hwnd,
             &mut console_t,
         );
-        if kind == Kind::RetroArch {
-            retroarch_watchdog(
-                pid,
-                &mut hwnd,
-                &mut capture,
-                &frames,
-                &gpu,
-                &render,
-                low_latency,
-                &hwnd_out,
-            );
-        }
         // The capture target isn't swept — strip its menu too so a
         // late-attached menu bar can't leak into the captured frame.
-        // (Skipped for Cemu, RetroArch and Decomp — SetMenu/
+        // (Skipped for Cemu and Decomp because SetMenu/
         // DrawMenuBar can block on their busy window threads, and
         // game windows carry no HMENU anyway.)
-        if !matches!(kind, Kind::Cemu | Kind::RetroArch | Kind::Decomp) {
+        if !matches!(kind, Kind::Cemu | Kind::Decomp) {
             strip_menu(hwnd);
         }
         // Lacrima's ForceEmulatorFocus, sustained: a cloaked window
@@ -2536,20 +2288,8 @@ fn worker_main(
 
     if let Some(err) = capture_err {
         // Capture died but the game may still run — put the windows
-        // back so the user can interact with/close it. RetroArch is
-        // the exception: its window was only snapshotted, never
-        // mutated — writing the saved style back can clobber the
-        // WS_VISIBLE RA sets itself after our snapshot (leaving the
-        // window permanently hidden and uncapturable).
-        if kind != Kind::RetroArch {
-            restore_window(hwnd, &saved);
-        } else {
-            // RA's windows were cloaked since spawn — uncloak them
-            // all so the user can see and close the emulator.
-            for w in process_windows_of(&win_pids(pid, kind, match_root), true) {
-                set_cloaked(w, false);
-            }
-        }
+        // back so the user can interact with or close them.
+        restore_window(hwnd, &saved);
         for (h, s) in hidden {
             restore_window(HWND(h as *mut _), &s);
         }
@@ -3566,66 +3306,6 @@ fn is_likely_eden_window(hwnd: HWND, main: HWND) -> bool {
     !has_caption || !has_thick
 }
 
-/// RetroArch renders into its own win32 window — class "RetroArch",
-/// title "RetroArch <version> — <core>" once a core is running.
-/// RetroArchHandler.IsLikelyRetroArchRenderWindow — menu-ish titles
-/// lose, then frontend/emulator title and class hints, then the
-/// process-main-window fallback. No size floor: RA's window can be
-/// small before the core's first SET_GEOMETRY resize.
-#[cfg(windows)]
-fn is_likely_retroarch_window(hwnd: HWND, main: HWND) -> bool {
-    if hwnd.is_invalid() {
-        return false;
-    }
-    // Aux windows first — they report the OWNER's pid (console
-    // windows do on Win11), so Panda3DS's "Log Console" would win
-    // the `hwnd == main` fallback and we'd capture the console
-    // instead of the game.
-    let class = class_name(hwnd).to_lowercase();
-    if class.contains("console")
-        || class.contains("ime")
-        || class.starts_with("temp_d3d_window")
-        || class == "diemwin"
-    {
-        return false;
-    }
-    let title = window_title(hwnd);
-    let t = title.trim().to_lowercase();
-    if !t.is_empty() {
-        for bad in [
-            "menu",
-            "settings",
-            "audio",
-            "video",
-            "input",
-            "controller",
-            "cheat",
-            "shader",
-            "playlist",
-            "load content",
-            "options",
-            "config",
-        ] {
-            if t.contains(bad) {
-                return false;
-            }
-        }
-        if t.contains("retroarch") || t.contains("citra") || t.contains("3ds") {
-            return true;
-        }
-    }
-    if !class.is_empty()
-        && (class.contains("retroarch")
-            || class.contains("sdl")
-            || class.contains("glfw")
-            || class.contains("azahar")
-            || class.contains("citra"))
-    {
-        return true;
-    }
-    hwnd == main
-}
-
 /// IsLikelyXeniaRenderWindow — heuristic for top-level candidates
 /// when no dedicated render child exists.
 #[cfg(windows)]
@@ -3640,7 +3320,6 @@ fn is_likely_render_window(hwnd: HWND, main: HWND, kind: Kind) -> bool {
         Kind::Dolphin => return is_likely_dolphin_window(hwnd, main),
         Kind::Cemu => return is_likely_cemu_window(hwnd, main),
         Kind::Eden => return is_likely_eden_window(hwnd, main),
-        Kind::RetroArch => return is_likely_retroarch_window(hwnd, main),
         Kind::Decomp => return is_likely_game_window(hwnd),
         Kind::Xenia => {}
     }
@@ -3745,11 +3424,9 @@ fn score_top_level(hwnd: HWND, pids: &[u32], main: HWND, kind: Kind) -> i64 {
     }
     // Flycast/xemu require a real client area before assign
     // (IsStableCaptureCandidate — the UI settles at ≥640×360).
-    // RetroArch has no size floor — its predicate accepts the
-    // process's main window at any size. Decomp ports get a lower
-    // 480×270 floor — pixel-art ports run small native windows.
+    // Decomp ports may use smaller native windows.
     let (mw, mh) = match kind {
-        Kind::Xenia | Kind::RetroArch => (0, 0),
+        Kind::Xenia => (0, 0),
         Kind::Decomp => (480, 270),
         _ => (640, 360),
     };
@@ -4259,155 +3936,6 @@ fn activate_targets(hwnd: HWND) -> usize {
     n
 }
 
-/// Strip the frame off RA's render window so only the game surface
-/// shows even when a core re-centers it on-screen. Removing
-/// WS_CAPTION drops the title bar but NOT the HMENU — a menu-less
-/// window just redraws the band over the client area, so SetMenu is
-/// still required. Idempotent: re-applied by
-/// the watchdog whenever the style creeps back or the hwnd is
-/// retargeted. Runs only after the capture exists so the style
-/// change can't stall boot-time rendering.
-#[cfg(windows)]
-fn undecorate_retroarch_window(hwnd: HWND) {
-    if hwnd.is_invalid() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-        return;
-    }
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as i64;
-        let frame = WS_CAPTION.0 as i64
-            | WS_THICKFRAME.0 as i64
-            | WS_SYSMENU.0 as i64
-            | WS_MINIMIZEBOX.0 as i64
-            | WS_MAXIMIZEBOX.0 as i64;
-        let new = (style & !frame) | WS_POPUP.0 as i64;
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as i64;
-        // WS_EX_TOOLWINDOW drops the taskbar/Alt-Tab entry; removing
-        // WS_EX_APPWINDOW keeps it out even after a core restyles.
-        let new_ex = (ex | WS_EX_TOOLWINDOW.0 as i64) & !(WS_EX_APPWINDOW.0 as i64);
-        if new != style || new_ex != ex {
-            if new != style {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, new as isize);
-            }
-            if new_ex != ex {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
-            }
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
-        // Removing WS_CAPTION doesn't detach the HMENU — Windows
-        // redraws the menu band inside the client area and WGC
-        // captures it. SetMenu(NULL) is required to actually drop it.
-        // Post-attach only, so the send can't stall boot.
-        if !GetMenu(hwnd).is_invalid() {
-            let _ = SetMenu(hwnd, None);
-            let _ = DrawMenuBar(hwnd);
-        }
-    }
-}
-
-/// Win32API.MoveAway — a bare SetWindowPos to the virtual-screen
-/// corner and NOTHING else. No toolwindow restyle: SWP_FRAMECHANGED →
-/// WM_STYLECHANGED lands in RA's window proc while a core's emu
-/// thread is mid-frame. No-op when the window already sits there.
-#[cfg(windows)]
-fn park_retroarch_window(hwnd: HWND) {
-    unsafe {
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        let want_x = vx + (vw - 100).max(0);
-        let want_y = vy + (vh - 100).max(0);
-        let mut r = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut r);
-        if r.left == want_x && r.top == want_y {
-            return;
-        }
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            want_x,
-            want_y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-}
-
-/// RetroArch needs a re-target decision when its render window was
-/// recreated — the capture hangs off the destroyed hwnd and gets zero
-/// frames otherwise (Lacrima's OnTargetHwndChanged re-attach).
-#[cfg(windows)]
-fn retroarch_needs_retarget(captured: HWND, resolved: HWND) -> bool {
-    !resolved.is_invalid() && resolved != captured
-}
-
-/// Lacrima's WindowHandler equivalent for RetroArch, run once per
-/// monitor pass:
-/// - re-park the capture window — cores re-center/resize it on
-///   geometry changes (Panda3DS put it back mid-screen), and a
-///   one-shot park visibly pops back on the desktop;
-/// - re-attach capture when the render hwnd was destroyed and
-///   recreated (fullscreen toggles, driver re-init);
-/// - cloak the core's console — Panda3DS AllocConsoles a "Log
-///   Console" window inside retroarch.exe. Consoles are conhost-
-///   owned, outside the pid sweep; AttachConsole→GetConsoleWindow is
-///   the only reliable way to reach one we don't own.
-#[cfg(windows)]
-fn retroarch_watchdog(
-    pid: u32,
-    hwnd: &mut HWND,
-    capture: &mut wgc::Capture,
-    frames: &Arc<Mutex<wgc::FrameSlot>>,
-    gpu: &Arc<wgc::GpuState>,
-    render: &Arc<wgc::RenderShared>,
-    low_latency: bool,
-    hwnd_out: &Arc<std::sync::atomic::AtomicUsize>,
-) {
-    unsafe {
-        // Hide the core's console — the sweep does this for every
-        // kind, but it also has to run while the watchdog is in its
-        // early-return reattach path (skipped entirely when this
-        // process already owns a console, e.g. test harnesses).
-        hide_pid_console(pid);
-        if !IsWindow(Some(*hwnd)).as_bool() {
-            let new = resolve_capture_target(&win_pids(pid, Kind::RetroArch, None), pid, Kind::RetroArch);
-            if retroarch_needs_retarget(*hwnd, new) {
-                // Same order as the initial attach — park before
-                // uncloak so a retargeted window can't flash either.
-                park_retroarch_window(new);
-                set_cloaked(new, false);
-                let _ = ShowWindow(new, SW_RESTORE);
-                *capture = wgc::Capture::start(
-                    new,
-                    frames.clone(),
-                    gpu.clone(),
-                    render.clone(),
-                    low_latency,
-                );
-                // The dead window's capture may have posted an err —
-                // clear it so the monitor doesn't kill the fresh
-                // attach on the new hwnd.
-                frames.lock().unwrap_or_else(|p| p.into_inner()).err = None;
-                *hwnd = new;
-                hwnd_out.store(new.0 as usize, Ordering::Relaxed);
-                undecorate_retroarch_window(new);
-            }
-            return;
-        }
-    }
-    undecorate_retroarch_window(*hwnd);
-    park_retroarch_window(*hwnd);
-}
-
 /// Undo prepare+hide — used when capture attach fails so the user can
 /// still see/close the emulator window.
 #[cfg(windows)]
@@ -4472,17 +4000,7 @@ fn sweep_hide(
     app: HWND,
     console_t: &mut Instant,
 ) {
-    // RetroArchHandler.PrepareProcessForCapture is a NO-OP:
-    // "RetroArch uses Vulkan/DX and can fail to render if its window
-    // is hidden before capture." That refers to SW_HIDE/ShowWindow
-    // hides — DWM cloaking is different: it clears no styles and the
-    // window still believes it is visible, so swapchain presents
-    // keep flowing. Cloak is therefore safe to apply from spawn —
-    // it kills the boot flash entirely; the resolved target is
-    // uncloaked right before attach (and only after it is already
-    // parked at the corner, so nothing ever flashes on-screen).
-    // Cores like Panda3DS AllocConsole a "Log Console" (console
-    // windows report the owner's pid on Win11) — those get SW_HIDE,
+    // Console windows can report the owner PID on Windows 11.
     // the reliable console hide. Consoles owned by conhost/
     // OpenConsole don't report the game's pid and never reach the
     // window sweep — AttachConsole→GetConsoleWindow is the only
@@ -4495,20 +4013,6 @@ fn sweep_hide(
         for &p in pids {
             hide_pid_console(p);
         }
-    }
-    if kind == Kind::RetroArch {
-        for hwnd in process_windows_of(pids, false) {
-            if hwnd == skip || hwnd.is_invalid() {
-                continue;
-            }
-            if class_name(hwnd).to_lowercase().contains("console") {
-                hide_console_window(hwnd);
-            } else {
-                set_cloaked(hwnd, true);
-            }
-        }
-        reclaim_app_focus(app, pids);
-        return;
     }
     for hwnd in process_windows_of(pids, false) {
         if hwnd == skip || hwnd.is_invalid() {
@@ -4546,10 +4050,7 @@ fn sweep_hide(
         );
         hidden.entry(hwnd.0 as usize).or_insert_with(|| {
             if class_name(hwnd).to_lowercase().contains("console") {
-                // ConsoleWindowClass is conhost-drawn — DWM cloaking
-                // is unreliable on it (why RetroArch's branch hid
-                // consoles with SW_HIDE instead). Any kind can own
-                // one — a decomp game spawning `cmd` for setup.
+                // ConsoleWindowClass requires an explicit hide.
                 hide_console_window(hwnd);
                 snapshot_window(hwnd)
             } else if cloak {
@@ -4574,7 +4075,6 @@ fn sweep_hide(
 /// windows are outside the pid sweep entirely (the per-window class
 /// check only catches consoles that report the owner's pid), and
 /// AttachConsole→GetConsoleWindow is the only reliable reach —
-/// Lacrima's console hide, generalized from RetroArch to every kind.
 /// The std-handle restore after FreeConsole is REQUIRED: FreeConsole
 /// leaves our std handles dangling, and the next Command::spawn
 /// dies in CreateProcess with ERROR_INVALID_HANDLE (os error 6).
@@ -4756,14 +4256,6 @@ pub fn launch_setup(exe: &str, kind: Option<Kind>) -> Result<(), String> {
         Some(Kind::Eden) => {
             ensure_eden_setup();
         }
-        // Bare retroarch.exe opens the menu — append the same focus/
-        // directory overrides a game launch uses so core settings the
-        // user changes land consistently.
-        Some(Kind::RetroArch) => {
-            if let Some(cfg) = retroarch_append_config(Path::new(exe), None) {
-                cmd.arg("--appendconfig").arg(cfg);
-            }
-        }
         _ => {}
     }
     let child = cmd
@@ -4876,116 +4368,8 @@ pub fn sync_mods(session: &Session, m: &egui::Modifiers, cur: &mut u8) {
     *cur = want;
 }
 
-/// Lacrima's `RetroArchHandler.IsRetroArchErrorLine` — the lines that
-/// count as errors when the process dies before creating a window.
-/// Called by the windows session-log path + cross-platform tests.
-#[allow(dead_code)]
-fn retroarch_is_error_line(line: &str) -> bool {
-    let l = line.trim().to_lowercase();
-    if l.is_empty() {
-        return false;
-    }
-    if l.contains("[error]")
-        || l.contains("libretro error")
-        || l.contains("required files are missing")
-        || l.contains("failed to load")
-        || l.contains("cannot initialize")
-        || l.contains("missing the bios")
-    {
-        return true;
-    }
-    l.contains("not found")
-        && (l.contains("_bios") || l.contains("sega_101") || l.contains("mpr-17933"))
-}
-
-/// `TryParseRetroArchSystemDirectoryFromLog` — the core's
-/// GET_SYSTEM_DIRECTORY env reply names the dir the user has to drop
-/// firmware into.
-#[allow(dead_code)]
-fn retroarch_system_dir_from_log<'a>(lines: &[&'a str]) -> Option<String> {
-    const MARKER: &str = "GET_SYSTEM_DIRECTORY:";
-    lines.iter().find_map(|line| {
-        line.to_lowercase()
-            .find(&MARKER.to_lowercase())
-            .and_then(|i| {
-                let p = line[i + MARKER.len()..].trim().trim_matches('"');
-                (!p.is_empty()).then(|| p.to_string())
-            })
-    })
-}
-
-/// `TryExtractRetroArchErrorDetails` + `EnhanceRetroArchErrorDetails` —
-/// summary is the last error line, details the whole error block;
-/// missing-firmware failures are rewritten into the actionable message
-/// (the real Beetle Saturn failure is `Cannot open BIOS file
-/// mpr-17933.bin` — the last [ERROR] tail just says content load
-/// failed, which is useless as a notice).
-#[allow(dead_code)]
-fn retroarch_error_notice(log: &str) -> Option<String> {
-    let lines: Vec<&str> = log.lines().collect();
-    let errors: Vec<String> = lines
-        .iter()
-        .filter(|l| retroarch_is_error_line(l))
-        .map(|l| l.trim().to_string())
-        .collect();
-    if errors.is_empty() {
-        return None;
-    }
-    let mut details = errors.join("\n");
-    let mut summary = errors.last().unwrap().clone();
-    let low = details.to_lowercase();
-    let saturn = low.contains("saturn_bios")
-        || low.contains("sega_101")
-        || low.contains("mpr-17933")
-        || low.contains("saturn");
-    let bios_missing = low.contains("missing the bios")
-        || low.contains("cannot open bios file")
-        || (low.contains("not found") && saturn);
-    if bios_missing {
-        summary = if saturn {
-            "Sega Saturn BIOS files are missing.".to_string()
-        } else {
-            "Required BIOS/firmware files are missing.".to_string()
-        };
-        details.push_str("\n\nCopy legally obtained BIOS dumps into:");
-        if let Some(dir) = retroarch_system_dir_from_log(&lines) {
-            details.push_str(&format!("\n{dir}"));
-        }
-        if saturn {
-            details.push_str(
-                "\nRequired files (at least one region): saturn_bios.bin, sega_101.bin, mpr-17933.bin",
-            );
-        }
-    } else if summary
-        .to_lowercase()
-        .contains("post-processing shader not found")
-        || low.contains("default_pre_post_process.glsl")
-    {
-        summary = "Dolphin core is missing required shader resources.".to_string();
-        details.push_str(
-            "\nEnsure RetroArch has the Dolphin system files under \
-             system\\dolphin-emu\\Sys\\Shaders\\default_pre_post_process.glsl.",
-        );
-    }
-    Some(format!("{summary}\n{details}"))
-}
-
 #[cfg(test)]
 mod tests {
-    /// Regression: a recreated render window must trigger re-attach —
-    /// capturing a destroyed hwnd yields zero frames ("game runs but
-    /// never gets captured").
-    #[test]
-    #[cfg(windows)]
-    fn retroarch_retarget_on_recreated_window() {
-        use super::HWND;
-        let dead = HWND(0x1000usize as _);
-        let alive = HWND(0x2000usize as _);
-        assert!(super::retroarch_needs_retarget(dead, alive));
-        assert!(!super::retroarch_needs_retarget(alive, alive));
-        assert!(!super::retroarch_needs_retarget(dead, HWND::default()));
-    }
-
     /// Focus reclaim only fires when an emulator-owned window holds
     /// the foreground — the parked emulator steals OS focus at
     /// launch and never returns it, killing every app shortcut.
@@ -5021,69 +4405,13 @@ mod tests {
         ));
     }
 
-    /// Regression: a Failed capture must end the session — otherwise
-    /// the emulator keeps running hidden and uncaptured ("game is
-    /// running though"), which is exactly the zombie state a failed
-    /// CreateForWindow left RetroArch in.
+    /// A failed capture must end the session.
     #[test]
     fn failed_status_counts_as_finished() {
         assert!(super::status_finished(&super::Status::Exited));
         assert!(super::status_finished(&super::Status::Failed("x".into())));
         assert!(!super::status_finished(&super::Status::Resolving));
         assert!(!super::status_finished(&super::Status::Capturing));
-    }
-
-    /// The Beetle Saturn no-BIOS boot ends with the generic
-    /// `[ERROR] [Content] Laden des Inhalts fehlgeschlagen` tail — the
-    /// actionable line is the `libretro ERROR` BIOS complaint above it.
-    /// The notice must surface the missing-BIOS message + the section
-    /// system dir, not just the content-load tail.
-    #[test]
-    fn retroarch_error_notice_surfaces_bios_error() {
-        let log = concat!(
-            "[INFO] [Environ] GET_SYSTEM_DIRECTORY: \
-             \"C:\\\\Emu\\\\SATURN\\\\Libretro\\\\system\".\n",
-            "[libretro ERROR] Cannot open BIOS file \
-             \"C:\\\\Emu\\\\SATURN\\\\Libretro\\\\system\\\\mpr-17933.bin\".\n",
-            "[ERROR] [Content] Laden des Inhalts fehlgeschlagen.\n"
-        );
-        let note = super::retroarch_error_notice(log).expect("error lines present");
-        assert!(note.contains("BIOS"), "{note}");
-        assert!(note.contains("mpr-17933"), "{note}");
-        assert!(note.contains("Libretro\\\\system"), "{note}");
-    }
-
-    /// A generic failure with no enhancement keeps the last [ERROR]
-    /// line as the summary and returns all error lines.
-    #[test]
-    fn retroarch_error_notice_generic_last_error() {
-        let log = "[INFO] starting\n[ERROR] [Foo] bar broke\n[INFO] done\n";
-        let note = super::retroarch_error_notice(log).expect("error line");
-        assert!(note.contains("bar broke"), "{note}");
-        assert!(super::retroarch_error_notice("[INFO] all good\n").is_none());
-    }
-
-    /// TryGetSaturnBiosValidationError — Beetle Saturn is gated on
-    /// saturn_bios.bin/sega_101.bin/mpr-17933.bin in <exe>/system;
-    /// non-Saturn-family cores (ymir) skip the check entirely.
-    #[test]
-    fn saturn_bios_gate() {
-        let dir = std::env::temp_dir().join(format!("aes_test_bios_{}", std::process::id()));
-        let sys = dir.join("system");
-        std::fs::create_dir_all(&sys).unwrap();
-        let exe = dir.join("retroarch.exe");
-        let beetle = dir.join("mednafen_saturn_libretro.dll");
-        let ymir = dir.join("ymir_libretro.dll");
-        // Missing → actionable message naming the system dir.
-        let e = super::saturn_bios_error(&exe, &beetle).expect("gated");
-        assert!(e.contains("BIOS"), "{e}");
-        assert!(e.contains("system"), "{e}");
-        // Non-saturn-family core → no gate.
-        assert!(super::saturn_bios_error(&exe, &ymir).is_none());
-        // Any region file releases the gate.
-        std::fs::write(sys.join("mpr-17933.bin"), b"x").unwrap();
-        assert!(super::saturn_bios_error(&exe, &beetle).is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The captured window is cloaked and never holds OS focus — SDL
@@ -5126,53 +4454,4 @@ mod tests {
         assert!(super::input_targets(windows::Win32::Foundation::HWND::default()).is_empty());
     }
 
-    /// Repro driver for the live RetroArch capture path — run with
-    /// `cargo test retroarch_session -- --ignored` and env:
-    ///   RA_EXE, RA_CORE, RA_GAME (full paths).
-    ///   RA_ROUNDS=N runs N back-to-back sessions (relaunch repro).
-    #[test]
-    #[ignore]
-    fn retroarch_session_repro() {
-        let exe = std::env::var("RA_EXE").expect("RA_EXE");
-        let core = std::path::PathBuf::from(std::env::var("RA_CORE").expect("RA_CORE"));
-        let game = std::path::PathBuf::from(std::env::var("RA_GAME").expect("RA_GAME"));
-        let ll = std::env::var("RA_LL").map(|v| v == "1").unwrap_or(true);
-        let rounds: u32 = std::env::var("RA_ROUNDS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1);
-        for round in 0..rounds {
-            let mut s = super::Session::start(
-                &exe,
-                &game,
-                ll,
-                None,
-                super::Kind::RetroArch,
-                Some(core.clone()),
-                None,
-            )
-            .expect("session start");
-            for i in 0..60 {
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                let st = s.status();
-                let st_txt = match &st {
-                    super::Status::Resolving => "Resolving".to_string(),
-                    super::Status::Capturing => "Capturing".to_string(),
-                    super::Status::Exited => "Exited".to_string(),
-                    super::Status::Failed(e) => format!("Failed({e})"),
-                };
-                eprintln!(
-                    "round={round} t={}ms status={st_txt} finished={}",
-                    i * 250,
-                    s.finished()
-                );
-                if matches!(st, super::Status::Exited | super::Status::Failed(_)) || s.finished() {
-                    break;
-                }
-            }
-            s.stop();
-            drop(s);
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-        }
-    }
 }

@@ -141,7 +141,10 @@ impl Shelves {
             }
             let selected = self.active == Some(list);
             let color = if selected || r.hovered() {
-                highlight(ui.ctx())
+                let tint = highlight(ui.ctx());
+                let bounds = Rect::from_center_size(c, Vec2::new(56., 50.) * s);
+                crate::home_dock::icon_button(ui.painter(), bounds, tint, selected, alpha);
+                tint
             } else {
                 Color32::WHITE
             };
@@ -158,12 +161,13 @@ impl Shelves {
 }
 
 pub(crate) fn icon(p: &egui::Painter, c: Pos2, fav: bool, s: f32, color: Color32, filled: bool) {
-    let stroke = Stroke::new(2.4 * s, color);
+    let stroke = Stroke::new((2.2 * s).max(1.), color);
     if fav {
         let points: Vec<_> = (0..10)
             .map(|i| {
-                c + Vec2::angled(i as f32 * std::f32::consts::PI / 5. - std::f32::consts::FRAC_PI_2)
-                    * if i % 2 == 0 { 17. * s } else { 8.5 * s }
+                c + Vec2::Y * (1.5 * s)
+                    + Vec2::angled(i as f32 * std::f32::consts::PI / 5. - std::f32::consts::FRAC_PI_2)
+                        * if i % 2 == 0 { 16.7 * s } else { 9.2 * s }
             })
             .collect();
         if filled {
@@ -180,15 +184,22 @@ pub(crate) fn icon(p: &egui::Painter, c: Pos2, fav: bool, s: f32, color: Color32
                 ));
             }
         }
-        p.add(egui::Shape::closed_line(points, stroke));
+        // Trim the joins so a sharp miter never sticks out past the other glyphs.
+        let mut outline = Vec::with_capacity(30);
+        for (i, &tip) in points.iter().enumerate() {
+            let a = tip.lerp(points[(i + 9) % 10], 0.11);
+            let b = tip.lerp(points[(i + 1) % 10], 0.11);
+            outline.extend([a, a.lerp(b, 0.5).lerp(tip, 0.5), b]);
+        }
+        p.add(egui::Shape::closed_line(outline, stroke));
     } else {
-        let arc = (0..=40)
-            .map(|i| c + Vec2::angled(-2.95 + i as f32 * 0.14) * 14. * s)
+        let arc = (0..=48)
+            .map(|i| c + Vec2::angled(-2.80 + i as f32 * 5.50 / 48.) * 14. * s)
             .collect();
         p.add(egui::Shape::line(arc, stroke));
         for line in [
-            [(-20., -9.), (-14., -2.), (-7., -8.)],
-            [(0., -8.), (0., 0.), (6., 4.)],
+            [(-14., -11.), (-14., -4.), (-7., -4.)],
+            [(0., -8.), (0., 0.), (5., 5.)],
         ] {
             p.add(egui::Shape::line(
                 line.map(|(x, y)| c + Vec2::new(x, y) * s).to_vec(),

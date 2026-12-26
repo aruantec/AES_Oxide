@@ -9,8 +9,7 @@ use std::f32::consts::PI;
 
 const TXT: C = C::from_rgb(237, 244, 250);
 const SUB: C = C::from_rgb(166, 185, 202);
-const BORDER: C = C::from_rgb(63, 77, 89);
-const GLASS: C = C::from_rgba_premultiplied(17, 23, 29, 211);
+use crate::home_dock::{BORDER, PANEL as GLASS};
 
 const PS_NAMES: [&str; 18] = [
     "Create",
@@ -36,38 +35,40 @@ const PS_NAMES: [&str; 18] = [
 pub(crate) fn ice_surface(p: &Painter, area: Rect, opacity: u8) {
     // Limit even white gameplay to a faint silhouette. Broad washes
     // soften the surface without sampling or copying the game texture.
-    p.rect_filled(area, 0., C::from_rgba_unmultiplied(11, 21, 33, opacity));
+    p.rect_filled(area, 0., crate::home_dock::surface(opacity));
     for (center, tint) in [
-        (area.left_top(), C::from_rgba_unmultiplied(152, 206, 236, 43)),
-        (area.right_bottom(), C::from_rgba_unmultiplied(113, 182, 232, 34)),
+        (area.left_top(), C::from_rgba_unmultiplied(225, 228, 238, 27)),
+        (area.right_bottom(), C::from_rgba_unmultiplied(212, 216, 229, 19)),
     ] {
         glow(p, center, area.size() * 0.86, tint);
     }
 }
 
 pub(crate) fn ice_controls(ui: &mut Ui, radius: f32) {
-    let tint = crate::song_tint(ui.ctx());
-    let visuals = ui.visuals_mut();
-    visuals.override_text_color = Some(TXT);
-    visuals.widgets.inactive.weak_bg_fill = C::from_rgb(13, 19, 25);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1., BORDER);
-    visuals.widgets.inactive.corner_radius = radius.into();
-    visuals.widgets.hovered.weak_bg_fill = tint.map_or(C::from_rgb(39, 59, 76), |c| C::from_gray(24).lerp_to_gamma(c, 0.18));
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1., tint.unwrap_or(ICE));
-    visuals.selection.bg_fill = tint.map_or(C::from_rgb(40, 84, 116), |c| C::from_gray(24).lerp_to_gamma(c, 0.35));
+    let accent = crate::song_tint(ui.ctx()).unwrap_or(ICE);
+    control_style(ui, radius, accent);
 }
 
 pub(crate) fn settings_controls(ui: &mut Ui, radius: f32) {
     let accent = ui.visuals().selection.stroke.color;
+    control_style(ui, radius, accent);
+}
+
+fn control_style(ui: &mut Ui, radius: f32, accent: C) {
     let v = ui.visuals_mut();
-    v.widgets.inactive.weak_bg_fill = C::from_gray(21);
-    v.widgets.inactive.bg_stroke = Stroke::new(1., C::from_gray(76));
+    v.override_text_color = Some(TXT);
+    v.widgets.inactive.weak_bg_fill = crate::home_dock::surface(228);
+    v.widgets.inactive.bg_stroke = Stroke::new(1., BORDER);
     v.widgets.inactive.corner_radius = radius.into();
+    v.widgets.hovered.corner_radius = radius.into();
+    v.widgets.active.corner_radius = radius.into();
     v.widgets.hovered.weak_bg_fill = C::from_gray(32).lerp_to_gamma(accent, 0.1);
     v.widgets.hovered.bg_stroke = Stroke::new(1., accent);
+    v.widgets.active.weak_bg_fill = C::from_gray(32).lerp_to_gamma(accent, 0.18);
+    v.widgets.active.bg_stroke = Stroke::new(1., accent);
     v.selection.bg_fill = C::from_gray(30).lerp_to_gamma(accent, 0.25);
     v.popup_shadow.color = C::from_black_alpha(115);
-    v.window_fill = C::from_gray(22);
+    v.window_fill = C::from_rgb(22, 23, 27);
 }
 
 /// An item can be activated by its popup button or by stepping a closed field.
@@ -306,6 +307,10 @@ impl Canvas {
     }
     fn panel(&self, r: Rect, radius: f32, fill: C, edge: C) {
         self.p.rect_filled(r, radius * self.k, fill);
+        if fill == GLASS {
+            crate::carousel::oxide::sheen(&self.p, r, radius * self.k,
+                C::from_white_alpha(12), C::TRANSPARENT);
+        }
         self.p.rect_stroke(
             r,
             radius * self.k,
@@ -334,35 +339,11 @@ impl Canvas {
             ui.scope_id().with(name),
             if enabled { Sense::click() } else { Sense::hover() },
         );
-        let hover = enabled && response.hovered();
-        let fill = if primary && enabled {
-            if hover { TXT } else { crate::song_tint(ui.ctx()).unwrap_or(ICE) }
-        } else if hover {
-            C::from_rgb(47, 65, 80)
-        } else {
-            GLASS
-        };
-        self.panel(
-            r,
-            12.,
-            fill,
-            if hover || primary && enabled { crate::song_tint(ui.ctx()).unwrap_or(ICE) } else { BORDER },
-        );
-        let ink = if !enabled {
-            C::from_gray(115)
-        } else if primary {
-            C::from_gray(15)
-        } else {
-            TXT
-        };
-        if enabled && primary {
-            glow(
-                &self.p,
-                r.center_top() + vec2(0., 2.) * self.k,
-                vec2(70., 7.) * self.k,
-                TXT,
-            );
-        }
+        let hot = enabled && (response.hovered() || response.has_focus());
+        let focus = ui.ctx().animate_bool_with_time(response.id.with("focus"), hot, 0.12);
+        crate::home_dock::smoked_button(&self.p, r, primary && enabled, focus,
+            crate::song_tint(ui.ctx()).unwrap_or(ICE));
+        let ink = if enabled { TXT } else { C::from_gray(115) };
         self.text(r.center(), Align2::CENTER_CENTER, name, 19., ink);
         if enabled {
             response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
@@ -581,9 +562,9 @@ impl Editor {
                     r,
                     10.,
                     if active {
-                        crate::song_tint(ui.ctx()).map_or(C::from_rgb(47, 74, 96), |c| C::from_gray(24).lerp_to_gamma(c, 0.3))
+                        crate::song_tint(ui.ctx()).map_or(C::from_rgb(49, 55, 62), |c| C::from_gray(24).lerp_to_gamma(c, 0.3))
                     } else {
-                        C::from_rgb(27, 38, 49)
+                        C::from_rgb(34, 36, 41)
                     },
                     if active { crate::song_tint(ui.ctx()).unwrap_or(ICE) } else { BORDER },
                 );
@@ -784,9 +765,9 @@ impl Editor {
                 r,
                 12.,
                 if active {
-                    C::from_rgb(34, 54, 70)
+                    C::from_rgb(44, 48, 54)
                 } else {
-                    C::from_rgba_unmultiplied(14, 20, 26, 219)
+                    crate::home_dock::surface(219)
                 },
                 edge,
             );
@@ -818,7 +799,7 @@ impl Editor {
         c.line(c.xy(330., 640.), c.xy(1430., 640.), BORDER);
         let i = self.selected;
         let src = c.rect(332., 656., 261., 52.);
-        c.panel(src, 12., C::from_rgb(10, 16, 22), accent(i, c.ps));
+        c.panel(src, 12., crate::home_dock::CHARCOAL, accent(i, c.ps));
         glow(
             &c.p,
             src.center_bottom(),
@@ -947,7 +928,7 @@ impl Editor {
             &c.p,
             body.xy(861., 298.),
             vec2(538., 276.) * k,
-            C::from_rgba_unmultiplied(61, 99, 136, 135),
+            C::from_rgba_unmultiplied(127, 131, 146, 78),
         );
         c.line(header.left_bottom(), header.right_bottom(), BORDER);
         crate::transport::icon_mapping(&c.p, c.rect(25., 14., 48., 48.), true, 1.);
@@ -968,8 +949,16 @@ impl Editor {
         } else {
             "Offline"
         };
+        let close = header.right_center() - vec2(40. * k, 0.);
+        let hit = ui.interact(Rect::from_center_size(close, Vec2::splat(48. * k)),
+            ui.scope_id().with("close-mapping"), Sense::click());
+        if hit.clicked() { self.open = false; }
+        for sign in [-1., 1.] {
+            let d = vec2(9., 9. * sign) * k;
+            c.line(close - d, close + d, if hit.hovered() { TXT } else { SUB });
+        }
         c.text(
-            header.right_center() - vec2(30. * k, 0.),
+            header.right_center() - vec2(86. * k, 0.),
             Align2::RIGHT_CENTER,
             &format!("Pad {}   /   {status}", self.pad + 1),
             18.,

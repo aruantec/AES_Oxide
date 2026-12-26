@@ -3,8 +3,7 @@
 //! the secondary screen separate for live scaling and stylus input.
 //!
 //! The core loads decrypted images (.3ds / .cci / .cxi / .cia / .3dsx);
-//! a file it refuses ends the session with `load_error`, which an
-//! unpinned launch turns into a RetroArch launch.
+//! a file it refuses ends the session with a load error.
 
 pub(super) mod overlay;
 
@@ -820,7 +819,7 @@ enum DisplayFrame {
 }
 
 impl DisplayFrame {
-    fn with_pixels(self, draw: impl FnOnce(usize, &[u32], &[u32])) {
+    fn with_pixels<R>(self, draw: impl FnOnce(usize, &[u32], &[u32]) -> R) -> R {
         match self {
             Self::Pending(p) => p.with_pixels(|k, top, bottom| draw(k as usize, top, bottom)),
             Self::Ready(s) => draw(s.scale as usize, &s.top, &s.bottom),
@@ -882,6 +881,7 @@ impl Publisher {
         let thread = std::thread::Builder::new()
             .name("aes-3ds-publish".into())
             .spawn(move || {
+                let mut remote = aes_companion::RgbaFeed::default();
                 let mut scratch = Vec::new();
                 loop {
                     let s = {
@@ -897,18 +897,22 @@ impl Publisher {
                         }
                     };
                     let (l, sw) = unpack_layout(layout.load(Ordering::Relaxed));
-                    s.with_pixels(|k, top, bottom| {
+                    let (width, height) = s.with_pixels(|k, top, bottom| {
                         if l == Layout::Overlay {
                             overlay::publish(&inset, top, bottom, k, sw);
                         }
                         if l != Layout::Large && !psx::needs_color_adjustment(&render) {
-                            let (w, h) = pack_rgba(&mut scratch, top, bottom, k, l, sw);
-                            psx::publish_rgba(&frames, w, h, &mut scratch, w as f32 / h as f32);
+                            pack_rgba(&mut scratch, top, bottom, k, l, sw)
                         } else {
                             let (px, w, h) = compose(top, bottom, k, l, sw);
-                            psx::publish_frame(&frames, &render, &px, w, h, &mut scratch, w as f32 / h as f32);
+                            psx::prepare_rgba(&render, &px, w, h, &mut scratch);
+                            (w, h)
                         }
                     });
+                    // The LCD mapping is released. Feed the encoder directly before
+                    // swapping the picture into the desktop's latest-frame slot.
+                    remote.publish(&scratch, width as u32, height as u32);
+                    psx::publish_rgba(&frames, width, height, &mut scratch, width as f32 / height as f32);
                     gpu.arrived.fetch_add(1, Ordering::Relaxed);
                 }
             })
@@ -1082,7 +1086,24 @@ fn run(mut emu: N3ds, w: Worker) {
         // The core falls back to software by itself if the GPU fails.
         let on_gpu = emu.renderer() == aruannex::n3ds::gpu::Renderer::Gpu;
         w.on_gpu.store(on_gpu, Ordering::Relaxed);
-        let k = scale.pick(w.upscale.load(Ordering::Relaxed), on_gpu);
+        let setting = w.upscale.load(Ordering::Relaxed);
+        if setting == AUTO {
+            // Reserve time for presentation while streaming. Keep manually
+            // selected resolutions and the normal desktop Auto ceiling intact.
+            let ceiling = aes_companion::target_height().map_or(MAX_UPSCALE, |height| {
+                let (layout, _) = unpack_layout(w.layout.load(Ordering::Relaxed));
+                match layout {
+                    Layout::Default => height.div_ceil(480),
+                    Layout::Large => 3,
+                    Layout::SideBySide => height.div_ceil(405),
+                    Layout::Single | Layout::Overlay => height.div_ceil(240),
+                }
+            });
+            scale.set_max(ceiling);
+        } else {
+            scale.set_max(MAX_UPSCALE);
+        }
+        let k = scale.pick(setting, on_gpu);
         if emu.scale() != k {
             let t = std::time::Instant::now();
             let from = emu.scale();

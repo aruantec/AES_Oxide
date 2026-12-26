@@ -182,9 +182,8 @@ Select a screenshot to see the full AES window.
 - **Graphics** — Saturn, Dreamcast and Nintendo 64 can send frames directly to the display
   through the GPU. On Saturn and Dreamcast, choose a smoothing filter for 2D artwork or
   keep the game's original look.
-- **External emulators** — Launch Xbox, Xbox 360, PS2, PS3, PS4, PSP, GameCube, Wii, Wii U,
-  Switch and MAME games from the same library. AES also supports Flycast for Dreamcast
-  and RetroArch for a range of systems.
+- **External emulators** — Choose an available external handler in the system's
+  settings card, including Flycast for Dreamcast and Dolphin for GameCube and Wii.
 
 ## Music and media
 
@@ -192,6 +191,16 @@ Scan local folders, edit track metadata, import or export playlists and adjust p
 with ReplayGain and the equalizer. Paste a public YouTube song link using **Add URL**
 or import a YouTube playlist using **Add Playlist**. Playback uses the built-in
 [innertube-rs](https://github.com/caya8205-2/innertube-rs) client.
+
+Right-click an album and choose **Album Feed**. Enter a YouTube playlist link,
+channel link or @handle. Check the album name beneath the field and press Enter.
+AES updates that album hourly while open. Channels show newest uploads first.
+Playlists follow the published order. A shared video link with a list parameter
+also works. AES keeps tracks missing from the listing unless YouTube confirms
+they are private or removed. Local files and unrelated links stay in the album.
+
+Use **Refresh Album Feed** to check immediately, **Edit Album Feed** to change
+sources or **Disconnect Album Feed** to stop updates and keep the tracks.
 
 The visualizer feeds the current audio spectrum to shaders through a
 512-pixel texture on `iChannel0`.
@@ -283,9 +292,9 @@ Text fields capture their own keys while focused — no shortcuts fire while typ
 
 ## Built-in emulation cores
 
-Some sections run their games inside AES itself instead of an external emulator. When a
-built-in core can't run a game and no other handler is pinned for the section, AES falls back
-to Dolphin for GameCube, Flycast for Dreamcast and RetroArch for other supported sections.
+These cores run inside AES. If an unpinned Dreamcast game fails to load, AES
+retries with Flycast. For other systems, choose an available external handler
+in the system settings if you want to use one.
 
 | Section | Core | What it needs |
 |---|---|---|
@@ -299,12 +308,12 @@ to Dolphin for GameCube, Flycast for Dreamcast and RetroArch for other supported
 | N64 | AruanNEX | Nothing — the console's boot ROM is not needed. Saves (EEPROM, SRAM, FlashRAM, Controller Pak) live in `Emulators\N64\AruanNEX\saves`; save files from another emulator that sit next to the ROM under the same name (`.eep`/`.eeprom`, `.sra`/`.ram`, `.fla`, `.mpk`/`.pak`) are imported on the first launch |
 | 3DS | AruanNEX | Decrypted games (`.3ds`/`.cci`, `.cxi`, `.cia`, `.3dsx`) — no system files, firmware or console keys. Saves live in `Emulators\3DS\AruanNEX\saves` |
 | GBA | AruanNEX | Nothing — no BIOS dump is needed. Saves (SRAM, Flash, EEPROM) live in `Emulators\GBA\AruanNEX\saves` and are detected automatically; a `.sav` file next to the ROM under the same name is imported on the first launch. The cartridge clock (e.g. Pokémon Ruby / Sapphire) follows your PC's local time |
-| GENESIS | AruanGEN | Nothing — Mega Drive / Genesis cartridges (`.md`, `.gen`, `.bin`, `.smd`, plain or zipped) run as-is. Battery saves (SRAM, EEPROM) live in `Emulators\GENESIS\AruanGEN\saves`; a `.srm` (or `.sav`) file next to the ROM under the same name is imported on the first launch. 32X games belong in the Sega 32X section; SG-1000 games and `.7z` archives launch through RetroArch |
+| GENESIS | AruanGEN | Nothing — Mega Drive / Genesis cartridges (`.md`, `.gen`, `.bin`, `.smd`, plain or zipped) run as-is. Battery saves (SRAM, EEPROM) live in `Emulators\GENESIS\AruanGEN\saves`; a `.srm` (or `.sav`) file next to the ROM under the same name is imported on the first launch. 32X games belong in the Sega 32X section. This core does not open SG-1000 games or `.7z` archives. |
 | SEGACD | AruanGEN | Open a `.chd`, `.cue` or `.iso` in the Sega CD section. Keep track files beside their cue sheet. No BIOS dump is required. Backup RAM is stored in `Emulators\SEGACD\AruanGEN\saves` as `.brm` files. |
 | DC (arcade) | AruanGEN | Add supported NAOMI and Atomiswave `.zip` sets to Dreamcast. AES detects the board. Use Select to insert a credit and the left stick or D-pad to move. |
 | DC | AruanGEN | Open a `.gdi` with its track files or a DiscJuggler `.cdi`. Use Flycast for `.chd`, `.cue` or `.iso`. The built-in boot option needs no BIOS. See [Dreamcast settings](#dreamcast-settings) for the optional console BIOS and VMU saves. |
-| 32X | AruanGEN | Nothing — 32X cartridges (`.32x`, `.bin` with a 32X header, plain or zipped) boot with AruanGEN's own start-up code; no BIOS is needed. Optionally, Sega's three boot ROMs (`32X_G_BIOS.BIN`, `32X_M_BIOS.BIN`, `32X_S_BIOS.BIN`, any case) dropped in `Emulators\32X\AruanGEN\bios` make **Real BIOS** available in the BIOS selector on the AruanGEN row (Built-in stays the default; if the files go missing the built-in start-up is used). Battery saves live in `Emulators\32X\AruanGEN\saves`; a `.srm` (or `.sav`) file next to the ROM under the same name is imported on the first launch. `.7z` archives launch through RetroArch |
-| SATURN | AruanGEN | Nothing — discs boot with AruanGEN's own start-up code, no BIOS needed (region-free). Discs as `.cue` (BIN / ISO data, BIN / WAV / MP3 / FLAC audio tracks), `.ccd` + `.img`, `.mds` + `.mdf`, plain `.iso` / `.bin`, or packed in `.7z` / `.zip` (extracted once to a temp folder); `.rar` and `.chd` launch through RetroArch. Optionally, a 512 KiB boot ROM (`saturn_bios.bin`, `sega_101.bin` or `mpr-17933.bin`, any case) dropped in `Emulators\SATURN\AruanGEN\bios` makes **Real BIOS** available in the BIOS selector on the AruanGEN row (untested; Built-in stays the default). Backup RAM is saved per game in `Emulators\SATURN\AruanGEN\saves` (`<product number>.bkr`). Drawn on the graphics card at up to 4x (software renderer as the fallback). Early: not every game boots yet — pin RetroArch on the card for one that doesn't |
+| 32X | AruanGEN | Nothing — 32X cartridges (`.32x`, `.bin` with a 32X header, plain or zipped) boot with AruanGEN's own start-up code; no BIOS is needed. Optionally, Sega's three boot ROMs (`32X_G_BIOS.BIN`, `32X_M_BIOS.BIN`, `32X_S_BIOS.BIN`, any case) dropped in `Emulators\32X\AruanGEN\bios` make **Real BIOS** available in the BIOS selector on the AruanGEN row (Built-in stays the default; if the files go missing the built-in start-up is used). Battery saves live in `Emulators\32X\AruanGEN\saves`; a `.srm` (or `.sav`) file next to the ROM under the same name is imported on the first launch. `.7z` archives are unsupported. |
+| SATURN | AruanGEN | Nothing — discs boot with AruanGEN's own start-up code, no BIOS needed (region-free). Discs as `.cue` (BIN / ISO data, BIN / WAV / MP3 / FLAC audio tracks), `.ccd` + `.img`, `.mds` + `.mdf`, plain `.iso` / `.bin`, or packed in `.7z` / `.zip` (extracted once to a temp folder); `.rar` and `.chd` are unsupported. Optionally, a 512 KiB boot ROM (`saturn_bios.bin`, `sega_101.bin` or `mpr-17933.bin`, any case) dropped in `Emulators\SATURN\AruanGEN\bios` makes **Real BIOS** available in the BIOS selector on the AruanGEN row (untested; Built-in stays the default). Backup RAM is saved per game in `Emulators\SATURN\AruanGEN\saves` (`<product number>.bkr`). Drawn on the graphics card at up to 4x (software renderer as the fallback). Some games may still fail to boot. |
 
 **SNES coprocessor firmware.** A few SNES cartridge chips contain a program ROM of their own.
 AruanNEX does not ship those images; dump them from your own cartridges and copy them into
@@ -387,13 +396,13 @@ reset the game after switching if it doesn't notice.
 button on the touch screen (a double click there is a tap for the game, not fullscreen).
 
 Right-click the running game and choose **Screen Layout**. Top / Bottom, Large + Small Screen,
-Single Screen, Side by Side and **Swap Screens** work across the 3DS section, including RetroArch.
+Single Screen, Side by Side and **Swap Screens** work across the 3DS section.
 
 In AruanNEX, choose **Subtle Overlay** to fill the viewport with the main screen. The other screen
 appears in a rounded inset at the bottom right, initially at 18% width and 35% opacity. Click the
 right stick (**R3**) to enlarge the inset and raise its opacity. Click again to restore it.
 Reopen **Screen Layout** to adjust the size, opacity and corner or toggle enlargement with the mouse.
-AES remembers the resting layout across games. RetroArch uses Large + Small Screen for this choice.
+AES remembers the resting layout across games.
 
 **Internal Resolution** offers Auto (the default) and fixed scales from 1x to 8x. Auto raises the
 scale up to 8x when frames finish on time and lowers it under sustained load.
@@ -435,11 +444,20 @@ with Avalonia UI.
 
 ## Build
 
-Cargo fetches the embedded cores from their GitHub repositories at the
+For local builds, clone [AES_PS4](https://github.com/aruantec/AES_PS4) to
+`../AruanPS4` (including `system-avc`) and
+[AES_Companion](https://github.com/aruantec/AES_Companion) to `../AESCompanion`.
+Cargo embeds the phone server and its web interface in AES.
+GitHub Actions resolves each repository's `main` branch and pins those revisions
+in the runner's lockfile. Both PS4 crates use the same revision.
+In **Settings → Emulation → PlayStation 4**, choose **Set default** on the
+**AruanPS4 (diagnostics)** row to use it. shadPS4 remains the initial default.
+
+Cargo fetches the other embedded cores from their GitHub repositories at the
 revisions recorded in `Cargo.lock`. A fresh checkout needs network access
 for the initial fetch and Git read access to the private `aruantec/AES_GI`
 repository. Sign in with your Git credential manager before building.
-No sibling repositories are required. The compiled app needs no GitHub credentials.
+The compiled app needs no GitHub credentials or source checkouts.
 
 ```powershell
 cargo test --release --locked

@@ -11,8 +11,7 @@
 //! boot ROM is an optional choice (`resolve_bios`, `Session::start_with`).
 //! What it can't open (`.chd`, `.rar`) is refused before the worker
 //! starts, and a disc the core can't boot ends the session with
-//! `load_error`: with no pinned SATURN default, both relaunch the game
-//! through RetroArch.
+//! a load error.
 //!
 //! VDP1 and VDP2 draw on the host GPU (AruanGEN's `saturn::gpu`) unless
 //! `AES_SAT_RENDERER=software` or no usable adapter; internal resolution
@@ -79,7 +78,7 @@ const AUTO_DRAW_SHARE: f64 = 0.05;
 const AUTO_TARGET: f64 = 0.90;
 
 /// Refuse what the core can't open by its name alone (`.chd`, `.rar`,
-/// unknown types) — those go to RetroArch without a worker ever starting.
+/// unknown types) before starting a worker.
 pub fn check_file(game: &Path) -> Result<(), String> {
     saturn::disc::check_file(game).map_err(|e| format!("AruanGEN can't run this disc: {e}"))
 }
@@ -1119,7 +1118,6 @@ mod tests {
     }
 
     /// What the core can't open is refused by name before a worker starts
-    /// (RetroArch takes it then).
     #[test]
     fn check_file_refuses_what_the_core_cant_open() {
         let dir = std::env::temp_dir().join(format!("aes-sat-check-{}", std::process::id()));

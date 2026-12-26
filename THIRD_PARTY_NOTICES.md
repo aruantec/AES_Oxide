@@ -5,7 +5,7 @@
 The AES Oxide frontend is licensed under MIT. Each embedded core keeps
 the license of the revision used to build the application.
 
-AruanPS2, AruanGCX, AruanPSX, AruanPSP, AruanNEX, AruanBX, AruanDOS,
+AruanPS2, AruanPS4, AruanGCX, AruanPSX, AruanPSP, AruanNEX, AruanBX, AruanDOS,
 AruanCPSX, AruanGEN, AruanModelX and AruanArcade are maintained by aruantec.
 For revisions licensed under PolyForm Noncommercial 1.0.0, the terms are
 available at <https://polyformproject.org/licenses/noncommercial/1.0.0>.

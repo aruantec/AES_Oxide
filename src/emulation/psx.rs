@@ -96,8 +96,7 @@ pub(super) fn valid_bios(path: &Path) -> bool {
 }
 
 fn bios_folders() -> impl Iterator<Item = PathBuf> {
-    [bios_dir(), emu_dl::duckstation_dir().map(|d| d.join("bios")),
-        emu_dl::retroarch_dir().map(|d| d.join("system"))].into_iter().flatten()
+    [bios_dir(), emu_dl::duckstation_dir().map(|d| d.join("bios"))].into_iter().flatten()
 }
 
 fn list_bios(dir: &Path) -> impl Iterator<Item = (PathBuf, Vec<u8>)> + use<> {
@@ -145,7 +144,7 @@ pub fn resolve_bios(cfg: &settings::Emulation) -> Bios {
 /// What the BIOS selector offers: (label, setting value) â€” the built-in
 /// AES-PSX first, then every dump found in the managed `AruanPSX/bios`
 /// folder and in installs a user may already have populated
-/// (DuckStation's `bios/`, RetroArch's `system/`), then a configured
+/// (DuckStation's `bios/`), then a configured
 /// file found nowhere else.
 pub fn bios_choices(cfg: &settings::Emulation) -> Vec<(String, String)> {
     bios_choices_in(cfg, bios_folders())
@@ -822,6 +821,7 @@ impl Gamepad {
         let native = self.router.native_sample(self.gilrs.as_ref());
         #[cfg(not(windows))]
         let native: Option<usize> = None;
+        self.router.remote();
         let g = self.gilrs.as_mut()?;
         // Pads that reported a connection change this pump, in order.
         let mut changed: Vec<gilrs::GamepadId> = Vec::new();
@@ -1527,6 +1527,11 @@ pub(crate) fn publish_frame(
     scratch: &mut Vec<u8>,
     aspect: f32,
 ) {
+    prepare_rgba(render, fb, w, h, scratch);
+    publish_rgba(frames, w, h, scratch, aspect);
+}
+
+pub(super) fn prepare_rgba(render: &wgc::RenderShared, fb: &[u32], w: usize, h: usize, scratch: &mut Vec<u8>) {
     let (bright, sat, tint, adjust) = color_adjustment(render);
     scratch.clear();
     scratch.resize(w * h * 4, 0);
@@ -1544,7 +1549,6 @@ pub(crate) fn publish_frame(
     } else {
         convert(dst, fb);
     }
-    publish_rgba(frames, w, h, scratch, aspect);
 }
 
 fn color_adjustment(render: &wgc::RenderShared) -> (f32, f32, u32, bool) {
@@ -1619,6 +1623,16 @@ pub(crate) fn start_audio(queue: AudioQueue, src_rate: f64) -> Option<cpal::Stre
 
 /// A nonzero prefill lets bursty producers build a reserve after underruns.
 pub(crate) fn start_buffered_audio(queue: AudioQueue, src_rate: f64, prefill: usize) -> Option<cpal::Stream> {
+    open_audio(queue, src_rate, prefill, None)
+}
+
+/// Stretches the sound while less of it arrives than is played (see
+/// [`super::grains`]), around a reserve of `target` frames.
+pub(crate) fn start_grain_audio(queue: AudioQueue, src_rate: f64, target: usize) -> Option<cpal::Stream> {
+    open_audio(queue, src_rate, target, Some(super::grains::Grains::new(target)))
+}
+
+fn open_audio(queue: AudioQueue, src_rate: f64, prefill: usize, mut grains: Option<super::grains::Grains>) -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let dev = cpal::default_host().default_output_device()?;
     let cfg = dev.default_output_config().ok()?;
@@ -1636,7 +1650,7 @@ pub(crate) fn start_buffered_audio(queue: AudioQueue, src_rate: f64, prefill: us
     let mut pos = 0.0f64;
     let mut cur = (0i16, 0i16);
     let mut next = (0i16, 0i16);
-    let mut priming = prefill != 0;
+    let mut priming = prefill != 0 && grains.is_none();
     let mut ramp = 0usize;
     let mut pull = move |q: &mut VecDeque<(i16, i16)>, step: f64| -> (f32, f32) {
         if priming {
@@ -1653,6 +1667,10 @@ pub(crate) fn start_buffered_audio(queue: AudioQueue, src_rate: f64, prefill: us
         while pos >= 1.0 {
             pos -= 1.0;
             cur = next;
+            if let Some(g) = &mut grains {
+                next = g.next(q);
+                continue;
+            }
             match q.pop_front() {
                 Some(s) => next = s,
                 None => {
@@ -1668,13 +1686,14 @@ pub(crate) fn start_buffered_audio(queue: AudioQueue, src_rate: f64, prefill: us
         let l = cur.0 as f32 + (next.0 as f32 - cur.0 as f32) * t;
         let r = cur.1 as f32 + (next.1 as f32 - cur.1 as f32) * t;
         // Taper only the last ~2 ms of a starving queue and the restart.
-        let gain = if prefill == 0 { gain } else {
+        let gain = if prefill == 0 || grains.is_some() { gain } else {
             ramp = (ramp + 1).min(96);
             gain * ramp.min(q.len()) as f32 / 96.
         };
         (gain * l / 32768.0, gain * r / 32768.0)
     };
     let err = |e| xenia::session_log(&format!("psx audio error: {e}"));
+    let mut tap = aes_companion::SoundTap::default();
     let stream = match cfg.sample_format() {
         cpal::SampleFormat::F32 => dev
             .build_output_stream(
@@ -1689,6 +1708,10 @@ pub(crate) fn start_buffered_audio(queue: AudioQueue, src_rate: f64, prefill: us
                             *s = r;
                         }
                     }
+                    drop(q);
+                    tap.push(out, rate, channels, |x| x);
+                    let gain = aes_companion::local_game_gain();
+                    if gain != 1. { for sample in out { *sample *= gain; } }
                 },
                 err,
                 None,
@@ -1708,6 +1731,10 @@ pub(crate) fn start_buffered_audio(queue: AudioQueue, src_rate: f64, prefill: us
                             *s = (r * 32767.0) as i16;
                         }
                     }
+                    drop(q);
+                    tap.push(out, rate, channels, |x| x as f32 / 32768.);
+                    let gain = aes_companion::local_game_gain();
+                    if gain != 1. { for sample in out { *sample = (*sample as f32 * gain) as i16; } }
                 },
                 err,
                 None,

@@ -17,30 +17,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use crate::tag_editor::{scale_style, TagEditor as T};
+use super::patch_ui::{self, Editor, Kind};
 use crate::emulation::xenia_cfg as xc;
 use crate::emulation::emu_dl;
 
 const SUBTEXT: egui::Color32 = egui::Color32::from_rgb(0xD8, 0xD8, 0xD8);
-const PANEL_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(0x1A, 0x1A, 0x1A, 0x1A);
-const PANEL_LINE: egui::Color32 = egui::Color32::from_rgba_premultiplied(0x3F, 0x3F, 0x3F, 0x3F);
-const CARD_BG: egui::Color32 = egui::Color32::from_black_alpha(0x14);
-const CARD_LINE: egui::Color32 = egui::Color32::from_rgba_premultiplied(0x33, 0x33, 0x33, 0x33);
-const CARD_HOVER_BG: egui::Color32 =
-    egui::Color32::from_rgba_premultiplied(0x10, 0x10, 0x10, 0x10);
-const CARD_HOVER_LINE: egui::Color32 =
-    egui::Color32::from_rgba_premultiplied(0x77, 0x77, 0x77, 0x77);
-const SEL_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(0x1F, 0x1F, 0x1F, 0x1F);
-const PROMPT_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(0xE6, 0x1F, 0x1F, 0x1F);
-
-fn heading(ui: &mut egui::Ui, text: &str, s: f32) {
-    ui.label(
-        egui::RichText::new(text)
-            .size(42.0 * s)
-            .strong()
-            .color(egui::Color32::WHITE),
-    );
-}
 
 // ======================================================================
 // Patches overlay
@@ -94,6 +75,8 @@ impl PatchesOverlay {
         }
     }
 
+    pub(super) fn dismiss(&mut self) { self.shown = false; }
+
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -104,7 +87,7 @@ impl PatchesOverlay {
         *self = Self::new();
         self.open = true;
         self.shown = true;
-        self.header = format!("{title} — Patches");
+        self.header = title.to_owned();
         self.status = "Detecting title ID and loading patches...".into();
         self.root = root.clone();
         let (tx, rx) = mpsc::channel();
@@ -226,456 +209,42 @@ impl PatchesOverlay {
             }
         }
 
-        let ctx = ui.ctx().clone();
-        let fade = ctx.animate_bool_with_time_and_easing(
-            egui::Id::unique("xenia_patches"),
-            self.shown,
-            0.32,
-            egui::emath::easing::quadratic_in_out,
-        );
-        if fade <= 0.0 {
-            self.open = self.shown;
-            return;
-        }
-        ui.painter().rect_filled(
-            content,
-            0.0,
-            egui::Color32::from_black_alpha((230.0 * fade) as u8),
-        );
-        let _ = ui.interact(
-            content,
-            egui::Id::unique("xenia_patches_scrim"),
-            egui::Sense::click(),
-        );
+        let Some(mut editor) = Editor::begin(ui, content, s, "xenia_patches",
+            Kind::Patches, self.shown, &mut self.open) else { return };
+        editor.context(&self.header, &format!("Xenia    /    Title ID {}    /    Media ID {}",
+            patch_ui::known(&self.title_id), patch_ui::known(&self.media_id)));
 
-        let area = Rect::from_min_max(
-            content.min + egui::vec2(24.0, 16.0) * s,
-            content.max - egui::vec2(24.0, 20.0) * s,
-        );
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(area)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-            |ui| {
-                ui.set_opacity(fade);
-                scale_style(ui.style_mut(), s);
-                // Header — title + Title ID / Media ID row.
-                let head = ui
-                    .scope_builder(
-                        UiBuilder::new()
-                            .max_rect(area.with_min_x(area.min.x + 6.0 * s))
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                        |ui| {
-                            heading(ui, &self.header.clone(), s);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 16.0 * s;
-                                ui.label(
-                                    egui::RichText::new("Title ID")
-                                        .size(20.0 * s)
-                                        .color(SUBTEXT),
-                                );
-                                ui.label(
-                                    egui::RichText::new(if self.title_id.is_empty() {
-                                        "Unknown"
-                                    } else {
-                                        &self.title_id
-                                    })
-                                    .size(20.0 * s)
-                                    .color(egui::Color32::WHITE),
-                                );
-                                ui.label(
-                                    egui::RichText::new("Media ID")
-                                        .size(20.0 * s)
-                                        .color(SUBTEXT),
-                                );
-                                ui.label(
-                                    egui::RichText::new(if self.media_id.is_empty() {
-                                        "Unknown"
-                                    } else {
-                                        &self.media_id
-                                    })
-                                    .size(20.0 * s)
-                                    .color(egui::Color32::WHITE),
-                                );
-                            });
-                        },
-                    )
-                    .response
-                    .rect;
-                let footer_h = 36.0 * s;
-                let prompt_h = if self.pending_switch.is_some() {
-                    44.0 * s
-                } else {
-                    0.0
-                };
-                let panel = Rect::from_min_max(
-                    egui::pos2(area.min.x, head.max.y + 12.0 * s),
-                    egui::pos2(area.max.x, area.max.y - footer_h - prompt_h - 24.0 * s),
-                );
-                self.panel(ui, panel, s);
-                // Unsaved-changes strip (SaveAndSwitch / SkipAndSwitch).
-                if let Some(pend) = self.pending_switch {
-                    let strip = Rect::from_min_max(
-                        egui::pos2(area.min.x + 6.0 * s, panel.max.y + 6.0 * s),
-                        egui::pos2(area.max.x, panel.max.y + 6.0 * s + 38.0 * s),
-                    );
-                    ui.painter().rect(
-                        strip,
-                        CornerRadius::same((8.0 * s).round() as u8),
-                        PROMPT_BG,
-                        Stroke::new(1.0, CARD_LINE),
-                        egui::StrokeKind::Inside,
-                    );
-                    let mut act = 0;
-                    ui.scope_builder(
-                        UiBuilder::new()
-                            .max_rect(strip.shrink(8.0 * s))
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        |ui| {
-                            ui.label(
-                                egui::RichText::new(
-                                    "You have unsaved changes in the current patch file. \
-                                     Save or Skip before switching.",
-                                )
-                                .size(16.0 * s)
-                                .color(SUBTEXT),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if T::button(ui, "Skip", egui::Vec2::ZERO, egui::vec2(14.0, 8.0) * s)
-                                        .clicked()
-                                    {
-                                        act = 2;
-                                    }
-                                    if T::button(ui, "Save", egui::Vec2::ZERO, egui::vec2(14.0, 8.0) * s)
-                                        .clicked()
-                                    {
-                                        act = 1;
-                                    }
-                                },
-                            );
-                        },
-                    );
-                    match act {
-                        1 if self.save() => {
-                            self.pending_switch = None;
-                            self.load_file(pend);
-                        }
-                        2 => {
-                            self.pending_switch = None;
-                            self.load_file(pend);
-                        }
-                        _ => {}
-                    }
-                }
-                // Footer — status + Save + Close.
-                let foot = Rect::from_min_max(
-                    egui::pos2(area.min.x + 6.0 * s, area.max.y - 36.0 * s),
-                    area.max,
-                );
-                let mut close = false;
-                let mut do_save = false;
-                let mut do_dl = false;
-                let busy = self.dl.is_some();
-                ui.scope_builder(
-                    UiBuilder::new()
-                        .max_rect(foot)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new(self.status.clone())
-                                .size(18.0 * s)
-                                .color(SUBTEXT),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if T::button(ui, "Close", egui::Vec2::ZERO, egui::vec2(14.0, 8.0) * s)
-                                .clicked()
-                            {
-                                close = true;
-                            }
-                            if T::button(ui, "Save", egui::Vec2::ZERO, egui::vec2(14.0, 8.0) * s)
-                                .clicked()
-                            {
-                                do_save = true;
-                            }
-                            // The overlay's own patch fetch — same archive the
-                            // emulator Download installs (game-patches.zip).
-                            if self.root.is_some()
-                                && !busy
-                                && T::button(ui, "Download Patches", egui::Vec2::ZERO, egui::vec2(14.0, 8.0) * s)
-                                    .clicked()
-                            {
-                                do_dl = true;
-                            }
-                        });
-                    },
-                );
-                if do_dl {
-                    self.dl = Some(emu_dl::download_patches(self.root.clone().unwrap_or_default()));
-                }
-                if do_save && self.save() {
-                    close = true;
-                }
-                if close {
-                    self.shown = false;
-                }
-            },
-        );
-        if self.shown && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let (left, _) = editor.columns(if self.pending_switch.is_some() { 56. } else { 0. });
+        let names = self.files.iter().map(|f| f.file_stem().and_then(|n| n.to_str())
+            .unwrap_or("patch").trim_end_matches(".patch").to_owned());
+        if let Some(i) = patch_ui::sidebar(&mut editor.ui, left, editor.k, "Patch Files", names, self.sel) {
+            if i == self.sel { self.pending_switch = None; }
+            else if self.dirty { self.pending_switch = Some(i); }
+            else { self.load_file(i); }
+        }
+        let mut right = editor.at(326., 96., 742., 444.);
+        if let Some(next) = self.pending_switch {
+            right.max.y -= 56. * editor.k;
+            editor.ui.painter().text(editor.at(326.,494.,398.,44.).left_center(),
+                egui::Align2::LEFT_CENTER, "Save changes before switching files?",
+                egui::FontId::proportional(18. * editor.k), SUBTEXT);
+            let skip = patch_ui::button(&editor.ui, editor.at(736.,494.,128.,44.), editor.k, "Skip", true);
+            let save = patch_ui::button(&editor.ui, editor.at(878.,494.,190.,44.), editor.k, "Save and switch", true);
+            if skip || (save && self.save()) {
+                self.pending_switch = None;
+                self.load_file(next);
+            }
+        }
+        self.dirty |= patch_ui::patches(&mut editor.ui, right, editor.k, &mut self.entries,
+            self.rx.is_some(), &mut self.status, |e| (&e.name, e.desc.clone()), |e| &mut e.enabled);
+        let busy = self.dl.is_some() || self.rx.is_some();
+        if editor.download(self.root.is_some() && self.rx.is_none(), self.dl.is_some()) {
+            self.dl = Some(emu_dl::download_patches(self.root.clone().unwrap_or_default()));
+        }
+        let ready = !busy && !self.entries.is_empty();
+        if editor.footer(&self.status, 256., ready, &mut self.shown) && self.save() {
             self.shown = false;
         }
-    }
-
-    /// The two-column panel: patch files | patch toggles.
-    fn panel(&mut self, ui: &mut egui::Ui, rect: Rect, s: f32) {
-        ui.painter().rect(
-            rect,
-            CornerRadius::same((10.0 * s).round() as u8),
-            PANEL_BG,
-            Stroke::new(1.0, PANEL_LINE),
-            egui::StrokeKind::Inside,
-        );
-        let inner = rect.shrink(12.0 * s);
-        let left_w = 280.0 * s;
-        let left = Rect::from_min_max(inner.min, egui::pos2(inner.min.x + left_w, inner.max.y));
-        let right = Rect::from_min_max(
-            egui::pos2(left.max.x + 12.0 * s, inner.min.y),
-            inner.max,
-        );
-
-        // Left — the patch-file list.
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(left)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-            |ui| {
-                ui.set_clip_rect(left.intersect(ui.clip_rect()));
-                ui.label(
-                    egui::RichText::new("Patch Files")
-                        .size(22.0 * s)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                );
-                ui.add_space(8.0 * s);
-                egui::ScrollArea::vertical()
-                    .id_salt("xenia_patch_files")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let mut click = None;
-                        for (i, f) in self.files.iter().enumerate() {
-                            let name = f
-                                .file_stem()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("patch")
-                                .trim_end_matches(".patch")
-                                .to_string();
-                            let w = ui.available_width();
-                            let (r, resp) = ui.allocate_exact_size(
-                                egui::vec2(w, 30.0 * s),
-                                egui::Sense::click(),
-                            );
-                            if resp.hovered() || i == self.sel {
-                                ui.painter().rect_filled(
-                                    r,
-                                    CornerRadius::same((6.0 * s).round() as u8),
-                                    SEL_BG,
-                                );
-                            }
-                            ui.painter().text(
-                                r.left_center() + egui::vec2(8.0 * s, 0.0),
-                                egui::Align2::LEFT_CENTER,
-                                name,
-                                egui::FontId::proportional(18.0 * s),
-                                egui::Color32::WHITE,
-                            );
-                            if resp.clicked() {
-                                click = Some(i);
-                            }
-                        }
-                        if let Some(i) = click {
-                            if i != self.sel {
-                                if self.dirty {
-                                    self.pending_switch = Some(i);
-                                } else {
-                                    self.load_file(i);
-                                }
-                            }
-                        }
-                    });
-            },
-        );
-
-        // Right — patch toggles + Enable/Disable All.
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(right)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-            |ui| {
-                ui.set_clip_rect(right.intersect(ui.clip_rect()));
-                let head = Rect::from_min_max(right.min, egui::pos2(right.max.x, right.min.y + 30.0 * s));
-                let mut all: i8 = 0;
-                ui.scope_builder(
-                    UiBuilder::new()
-                        .max_rect(head)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new("Patches")
-                                .size(22.0 * s)
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if T::button(ui, "Disable All", egui::Vec2::ZERO, egui::vec2(12.0, 6.0) * s)
-                                .clicked()
-                            {
-                                all = -1;
-                            }
-                            if T::button(ui, "Enable All", egui::Vec2::ZERO, egui::vec2(12.0, 6.0) * s)
-                                .clicked()
-                            {
-                                all = 1;
-                            }
-                        });
-                    },
-                );
-                if all != 0 {
-                    for e in &mut self.entries {
-                        e.enabled = all > 0;
-                    }
-                    self.dirty = true;
-                    self.status = format!(
-                        "{} {} patch option(s).",
-                        if all > 0 { "Enabled" } else { "Disabled" },
-                        self.entries.len()
-                    );
-                }
-                ui.advance_cursor_after_rect(head);
-                ui.add_space(8.0 * s);
-                let scroll = Rect::from_min_max(
-                    egui::pos2(right.min.x, head.max.y + 8.0 * s),
-                    right.max,
-                );
-                ui.scope_builder(
-                    UiBuilder::new()
-                        .max_rect(scroll)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("xenia_patch_entries")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let w = ui.available_width();
-                                for i in 0..self.entries.len() {
-                                    let (name, desc) = {
-                                        let e = &self.entries[i];
-                                        (e.name.clone(), e.desc.clone())
-                                    };
-                                    let h = (if desc.is_empty() { 46.0 } else { 66.0 }) * s;
-                                    let (card, resp) = ui.allocate_exact_size(
-                                        egui::vec2(w, h),
-                                        egui::Sense::hover(),
-                                    );
-                                    let cr = card.shrink2(egui::vec2(0.0, 4.0 * s));
-                                    // contains_pointer (not hovered()) —
-                                    // the card still lights up when the
-                                    // pointer rests on the toggle switch
-                                    // inside it.
-                                    let hov = resp.contains_pointer();
-                                    ui.painter().rect(
-                                        cr,
-                                        CornerRadius::same((8.0 * s).round() as u8),
-                                        if hov { CARD_HOVER_BG } else { CARD_BG },
-                                        Stroke::new(
-                                            1.0,
-                                            if hov { CARD_HOVER_LINE } else { CARD_LINE },
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    // Name + desc as one vertically centered block.
-                                    let text_w = (cr.width() - 100.0 * s).max(60.0 * s);
-                                    let name_g = ui.painter().layout_no_wrap(
-                                        name,
-                                        egui::FontId::proportional(20.0 * s),
-                                        egui::Color32::WHITE,
-                                    );
-                                    let desc_g = if desc.is_empty() {
-                                        None
-                                    } else {
-                                        Some(ui.painter().layout(
-                                            desc,
-                                            egui::FontId::proportional(15.0 * s),
-                                            egui::Color32::from_rgb(0xB0, 0xB0, 0xB0),
-                                            text_w,
-                                        ))
-                                    };
-                                    let name_h = name_g.size().y;
-                                    let block_h = name_h
-                                        + desc_g
-                                            .as_ref()
-                                            .map_or(0.0, |g| 4.0 * s + g.size().y);
-                                    let mut ty = cr.center().y - block_h / 2.0;
-                                    ui.painter().galley(
-                                        egui::pos2(cr.min.x + 12.0 * s, ty),
-                                        name_g,
-                                        egui::Color32::WHITE,
-                                    );
-                                    if let Some(g) = desc_g {
-                                        ty += name_h + 4.0 * s;
-                                        ui.painter().galley(
-                                            egui::pos2(cr.min.x + 12.0 * s, ty),
-                                            g,
-                                            egui::Color32::from_rgb(0xB0, 0xB0, 0xB0),
-                                        );
-                                    }
-                                    // Toggle (checkbox painted as a small switch).
-                                    let mut en = self.entries[i].enabled;
-                                    let tr = Rect::from_center_size(
-                                        egui::pos2(cr.max.x - 34.0 * s, cr.center().y),
-                                        egui::vec2(48.0 * s, 24.0 * s),
-                                    );
-                                    let resp = ui.interact(
-                                        tr,
-                                        egui::Id::unique("xenia_patch_toggle").with(i),
-                                        egui::Sense::click(),
-                                    );
-                                    if resp.clicked() {
-                                        en = !en;
-                                    }
-                                    ui.painter().rect(
-                                        tr,
-                                        CornerRadius::same((12.0 * s).round() as u8),
-                                        if en {
-                                            egui::Color32::from_rgb(0x2F, 0x7D, 0x46)
-                                        } else {
-                                            egui::Color32::from_white_alpha(0x28)
-                                        },
-                                        Stroke::new(1.0, CARD_LINE),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    let knob_r = 9.0 * s;
-                                    let kx = if en {
-                                        tr.max.x - knob_r - 4.0 * s
-                                    } else {
-                                        tr.min.x + knob_r + 4.0 * s
-                                    };
-                                    ui.painter().circle_filled(
-                                        egui::pos2(kx, tr.center().y),
-                                        knob_r,
-                                        egui::Color32::WHITE,
-                                    );
-                                    if self.entries[i].enabled != en {
-                                        self.entries[i].enabled = en;
-                                        self.dirty = true;
-                                    }
-                                    ui.add_space(8.0 * s);
-                                }
-                            });
-                    },
-                );
-            },
-        );
     }
 }
 
@@ -733,6 +302,8 @@ impl ConfigOverlay {
         }
     }
 
+    pub(super) fn dismiss(&mut self) { self.shown = false; }
+
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -741,11 +312,7 @@ impl ConfigOverlay {
         *self = Self::new();
         self.open = true;
         self.shown = true;
-        self.header = if title.is_empty() {
-            "Xenia Custom Config".into()
-        } else {
-            format!("{title} — Xenia Config")
-        };
+        self.header = title.to_owned();
         self.status = "Detecting Xbox 360 Title ID and loading config...".into();
         self.root = root;
         let (tx, rx) = mpsc::channel();
@@ -872,213 +439,42 @@ impl ConfigOverlay {
             }
         }
 
-        let ctx = ui.ctx().clone();
-        let fade = ctx.animate_bool_with_time_and_easing(
-            egui::Id::unique("xenia_cfg"),
-            self.shown,
-            0.32,
-            egui::emath::easing::quadratic_in_out,
-        );
-        if fade <= 0.0 {
-            self.open = self.shown;
-            return;
+        let Some(mut editor) = Editor::begin(ui, content, s, "xenia_cfg",
+            Kind::Config, self.shown, &mut self.open) else { return };
+        editor.context(&self.header, &format!("Xenia    /    Title ID {}    /    {}",
+            patch_ui::known(&self.title_id), self.json_path.display()));
+        let (left, right) = editor.columns(0.);
+        let sections = xc::section_headers();
+        self.sel_section = self.sel_section.min(sections.len().saturating_sub(1));
+        if let Some(i) = patch_ui::sidebar(&mut editor.ui, left, editor.k, "Sections",
+            sections.iter().map(|name| name.to_string()), self.sel_section) {
+            self.sel_section = i;
         }
-        ui.painter().rect_filled(
-            content,
-            0.0,
-            egui::Color32::from_black_alpha((230.0 * fade) as u8),
-        );
-        let _ = ui.interact(
-            content,
-            egui::Id::unique("xenia_cfg_scrim"),
-            egui::Sense::click(),
-        );
-
-        let area = Rect::from_min_max(
-            content.min + egui::vec2(24.0, 16.0) * s,
-            content.max - egui::vec2(24.0, 20.0) * s,
-        );
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(area)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-            |ui| {
-                ui.set_opacity(fade);
-                scale_style(ui.style_mut(), s);
-                let head = ui
-                    .scope_builder(
-                        UiBuilder::new()
-                            .max_rect(area.with_min_x(area.min.x + 6.0 * s))
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                        |ui| {
-                            heading(ui, &self.header.clone(), s);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 16.0 * s;
-                                ui.label(
-                                    egui::RichText::new("Title ID")
-                                        .size(20.0 * s)
-                                        .color(SUBTEXT),
-                                );
-                                ui.label(
-                                    egui::RichText::new(if self.title_id.is_empty() {
-                                        "Unknown"
-                                    } else {
-                                        &self.title_id
-                                    })
-                                    .size(20.0 * s)
-                                    .color(egui::Color32::WHITE),
-                                );
-                                ui.label(
-                                    egui::RichText::new(
-                                        self.json_path.to_string_lossy().to_string(),
-                                    )
-                                    .size(14.0 * s)
-                                    .color(egui::Color32::from_rgb(0xA8, 0xA8, 0xA8)),
-                                );
-                            });
-                        },
-                    )
-                    .response
-                    .rect;
-                let panel = Rect::from_min_max(
-                    egui::pos2(area.min.x, head.max.y + 12.0 * s),
-                    egui::pos2(area.max.x, area.max.y - 48.0 * s),
-                );
-                self.panel(ui, panel, s);
-                // Footer — status | Restore defaults | Apply now | Save | Close.
-                let foot = Rect::from_min_max(
-                    egui::pos2(area.min.x + 6.0 * s, area.max.y - 36.0 * s),
-                    area.max,
-                );
-                let mut act = 0u8;
-                ui.scope_builder(
-                    UiBuilder::new()
-                        .max_rect(foot)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new(self.status.clone())
-                                .size(18.0 * s)
-                                .color(SUBTEXT),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let pad = egui::vec2(14.0, 8.0) * s;
-                            if T::button(ui, "Close", egui::Vec2::ZERO, pad).clicked() {
-                                act = 1;
-                            }
-                            if T::button(ui, "Save", egui::Vec2::ZERO, pad).clicked() {
-                                act = 2;
-                            }
-                            if T::button(ui, "Apply now", egui::Vec2::ZERO, pad).clicked() {
-                                act = 3;
-                            }
-                            if T::button(ui, "Restore defaults", egui::Vec2::ZERO, pad).clicked() {
-                                act = 4;
-                            }
-                        });
-                    },
-                );
-                match act {
-                    1 => self.shown = false,
-                    2 if self.save_core() => self.shown = false,
-                    3 => {
-                        if self.save_core() {
-                            if let (Some(root), tid) = (&self.root, self.title_id.clone()) {
-                                xc::prepare_for_launch(root, Some(&tid));
-                                self.status =
-                                    format!("Applied config to {}.", xc::ACTIVE_CONFIG);
-                            }
-                        }
-                    }
-                    4 => {
-                        for fs in &mut self.fields {
-                            let comp = format!("{}.{}", fs.def.section, fs.def.key);
-                            fs.val = self.template.get(&comp).cloned().unwrap_or_default();
-                        }
-                        self.draw_scale = self
-                            .template
-                            .get(&format!("GPU.{}", xc::SCALE_X))
-                            .and_then(|v| v.parse::<i64>().ok())
-                            .unwrap_or(1)
-                            .clamp(1, 7);
-                        self.dirty = true;
-                        self.status = "Restored template defaults in the editor.".into();
-                    }
-                    _ => {}
-                }
-            },
-        );
-        if self.shown && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let section = sections.get(self.sel_section).copied().unwrap_or("");
+        self.panel(&mut editor.ui, right, editor.k, section);
+        let ready = self.rx.is_none() && self.root.is_some() && !self.title_id.is_empty();
+        if editor.tool(32., 182., "Restore defaults", ready) {
+            for fs in &mut self.fields {
+                let comp = format!("{}.{}", fs.def.section, fs.def.key);
+                fs.val = self.template.get(&comp).cloned().unwrap_or_default();
+            }
+            self.draw_scale = self.template.get(&format!("GPU.{}", xc::SCALE_X))
+                .and_then(|v| v.parse::<i64>().ok()).unwrap_or(1).clamp(1, 7);
+            self.dirty = true;
+            self.status = "Restored template defaults in the editor.".into();
+        }
+        if editor.tool(226., 138., "Apply now", ready) && self.save_core() {
+            if let Some(root) = &self.root {
+                xc::prepare_for_launch(root, Some(&self.title_id));
+                self.status = format!("Applied config to {}.", xc::ACTIVE_CONFIG);
+            }
+        }
+        if editor.footer(&self.status, 382., ready, &mut self.shown) && self.save_core() {
             self.shown = false;
         }
     }
 
-    fn panel(&mut self, ui: &mut egui::Ui, rect: Rect, s: f32) {
-        ui.painter().rect(
-            rect,
-            CornerRadius::same((10.0 * s).round() as u8),
-            PANEL_BG,
-            Stroke::new(1.0, PANEL_LINE),
-            egui::StrokeKind::Inside,
-        );
-        let inner = rect.shrink(12.0 * s);
-        let left_w = 280.0 * s;
-        let left = Rect::from_min_max(inner.min, egui::pos2(inner.min.x + left_w, inner.max.y));
-        let right = Rect::from_min_max(
-            egui::pos2(left.max.x + 12.0 * s, inner.min.y),
-            inner.max,
-        );
-        let sections = xc::section_headers();
-        self.sel_section = self.sel_section.min(sections.len().saturating_sub(1));
-        let sel_name = sections.get(self.sel_section).copied().unwrap_or("");
-
-        // Left — section list.
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(left)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-            |ui| {
-                ui.set_clip_rect(left.intersect(ui.clip_rect()));
-                ui.label(
-                    egui::RichText::new("Sections")
-                        .size(22.0 * s)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                );
-                ui.add_space(8.0 * s);
-                egui::ScrollArea::vertical()
-                    .id_salt("xenia_cfg_sections")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (i, name) in sections.iter().enumerate() {
-                            let w = ui.available_width();
-                            let (r, resp) = ui.allocate_exact_size(
-                                egui::vec2(w, 30.0 * s),
-                                egui::Sense::click(),
-                            );
-                            if resp.hovered() || i == self.sel_section {
-                                ui.painter().rect_filled(
-                                    r,
-                                    CornerRadius::same((6.0 * s).round() as u8),
-                                    SEL_BG,
-                                );
-                            }
-                            ui.painter().text(
-                                r.left_center() + egui::vec2(8.0 * s, 0.0),
-                                egui::Align2::LEFT_CENTER,
-                                *name,
-                                egui::FontId::proportional(18.0 * s),
-                                egui::Color32::WHITE,
-                            );
-                            if resp.clicked() {
-                                self.sel_section = i;
-                            }
-                        }
-                    });
-            },
-        );
-
-        // Right — the selected section's fields.
+    fn panel(&mut self, ui: &mut egui::Ui, right: Rect, s: f32, sel_name: &str) {
         let gpus = self.gpus.clone();
         let mut dirty = false;
         ui.scope_builder(
@@ -1095,7 +491,7 @@ impl ConfigOverlay {
                 );
                 ui.add_space(8.0 * s);
                 egui::ScrollArea::vertical()
-                    .id_salt("xenia_cfg_fields")
+                    .id_salt(("xenia_cfg_fields", sel_name))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let w = (ui.available_width() - 8.0 * s).max(200.0 * s).min(980.0 * s);
@@ -1123,7 +519,7 @@ impl ConfigOverlay {
     fn resolution_scale_row(&mut self, ui: &mut egui::Ui, w: f32, s: f32) {
         let label_w = 280.0 * s;
         let (row, resp) =
-            ui.allocate_exact_size(egui::vec2(w, 40.0 * s), egui::Sense::hover());
+            ui.allocate_exact_size(egui::vec2(w, 50.0 * s), egui::Sense::hover());
         resp.on_hover_text("Internal render resolution multiplier (applies to X and Y).");
         ui.painter().text(
             egui::pos2(row.min.x + label_w, row.center().y),
@@ -1157,7 +553,7 @@ impl ConfigOverlay {
     ) -> bool {
         let label_w = 280.0 * s;
         let (row, resp) =
-            ui.allocate_exact_size(egui::vec2(w, 40.0 * s), egui::Sense::hover());
+            ui.allocate_exact_size(egui::vec2(w, 50.0 * s), egui::Sense::hover());
         if !self.fields[i].def.desc.is_empty() {
             resp.clone().on_hover_text(self.fields[i].def.desc);
         }
@@ -1179,6 +575,7 @@ impl ConfigOverlay {
         // (the toggle) would rewind it, collapsing the next row.
         let mut child = ui.new_child(
             UiBuilder::new()
+                .id_salt(("field", i))
                 .max_rect(ctrl)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
@@ -1191,37 +588,7 @@ impl ConfigOverlay {
                         egui::pos2(ctrl.min.x + 26.0 * s, ctrl.center().y),
                         egui::vec2(48.0 * s, 24.0 * s),
                     );
-                    let resp = ui.interact(
-                        tr,
-                        egui::Id::unique("xenia_cfg_bool").with(i),
-                        egui::Sense::click(),
-                    );
-                    if resp.clicked() {
-                        v = !v;
-                    }
-                    ui.painter().rect(
-                        tr,
-                        CornerRadius::same((12.0 * s).round() as u8),
-                        if v {
-                            egui::Color32::from_rgb(0x2F, 0x7D, 0x46)
-                        } else {
-                            egui::Color32::from_white_alpha(0x28)
-                        },
-                        Stroke::new(1.0, CARD_LINE),
-                        egui::StrokeKind::Inside,
-                    );
-                    let knob_r = 9.0 * s;
-                    let kx = if v {
-                        tr.max.x - knob_r - 4.0 * s
-                    } else {
-                        tr.min.x + knob_r + 4.0 * s
-                    };
-                    ui.painter().circle_filled(
-                        egui::pos2(kx, tr.center().y),
-                        knob_r,
-                        egui::Color32::WHITE,
-                    );
-                    if v != fs.val.eq_ignore_ascii_case("true") {
+                    if patch_ui::switch(ui, tr, s, &mut v) {
                         fs.val = v.to_string();
                         changed = true;
                     }
@@ -1254,8 +621,7 @@ impl ConfigOverlay {
                         .position(|v| v.eq_ignore_ascii_case(fs.val.trim()))
                         .unwrap_or(0);
                     let mut sel = cur;
-                    crate::emulation::show_combo(ui, egui::Id::unique("xenia_cfg_choice").with(i),
-                        |combo| combo.selected_text(labels.get(cur).copied().unwrap_or("")).width(ctrl.width()), |ui| {
+                    super::ice_combo(ui, ctrl, s, "choice", labels.get(cur).copied().unwrap_or(""), |ui| {
                             for (j, l) in labels.iter().enumerate() {
                                 ui.selectable_value(&mut sel, j, *l);
                             }
@@ -1270,8 +636,7 @@ impl ConfigOverlay {
                     let cur = gpus.iter().position(|(id, _)| *id == cur_id).unwrap_or(0);
                     let mut sel = cur;
                     let cur_label = gpus.get(cur).map(|(_, l)| l.clone()).unwrap_or_default();
-                    crate::emulation::show_combo(ui, egui::Id::unique("xenia_cfg_gpu").with(i),
-                        |combo| combo.selected_text(cur_label).width(ctrl.width()), |ui| {
+                    super::ice_combo(ui, ctrl, s, "gpu", &cur_label, |ui| {
                             for (j, (_, l)) in gpus.iter().enumerate() {
                                 ui.selectable_value(&mut sel, j, l);
                             }

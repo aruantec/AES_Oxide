@@ -212,6 +212,42 @@ fn lookup(
     Some(matched)
 }
 
+/// Ok(None) is a genuine miss. Err means a catalog request or verified
+/// image failed, so the browser can retry without re-querying ambiguous games.
+pub(crate) fn project_images(
+    agent: &ureq::Agent, system: &str, title: &str, year: Option<u32>,
+) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>, ()> {
+    let Some(bucket) = aruangi::bucket(title) else { return Ok(None) };
+    let mut interrupted = false;
+    let mut matched = || {
+        let index = json(agent, "buckets", &bucket).or_else(|| { interrupted = true; None })?;
+        let m = aruangi::recognize_project(system, title, year, &index, |id| {
+            let row = json(agent, "games", &id.to_string());
+            interrupted |= row.is_none();
+            row
+        })?;
+        if m.confidence != 100 { return None; }
+        let cover = image_bytes(agent, m.cover.as_deref()?, true)
+            .or_else(|| { interrupted = true; None })?;
+        let art = m.artwork.or(m.screenshot).and_then(|id| image_bytes(agent, &id, false));
+        Some((cover, art))
+    };
+    let images = matched().or_else(|| {
+        // Console box scans are indexed by original system and retail title.
+        // Never substitute a generic image search when no catalog record exists.
+        if std::env::var_os("ARUANGI_OFFLINE").is_some() { return None; }
+        let folder = libretro_folder(system)?;
+        let index = libretro_index(agent, system)?;
+        libretro_candidates(&index, &[], &title_variants(title), None).iter()
+            .filter(|name| !lr_is_odd(name)).take(2)
+            .find_map(|file| libretro_bytes(agent, folder, file)).map(|cover| (cover, None))
+    });
+    if images.is_none() && interrupted && std::env::var_os("ARUANGI_OFFLINE").is_none() {
+        return Err(());
+    }
+    Ok(images)
+}
+
 fn image_bytes(agent: &ureq::Agent, file: &str, cover: bool) -> Option<Vec<u8>> {
     let size = if cover {
         "t_cover_big"

@@ -180,6 +180,34 @@ fn main(in: VOut) -> @location(0) vec4f {
 }
 const PASSTHROUGH_FS: &str = display_fragment!("let c = textureSample(_cap_tex, _cap_sam, in.vTex);");
 
+// A second draw over just the menu. The main capture callback already owns
+// the fence, frame binding and uniform upload. Derive local coordinates from
+// this smaller viewport and sample the underlying frame in screen space.
+const MENU_GLASS: &str = "@quick-menu-glass";
+const MENU_GLASS_FS: &str = display_fragment!(r#"
+    let panel_uv = (in.vTex - G.uv_off) / G.uv_scale;
+    let size = 1.0 / max(fwidth(panel_uv), vec2f(0.000001));
+    let radius = size.x * 0.047;
+    let q = abs(panel_uv - vec2f(0.5)) * size - size * 0.5 + vec2f(radius);
+    let pixel = (in.pos.xy - G.dest.xy) / G.dest.zw;
+    if (length(max(q, vec2f(0.0))) > radius || any(pixel < vec2f(0.0)) || any(pixel > vec2f(1.0))) {
+        discard;
+    }
+    let center = G.uv_off + pixel * G.uv_scale;
+    let spread = size.x * 0.075 * G.uv_scale / G.dest.zw;
+    var dir = vec2f(1.0, 0.0);
+    var sum = vec3f(0.0);
+    var weight = 0.0;
+    for (var i = 0; i < 32; i++) {
+        let t = (f32(i) + 0.5) / 32.0;
+        let w = 1.0 - t;
+        sum += w * textureSampleLevel(_cap_tex, _cap_sam, center + spread * dir * sqrt(t), 0.0).rgb;
+        weight += w;
+        dir = vec2f(-0.73737 * dir.x - 0.67549 * dir.y, 0.67549 * dir.x - 0.73737 * dir.y);
+    }
+    let c = vec4f(sum / weight, 1.0);
+"#);
+
 /// The network shares the capture sampler, crop transform and color controls.
 pub(super) const ANR: &str = "@anr";
 pub(super) const PSX_ANR: &str = "@anr-psx";
@@ -433,6 +461,7 @@ pub struct CaptureShader {
     /// The capture frame on the GPU + its bind group (rebuilt whenever
     /// the texture is recreated on a frame-size change).
     unpack: Option<wgpu::ComputePipeline>,
+    remote: Option<aes_companion::Scanout>,
     frame: Option<FrameTex>,
     // Rotate two raw display textures. Never feed reconstructed pixels back.
     previous: Option<FrameTex>,
@@ -619,6 +648,7 @@ impl CaptureShader {
             vs,
             uniforms,
             unpack: None,
+            remote: None,
             frame: None,
             previous: None,
             temporal_seq: None,
@@ -965,6 +995,20 @@ impl CaptureShader {
         }
     }
 
+    pub(super) fn remote(&mut self, seq: u64, aspect: f32) {
+        if !aes_companion::control::send_video() {
+            self.remote = None;
+            return;
+        }
+        let Some(frame) = &self.frame else { return };
+        let tex = &frame._tex;
+        let scan = self.remote.get_or_insert_with(|| aes_companion::Scanout::new(&self.device));
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let view = tex.create_view(&Default::default());
+        scan.record(&self.device, &mut encoder, &view, [tex.width(), tex.height()], aspect, seq);
+        self.queue.submit([encoder.finish()]);
+    }
+
     pub fn frame_binding(&self) -> Option<wgpu::BindGroup> {
         Some(self.frame.as_ref()?.bind_group.clone())
     }
@@ -1267,6 +1311,17 @@ impl CaptureShader {
         }
     }
 
+    pub(super) fn menu_glass(&mut self, frame: &CapCallback) -> Option<MenuGlass> {
+        self.collect_pipelines();
+        if !self.pipelines.contains_key(MENU_GLASS) && !self.building.contains(MENU_GLASS) {
+            self.spawn_build(MENU_GLASS);
+        }
+        Some(MenuGlass {
+            pipeline: self.pipelines.get(MENU_GLASS)?.clone()?,
+            group: frame.bind_group.clone(),
+        })
+    }
+
     fn collect_pipelines(&mut self) {
         while let Ok((n, p)) = self.build_rx.try_recv() {
             self.building.remove(&n);
@@ -1335,7 +1390,7 @@ impl CaptureShader {
         std::thread::spawn(move || {
             crate::boot_mark(&format!("capshader '{name}' build start"));
             let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if !matches!(name.as_str(), ANR | TEMPORAL | PSX_ANR | GENERATE | CONTOURS | CURVES) {
+                if !matches!(name.as_str(), ANR | TEMPORAL | PSX_ANR | GENERATE | CONTOURS | CURVES | MENU_GLASS) {
                     return Self::build_wgsl(&device, &bgl, &vs, format, &translate(&src)?, false);
                 }
                 // Native wgpu resolves pipeline errors synchronously on this worker.
@@ -1360,6 +1415,7 @@ impl CaptureShader {
     }
 
     fn source(&self, name: &str) -> Option<String> {
+        if name == MENU_GLASS { return Some(MENU_GLASS_FS.to_owned()); }
         if name == CONTOURS { return Some(CONTOUR_FS.to_owned()); }
         if name == CURVES { return Some(CURVE_FS.to_owned()); }
         if name == GENERATE { return Some(GENERATE_FS.to_owned()); }
@@ -1436,6 +1492,20 @@ impl CaptureShader {
                 cache: None,
             },
         )))
+    }
+}
+
+pub(super) struct MenuGlass {
+    pipeline: Arc<wgpu::RenderPipeline>,
+    group: wgpu::BindGroup,
+}
+
+impl egui_wgpu::CallbackTrait for MenuGlass {
+    fn paint(&self, _: PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>,
+             _: &egui_wgpu::CallbackResources) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.draw(0..3, 0..1);
     }
 }
 

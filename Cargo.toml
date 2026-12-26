@@ -11,6 +11,7 @@ name = "AES-Oxide"
 path = "src/main.rs"
 
 [dependencies]
+aes-companion = { path = "../AESCompanion" }
 sys-locale = "0.3"
 libloading = "0.8"
 bytemuck = { version = "1.25.2", features = ["derive"] }
@@ -75,6 +76,8 @@ aruannex = { git = "https://github.com/aruantec/AES_NEX", branch = "main" }
 aruanbx = { git = "https://github.com/aruantec/AES_BX", branch = "main" }
 aruanbox = { git = "https://github.com/aruantec/AES_DOS", branch = "main" }
 aruanps2 = { git = "https://github.com/aruantec/AES_PS2", branch = "main" }
+# Actions pins both PS4 crates to aruantec/AES_PS4 in the runner checkout.
+aruanps4 = { path = "../AruanPS4" }
 aruanpsp = { git = "https://github.com/aruantec/AES_PSP", branch = "main" }
 aruangcx = { git = "https://github.com/aruantec/AES_GCX", branch = "main" }
 aruanarcade = { git = "https://github.com/aruantec/AES_Arcade", branch = "main" }
@@ -119,6 +122,7 @@ wayland-sys = { version = "0.31", features = ["client"] }
 # WgcBridge-equivalent path — WinRT WGC + D3D11 staging readback) plus
 # the Win32 window plumbing the emulator handlers need.
 [target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.29", default-features = false }
 # Direct dep only to enable static-dxc: links DXC into the exe so
 # DX12 shader compiles are ~5x faster than the FXC fallback without
 # shipping a dxcompiler.dll alongside the binary.

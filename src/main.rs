@@ -4,8 +4,10 @@ mod album_row;
 mod apl;
 mod about;
 mod audio;
+mod audio_ui;
 mod carousel;
 mod channel_import;
+mod album_feed;
 mod disc_group;
 mod edge_border;
 mod emoji;
@@ -27,6 +29,8 @@ mod miniwin;
 mod paint;
 mod particles;
 mod search_pill;
+mod remote;
+mod companion;
 mod settings;
 mod shelves;
 mod taskbar;
@@ -268,6 +272,27 @@ pub(crate) fn boot_mark(stage: &str) {
     }
 }
 
+// Lock outside the data folder so first-run migration can still rename it.
+// The OS releases the lock on exit, including a crash. Never unlink the file
+// while another launch could already have it open.
+fn instance_lock(relaunch: bool) -> std::io::Result<Option<std::fs::File>> {
+    let dir = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&dir)?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false)
+        .read(true).write(true).open(dir.join("AES_Oxide.lock"))?;
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) if relaunch
+                && start.elapsed() < std::time::Duration::from_secs(30) =>
+                std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     // Staged self-update helper: this process IS the downloaded
     // `AES-Oxide.new` — wait for the parent to release the installed
@@ -284,6 +309,21 @@ fn main() -> eframe::Result<()> {
         // Let the old process release its audio, graphics and file handles.
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
+    let relaunch = recovering || mode.as_deref() == Some("--after-update");
+    let _instance = match instance_lock(relaunch) {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            #[cfg(windows)]
+            taskbar::activate_existing();
+            return Ok(());
+        }
+        Err(e) => {
+            rfd::MessageDialog::new().set_title("AES Oxide")
+                .set_description(format!("Could not lock AES Oxide for this user. {e}"))
+                .set_level(rfd::MessageLevel::Error).show();
+            return Ok(());
+        }
+    };
     let _ = BOOT_T0.set(std::time::Instant::now());
     updater::startup_cleanup();
     // First-run rebrand migration — mandatory (no skip): the existing
@@ -318,6 +358,9 @@ fn main() -> eframe::Result<()> {
     }
     gpu_recovery::install(settings::data_root(), recovering);
     boot_mark(if recovering { "main enter after GPU recovery" } else { "main enter" });
+    // Paired phones can reload while the graphics device is still starting.
+    aes_companion::set_diagnostics(emulation::xenia::session_log);
+    aes_companion::init(settings::data_root());
     let settings = settings::load();
     boot_mark("settings loaded");
     // DX12 only — the zero-copy WGC interop imports D3D11 shared
@@ -934,6 +977,9 @@ struct ModeSwitch {
 }
 
 struct AesRustApp {
+    companion: companion::Bridge,
+    #[cfg(windows)]
+    remote_tray: Option<emulation::host::Tray>,
     /// SMTC (global media keys + system flyout) and the taskbar
     /// button's thumbnail toolbar / song progress bar.
     media: taskbar::Media,
@@ -1047,6 +1093,7 @@ struct AesRustApp {
     end_armed_gen: Option<u64>,
     /// Active playlist expansion or YouTube channel import.
     playlist_rx: Option<channel_import::Import>,
+    feeds: album_feed::Manager,
     /// Online metadata for freshly added url items (pairs with path).
     url_info_rx: Vec<InfoReceiver>,
     /// Throttled batched stream-duration backfill — items missing a
@@ -1669,20 +1716,28 @@ fn run_url_prompt(
     settings: &mut settings::Settings,
     url_info_rx: &mut Vec<InfoReceiver>,
     playlist_rx: &mut Option<channel_import::Import>,
+    feeds: &mut album_feed::Manager,
 ) {
     if !url_prompt.is_open() {
         return;
     }
     if let Some((kind, url)) = url_prompt.ui(ui, content, s) {
-        if kind == url_prompt::Kind::Channel || youtube::channel_url(&url).is_some() {
-            let target = if kind == url_prompt::Kind::Channel {
-                None
-            } else {
-                carousel.album_key().map(str::to_owned)
-            };
+        if kind == url_prompt::Kind::Feed {
+            if let Some(key) = url_prompt.feed_album.take() {
+                // Persist the user's intent before the first network request.
+                // A failed refresh must still leave an editable subscription.
+                let feed = settings.library.album_feeds.entry(key.clone()).or_default();
+                if feed.link != url {
+                    *feed = settings::AlbumFeed { link: url.clone(), ..Default::default() };
+                }
+                settings::save(settings);
+                feeds.start(ui.ctx(), &settings.library, key, url, true);
+            }
+        } else if youtube::channel_url(&url).is_some() {
+            let target = carousel.album_key().map(str::to_owned);
             url_prompt.playlist_busy = true;
             *playlist_rx = Some(channel_import::Import::channel(
-                url, target, url_prompt.after.take(), &settings.library,
+                url, target, None, &settings.library,
             ));
             ui.ctx().request_repaint();
         } else if kind == url_prompt::Kind::Url {
@@ -2028,7 +2083,9 @@ impl AesRustApp {
                         .player
                         .as_ref()
                         .is_some_and(|p| p.position().as_secs_f64() > 3.0);
-                if restart {
+                if cmd == C::Next && self.companion.shuffle && let Some(next) = companion::shuffled(&self.carousel, &cur) {
+                    self.pending_play.push(next);
+                } else if restart {
                     if let Some(p) = self.player.as_ref() {
                         p.seek(0.0);
                     }
@@ -2095,10 +2152,13 @@ impl AesRustApp {
         // — that the streamed scan replaces in place. The row renders
         // instantly in final order instead of filling as folders walk.
         let lib = &settings.library;
+        // Keep only one tile per persisted directory, including old manifests
+        // that listed the same virtual album more than once.
+        let mut seen_dirs = std::collections::HashSet::new();
         let mut initial_albums: Vec<library::Album> = lib
             .cached_albums
             .iter()
-            .filter(|d| !lib.excluded_albums.contains(*d))
+            .filter(|d| seen_dirs.insert(d.as_str()) && !lib.excluded_albums.contains(*d))
             .map(|d| {
                 if let Some(ia) = lib.virtual_albums.iter().find(|ia| ia.dir == *d) {
                     // Virtual album — real record (its position in the
@@ -2125,7 +2185,10 @@ impl AesRustApp {
         // Wayland mini context too — register the main manager first.
         shared_tex::register(&cc.egui_ctx);
 
+        let wake = cc.egui_ctx.clone();
+        aes_companion::control::set_waker(move || wake.request_repaint());
         let mut app = Self {
+            companion: Default::default(),
             icons: icons::load(&cc.egui_ctx),
             menu_scales: [0.0; 4],
             // Positions are session-only so this is always None on a
@@ -2240,6 +2303,7 @@ impl AesRustApp {
             resolve_rx: None,
             end_armed_gen: None,
             playlist_rx: None,
+            feeds: Default::default(),
             url_info_rx: Vec::new(),
             dur_loader: library::DurLoader::new(),
             playing_cover_rx: None,
@@ -2265,6 +2329,8 @@ impl AesRustApp {
                 }
             },
             decomp: emulation::decomp::DecompView::new(),
+            #[cfg(windows)]
+            remote_tray: None,
             emu: emulation::EmuView::new(),
             started: std::time::Instant::now(),
         };
@@ -2472,7 +2538,9 @@ impl AesRustApp {
                     }
                 }
                 if end_hit {
-                    match end_advance(self.transport.repeat, &self.carousel, cur) {
+                    let random = (self.companion.shuffle && self.transport.repeat != transport::RepeatMode::One)
+                        .then(|| companion::shuffled(&self.carousel, cur)).flatten();
+                    match random.map(EndAdvance::Next).unwrap_or_else(|| end_advance(self.transport.repeat, &self.carousel, cur)) {
                         EndAdvance::Rewind => p.seek(0.0),
                         EndAdvance::Next(next) => self.pending_play.push(next),
                         // Queue end (or the playing item left the
@@ -2521,6 +2589,169 @@ impl AesRustApp {
                 }
                 p.apply_audio(&self.settings.audio);
             }
+        }
+    }
+
+    fn poll_albums(&mut self, ctx: &egui::Context) {
+        // Album scan results stream in on a background thread — each
+        // album lands the moment its directory walk finishes, so the
+        // row fills tile by tile instead of staying empty until the
+        // whole scan completes. Deleted albums stay excluded (their
+        // dirs are in Settings.Library.ExcludedAlbums); the per-album
+        // merge normalizes url covers, title overrides, and removed
+        // tracks before the tile is inserted into its sorted slot.
+        if self.album_rx.is_some() {
+            let rx = self.album_rx.as_ref().unwrap();
+            let mut done = false;
+            // The restored album opens the moment its own directory
+            // walk lands — waiting for scan-done stalled a url-heavy
+            // album ~4s behind unrelated root folders.
+            let mut early_restore: Option<library::Album> = None;
+            // Cap the per-frame drain so tiles visibly fill in during
+            // a big scan rather than landing in one burst.
+            for _ in 0..32 {
+                match rx.try_recv() {
+                    Ok(mut a) => {
+                        let dir = a.dir.to_string_lossy().into_owned();
+                        self.scan_seen.insert(dir.clone());
+                        if self.settings.library.excluded_albums.contains(&dir) {
+                            continue;
+                        }
+                        normalize_scanned_album(&self.settings.library, &mut a);
+                        if early_restore.is_none()
+                            && self.restore_album.as_deref() == Some(dir.as_str())
+                        {
+                            early_restore = Some(a.clone());
+                        }
+                        // Append in discovery order while scanning —
+                        // the sorted insert made late-list tiles pop in
+                        // ahead of un-arrived front ones (arrival order
+                        // can't know final positions mid-scan). The
+                        // real order applies once, when the walk ends.
+                        if let Some(pos) = self.albums.iter().position(|x| x.dir == a.dir) {
+                            self.albums[pos] = a;
+                        } else {
+                            self.albums.push(a);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if let Some(a) = early_restore {
+                open_album(
+                    &a,
+                    &mut self.settings,
+                    &mut self.carousel,
+                    &mut self.album_cover_rx,
+                    &mut self.url_info_rx,
+                );
+                self.restore_track(ctx);
+                self.restore_album = None;
+            }
+            if done {
+                // A rescan replaces the list album by album — entries
+                // whose dirs never arrived (folder deleted from disk,
+                // or now excluded) drop out. Virtual albums aren't
+                // discovered by the filesystem scan — keep and
+                // re-append them from settings (a dragged position is
+                // honored too).
+                let imported = self.settings.library.virtual_albums.clone();
+                self.albums.retain(|a| {
+                    let dir = a.dir.to_string_lossy();
+                    self.scan_seen.contains(dir.as_ref()) || imported.iter().any(|ia| ia.dir == dir)
+                });
+                merge_virtual_albums(&mut self.albums, &self.settings.library);
+                // Scan-complete ordering: saved drag rank first, then
+                // root grouping + alphabetical — near-identity when the
+                // discovery walk already arrived alpha-sorted.
+                let rank: std::collections::HashMap<&str, usize> = self
+                    .settings
+                    .library
+                    .album_order
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.as_str(), i))
+                    .collect();
+                let roots = self.settings.library.music_roots.clone();
+                self.albums.sort_by_key(|a| {
+                    let dir = a.dir.to_string_lossy();
+                    (
+                        rank.get(dir.as_ref()).copied().unwrap_or(usize::MAX),
+                        roots
+                            .iter()
+                            .position(|r| a.dir.starts_with(r))
+                            .unwrap_or(usize::MAX),
+                        a.title.to_lowercase(),
+                    )
+                });
+                // Persist the final order as next session's manifest —
+                // the row then renders instantly in this order while
+                // the rescan streams real albums into their slots.
+                self.settings.library.cached_albums = self
+                    .albums
+                    .iter()
+                    .map(|a| a.dir.to_string_lossy().into_owned())
+                    .collect();
+                settings::save(&self.settings);
+                // The scan just landed — reopen the album that was
+                // open last session (placeholders carry no tracks
+                // until now). Once only: a rescan never re-fires it.
+                if let Some(key) = self.restore_album.take() {
+                    if let Some(album) =
+                        self.albums.iter().find(|a| a.dir.to_string_lossy() == key)
+                    {
+                        open_album(
+                            album,
+                            &mut self.settings,
+                            &mut self.carousel,
+                            &mut self.album_cover_rx,
+                            &mut self.url_info_rx,
+                        );
+                        self.restore_track(ctx);
+                    }
+                }
+                self.album_rx = None;
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    // Waveform analysis also feeds the handset when the desktop has no UI pass.
+    fn poll_waveform(&mut self, ctx: &egui::Context) {
+        // Waveform buckets land the same way (one decode per track).
+        // The worker streams partial snapshots while generating — drain
+        // them all and keep the latest; the channel closing marks done.
+        if let Some(rx) = &self.waveform_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(w) => self.waveform = w,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.waveform_rx = None;
+                        self.waveform_loading = false;
+                        // Generation finished — measure the trailing
+                        // silence for SilenceAdvanceDelayMs. Partial
+                        // snapshots would read the un-filled tail as
+                        // silence, so this waits for completion like
+                        // Lacrima's analysisComplete guard.
+                        let dur = self
+                            .player
+                            .as_ref()
+                            .map(|p| p.duration().as_secs_f64())
+                            .unwrap_or(0.0);
+                        let tail = self.waveform.silent_tail * dur;
+                        self.trailing_silence_s = if tail >= 1. { tail } else { 0. };
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if self.waveform_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 
@@ -2814,6 +3045,18 @@ impl eframe::App for AesRustApp {
     /// auto-advance, stream resolves and queued plays can run that
     /// still works while hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_albums(ctx);
+        if let Some(message) = self.feeds.poll(ctx, &mut self.settings, &mut self.albums,
+            &mut self.carousel, &mut self.url_info_rx)
+        {
+            self.notice = Some((message, ctx.input(|i| i.time) + 6.0));
+        }
+        self.poll_waveform(ctx);
+        self.phone_tick(ctx);
+        #[cfg(windows)]
+        if emulation::host::tick(ctx, &mut self.remote_tray, &mut self.emu, &self.settings.emulation) {
+            return;
+        }
         gpu_recovery::frame(self);
         // Media keys / flyout / taskbar buttons — applied here so they
         // work while minimized (eframe skips ui() then).
@@ -2863,6 +3106,8 @@ impl eframe::App for AesRustApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if self.remote_tray.is_some() { return; }
         gpu_recovery::notice(ui.ctx());
         let _ = frame; // only the unix miniwin path below uses it
         icons::set_custom_cursor(ui.ctx(), self.settings.ui.custom_cursor);
@@ -2920,6 +3165,9 @@ impl eframe::App for AesRustApp {
     }
 
     fn on_exit(&mut self) {
+        #[cfg(windows)]
+        if let Some(tray) = self.remote_tray.take() { tray.restore(&mut self.emu); }
+        aes_companion::shutdown();
         gpu_recovery::shutdown();
         boot_mark("exit: stopping workers");
         self.emu.begin_shutdown();
@@ -3206,164 +3454,7 @@ impl AesRustApp {
         let mut gear_clicked = false;
         let mut more = None;
 
-        // Album scan results stream in on a background thread — each
-        // album lands the moment its directory walk finishes, so the
-        // row fills tile by tile instead of staying empty until the
-        // whole scan completes. Deleted albums stay excluded (their
-        // dirs are in Settings.Library.ExcludedAlbums); the per-album
-        // merge normalizes url covers, title overrides, and removed
-        // tracks before the tile is inserted into its sorted slot.
-        if self.album_rx.is_some() {
-            let rx = self.album_rx.as_ref().unwrap();
-            let mut done = false;
-            // The restored album opens the moment its own directory
-            // walk lands — waiting for scan-done stalled a url-heavy
-            // album ~4s behind unrelated root folders.
-            let mut early_restore: Option<library::Album> = None;
-            // Cap the per-frame drain so tiles visibly fill in during
-            // a big scan rather than landing in one burst.
-            for _ in 0..32 {
-                match rx.try_recv() {
-                    Ok(mut a) => {
-                        let dir = a.dir.to_string_lossy().into_owned();
-                        self.scan_seen.insert(dir.clone());
-                        if self.settings.library.excluded_albums.contains(&dir) {
-                            continue;
-                        }
-                        normalize_scanned_album(&self.settings.library, &mut a);
-                        if early_restore.is_none()
-                            && self.restore_album.as_deref() == Some(dir.as_str())
-                        {
-                            early_restore = Some(a.clone());
-                        }
-                        // Append in discovery order while scanning —
-                        // the sorted insert made late-list tiles pop in
-                        // ahead of un-arrived front ones (arrival order
-                        // can't know final positions mid-scan). The
-                        // real order applies once, when the walk ends.
-                        if let Some(pos) = self.albums.iter().position(|x| x.dir == a.dir) {
-                            self.albums[pos] = a;
-                        } else {
-                            self.albums.push(a);
-                        }
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        done = true;
-                        break;
-                    }
-                }
-            }
-            if let Some(a) = early_restore {
-                open_album(
-                    &a,
-                    &mut self.settings,
-                    &mut self.carousel,
-                    &mut self.album_cover_rx,
-                    &mut self.url_info_rx,
-                );
-                self.restore_track(ui.ctx());
-                self.restore_album = None;
-            }
-            if done {
-                // A rescan replaces the list album by album — entries
-                // whose dirs never arrived (folder deleted from disk,
-                // or now excluded) drop out. Virtual albums aren't
-                // discovered by the filesystem scan — keep and
-                // re-append them from settings (a dragged position is
-                // honored too).
-                let imported = self.settings.library.virtual_albums.clone();
-                self.albums.retain(|a| {
-                    let dir = a.dir.to_string_lossy();
-                    self.scan_seen.contains(dir.as_ref()) || imported.iter().any(|ia| ia.dir == dir)
-                });
-                merge_virtual_albums(&mut self.albums, &self.settings.library);
-                // Scan-complete ordering: saved drag rank first, then
-                // root grouping + alphabetical — near-identity when the
-                // discovery walk already arrived alpha-sorted.
-                let rank: std::collections::HashMap<&str, usize> = self
-                    .settings
-                    .library
-                    .album_order
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| (s.as_str(), i))
-                    .collect();
-                let roots = self.settings.library.music_roots.clone();
-                self.albums.sort_by_key(|a| {
-                    let dir = a.dir.to_string_lossy();
-                    (
-                        rank.get(dir.as_ref()).copied().unwrap_or(usize::MAX),
-                        roots
-                            .iter()
-                            .position(|r| a.dir.starts_with(r))
-                            .unwrap_or(usize::MAX),
-                        a.title.to_lowercase(),
-                    )
-                });
-                // Persist the final order as next session's manifest —
-                // the row then renders instantly in this order while
-                // the rescan streams real albums into their slots.
-                self.settings.library.cached_albums = self
-                    .albums
-                    .iter()
-                    .map(|a| a.dir.to_string_lossy().into_owned())
-                    .collect();
-                settings::save(&self.settings);
-                // The scan just landed — reopen the album that was
-                // open last session (placeholders carry no tracks
-                // until now). Once only: a rescan never re-fires it.
-                if let Some(key) = self.restore_album.take() {
-                    if let Some(album) =
-                        self.albums.iter().find(|a| a.dir.to_string_lossy() == key)
-                    {
-                        open_album(
-                            album,
-                            &mut self.settings,
-                            &mut self.carousel,
-                            &mut self.album_cover_rx,
-                            &mut self.url_info_rx,
-                        );
-                        self.restore_track(ui.ctx());
-                    }
-                }
-                self.album_rx = None;
-            }
-            ui.ctx().request_repaint();
-        }
-        // Waveform buckets land the same way (one decode per track).
-        // The worker streams partial snapshots while generating — drain
-        // them all and keep the latest; the channel closing marks done.
-        if let Some(rx) = &self.waveform_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(w) => self.waveform = w,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        self.waveform_rx = None;
-                        self.waveform_loading = false;
-                        // Generation finished — measure the trailing
-                        // silence for SilenceAdvanceDelayMs. Partial
-                        // snapshots would read the un-filled tail as
-                        // silence, so this waits for completion like
-                        // Lacrima's analysisComplete guard.
-                        let dur = self
-                            .player
-                            .as_ref()
-                            .map(|p| p.duration().as_secs_f64())
-                            .unwrap_or(0.0);
-                        let tail = self.waveform.silent_tail * dur;
-                        self.trailing_silence_s = if tail >= 1. { tail } else { 0. };
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                }
-            }
-        }
         self.waveform_bar.advance(dt, self.waveform.decoded_buckets, self.waveform_rx.is_none());
-        if self.waveform_rx.is_some() {
-            // Poll for the next chunk even if paused or the home widget is idle.
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-        }
 
         let Self {
             about,
@@ -3403,6 +3494,7 @@ impl AesRustApp {
             tag_editor,
             url_prompt,
             resolve_rx,
+            feeds,
             playlist_rx,
             url_info_rx,
             dur_loader,
@@ -3427,6 +3519,12 @@ impl AesRustApp {
             shadertoy,
             ..
         } = self;
+        album_row.syncing_feeds = feeds.syncing().collect();
+        let subscriptions = &settings.library.album_feeds;
+        if album_row.feed_dirs.len() != subscriptions.len()
+            || !album_row.feed_dirs.iter().eq(subscriptions.keys()) {
+            album_row.feed_dirs = subscriptions.keys().cloned().collect();
+        }
         let importing_channel = matches!(playlist_rx, Some(channel_import::Import::Channel(_)));
         if let Some(import) = playlist_rx {
             use channel_import::Update;
@@ -3435,6 +3533,13 @@ impl AesRustApp {
                 Update::Stop => false,
                 Update::Error(message) => {
                     *notice = Some((message, ui.ctx().input(|i| i.time) + 5.0));
+                    false
+                }
+                Update::RefreshFeed(dir) => {
+                    if let Some(feed) = settings.library.album_feeds.get(&dir) {
+                        album_row.reveal_dir = Some(dir.clone());
+                        feeds.start(ui.ctx(), &settings.library, dir, feed.link.clone(), true);
+                    }
                     false
                 }
                 Update::Playlist(urls) => {
@@ -3822,18 +3927,21 @@ impl AesRustApp {
         let overlay_slide =
             ui.ctx()
                 .animate_bool_with_time(egui::Id::unique("settings-overlay"), *settings_open, 0.3);
-        let view_interactive = interactive
+        let player_interactive = interactive
+            && !remote::is_open(ui.ctx())
             && !showing_about
             && !importing_channel
             && self.mode_switch.is_none()
             && overlay_slide < 0.001
-            && !tag_editor.is_open()
             && !url_prompt.is_open()
             && !fs_exit.open
             && !del_prompt.open
             && !emu_close.open
             && !app_exit.open
             && !shader_upd.open;
+        transport.metadata_open = tag_editor.is_open();
+        let eq_open = nav.target() == View::Music && !settings.window.mini && transport.equalizer_open;
+        let view_interactive = player_interactive && !transport.metadata_open && !eq_open;
         // Only compact music can still put the scrollbar on the resize edge.
         let resize_exclude = if !settings.window.mini && nav.target() == View::Music
             && transport.album_list_open && transport.compact_mix() >= 0.999
@@ -3864,6 +3972,10 @@ impl AesRustApp {
         };
         let oxide_accent = if crimson { track_color } else { track_color.map(waveform_bar::readable_accent) };
         // Refresh before painting any view, even when playback stops outside Audio.
+        let oxide_accent = settings.emulation.remote_accent
+            .map(|[r, g, b]| Color32::from_rgb(r, g, b)).or(oxide_accent);
+        let [r, g, b, _] = oxide_accent.unwrap_or(remote::BLUE).to_array();
+        aes_companion::accent([r, g, b]);
         set_song_tint(ui.ctx(), if settings.window.mini && !crimson { None } else { oxide_accent });
         if let Some(color) = song_tint(ui.ctx()) {
             let visuals = ui.visuals_mut();
@@ -3894,7 +4006,7 @@ impl AesRustApp {
             emu,
             !showing_about && nav.target() == View::Emulation && !*settings_open,
             search,
-            !showing_about && nav.target() == View::Music && !*settings_open && !tag_editor.is_open() && !upd.open,
+            !showing_about && nav.target() == View::Music && !*settings_open && !tag_editor.is_open() && !eq_open && !upd.open,
             decomp,
             !showing_about && nav.target() == View::Recomp && !*settings_open && !upd.open,
             |ui| {
@@ -3970,6 +4082,7 @@ impl AesRustApp {
                 // EQ band gains mutate inside music_view — snapshot for
                 // the dirty check since fx_before is taken after it.
                 let eq_before = settings.equalizer.bands;
+                let mut audio_area = content;
                 ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
                     // The mini shell replaces the whole view stack —
                     // its outputs land in the same vars the shared
@@ -4146,12 +4259,6 @@ impl AesRustApp {
                                 url_prompt
                                     .open(url_prompt::Kind::Playlist, &ui.ctx().clone());
                             }
-                            Some(mini::MiniMenu::Channel) => {
-                                url_prompt.open(url_prompt::Kind::Channel, ui.ctx());
-                                url_prompt.after = mout.create_after.or_else(|| {
-                                    albums.last().map(|a| a.dir.to_string_lossy().into_owned())
-                                });
-                            }
                             Some(mini::MiniMenu::CreateAlbum) => {
                                 let after = mout.create_after.or_else(|| {
                                     albums.last().map(|a| a.dir.to_string_lossy().into_owned())
@@ -4219,6 +4326,7 @@ impl AesRustApp {
                             settings,
                             url_info_rx,
                             playlist_rx,
+                            feeds,
                         );
                         paint_notice(ui, content, notice, s);
                         return;
@@ -4401,11 +4509,12 @@ impl AesRustApp {
                                     album_row.show_titles =
                                         settings.effects.show_album_title_bar;
                                     carousel.progress_knob = settings.ui.progress_knob;
-                                    let (ra, sk, play, ed, pr, del, cl, ex) = music_view(
+                                    let (ra, sk, play, ed, pr, del, cl, ex, upper) = music_view(
                                         ui,
                                         content,
                                         a,
-                                        view_interactive,
+                                        player_interactive,
+                                        icons.music.id(),
                                         albums,
                                         album_row,
                                         carousel,
@@ -4435,6 +4544,7 @@ impl AesRustApp {
                                         row_armed,
                                         cards_armed,
                                     );
+                                    audio_area = upper;
                                     // A confirmed delete re-injects
                                     // its action *before* this view
                                     // ran — the view's idle
@@ -4482,7 +4592,7 @@ impl AesRustApp {
                                         emu,
                                         &mut settings.emulation,
                                         &settings.carousel,
-                                        radius,
+                                        icons.emulation.id(),
                                         s,
                                     );
                                 }
@@ -4490,6 +4600,7 @@ impl AesRustApp {
                                     // The shared list's pill-slider
                                     // knob flag — same wiring the
                                     // music cards get.
+                                    decomp.cards.gamepad_icon = Some(icons.recomp.id());
                                     decomp.cards.progress_knob = settings.ui.progress_knob;
                                     emulation::decomp::view(
                                         ui,
@@ -4594,9 +4705,9 @@ impl AesRustApp {
                 if view_interactive
                     && nav.target() == View::Emulation
                     && tun_gate
+                    && !emu.quick_open()
                     && !emu.editor.is_open()
-                    && !emu.patches.is_open()
-                    && !emu.cfg_ov.is_open()
+                    && !emu.game_editor_open()
                     && !emu.prof_prompt.is_open()
                     && !emu.render_open
                     && !emu.mapping.open
@@ -4610,12 +4721,12 @@ impl AesRustApp {
                 if view_interactive
                     && nav.target() == View::Emulation
                     && !emu.input_tun
+                    && (!emu.quick_open() || emu.viewport_dismissed)
                     && (emu.active.is_some() || !emu.sections.is_empty())
                     && !egui::Popup::is_any_open(ui.ctx())
                     && !emu.editor.is_open()
-                    && !emu.patches.is_open()
+                    && !emu.game_editor_open()
                     && !emu.cemu_packs.is_open()
-                    && !emu.cfg_ov.is_open()
                     && !emu.prof_prompt.is_open()
                     && !emu.render_open
                     && !emu.mapping.open
@@ -5153,26 +5264,9 @@ impl AesRustApp {
                             // like the other overlays — either view's.
                             emu.render_open = false;
                             decomp.render_open = false;
-                        } else if nav.target() == View::Emulation && emu.input_tun {
-                            // Esc is the tunnel's release key — it
-                            // returns control to the app without ever
-                            // reaching the emulator (which Esc would
-                            // otherwise close via the session branch
-                            // below).
-                            emu.input_tun = false;
-                        } else if nav.target() == View::Emulation
-                            && emu.session.is_some()
-                            && emu.game_fs
-                        {
-                            // Esc backs out of game-fullscreen first —
-                            // the session keeps running.
-                            emu.game_fs = false;
                         } else if nav.target() == View::Emulation && emu.session.is_some() {
-                            // Esc while a game runs asks to close the
-                            // emulator session — the Switch-style
-                            // confirm, same as Ctrl+Q and the power
-                            // button.
-                            emu_close.begin(ui.ctx());
+                            emu.input_tun = false;
+                            emu.quick_back();
                         } else if nav.target() == View::Recomp && decomp.input_tun {
                             // Esc is the tunnel's release key — it
                             // returns control to the app without ever
@@ -5335,7 +5429,7 @@ impl AesRustApp {
                             && !ui.ctx().text_edit_focused()
                             && nav.target() == View::Music
                         {
-                            transport.cover_layout = (transport.cover_layout + 1) % 4;
+                            transport.cover_layout = carousel::next_layout(transport.cover_layout);
                         }
                         *alt_down = false;
                         *alt_clean = false;
@@ -5365,6 +5459,7 @@ impl AesRustApp {
                         del_prompt.request(PendingDelete::Albums(dirs), ui.ctx());
                     }
                     album_row::Action::DeleteAlbum(dirs) => {
+                        for dir in &dirs { feeds.disconnect(dir); }
                         // Lacrima's DeleteFolder per album (context
                         // menu: one dir; Delete key: the selection).
                         apply_delete_albums(
@@ -5544,9 +5639,22 @@ impl AesRustApp {
                             ui.ctx().request_repaint();
                         }
                     }
-                    album_row::Action::Channel(after) => {
-                        url_prompt.open(url_prompt::Kind::Channel, ui.ctx());
-                        url_prompt.after = after;
+                    album_row::Action::Feed(key) => {
+                        let link = settings.library.album_feeds.get(&key).map_or("", |f| f.link.as_str());
+                        if let Some(album) = albums.iter().find(|a| a.dir.to_string_lossy() == key) {
+                            url_prompt.feed(ui.ctx(), key, link, &album.title);
+                        }
+                    }
+                    album_row::Action::RefreshFeed(key) => {
+                        if let Some(feed) = settings.library.album_feeds.get(&key) {
+                            feeds.start(ui.ctx(), &settings.library, key, feed.link.clone(), true);
+                        }
+                    }
+                    album_row::Action::DisconnectFeed(key) => {
+                        feeds.disconnect(&key);
+                        settings.library.album_feeds.remove(&key);
+                        settings::save(settings);
+                        *notice = Some(("Album Feed disconnected".into(), ui.ctx().input(|i| i.time) + 3.));
                     }
                     album_row::Action::Create(after) => {
                         let (dir, title) = create_virtual_album(albums, &mut settings.library, after.as_deref());
@@ -5725,6 +5833,7 @@ impl AesRustApp {
                 // "Edit Metadata" on a track item -> the tag editor
                 // modal (Lacrima's OpenMetadataCommand).
                 if let Some(path) = edit_path {
+                    transport.equalizer_open = false;
                     tag_editor.open(&ui.ctx().clone(), path);
                 }
                 // A finished save: refresh the item labels, drop the
@@ -5833,7 +5942,7 @@ impl AesRustApp {
                 // nowhere in mini mode).
                 if !settings.window.mini {
                     if tag_editor.is_open() {
-                        tag_editor.ui(ui, content, s);
+                        tag_editor.ui(ui, audio_area, s);
                     }
                     // Add Url / Add Playlist prompts — same overlay
                     // spot (Lacrima's popup layer above the content
@@ -5848,7 +5957,12 @@ impl AesRustApp {
                         settings,
                         url_info_rx,
                         playlist_rx,
+                        feeds,
                     );
+                }
+
+                if remote::overlay(ui.ctx(), s, &mut settings.emulation) {
+                    settings::save(settings);
                 }
 
                 // The Lacrima rain layer sits above everything inside the
@@ -6405,6 +6519,15 @@ impl AesRustApp {
                 self.url_prompt.dismiss();
             } else if self.tag_editor.is_open() {
                 self.tag_editor.close();
+            } else if self.nav.target() == View::Emulation && self.emu.game_editor_open() {
+                self.emu.dismiss_game_editor();
+            } else if self.nav.target() == View::Emulation && self.emu.editor.is_open() {
+                self.emu.editor.back();
+            } else if self.nav.target() == View::Emulation &&
+                (self.emu.quick_open() || self.emu.mapping.open || self.emu.render_open) {
+                self.emu.quick_back();
+            } else if self.nav.target() == View::Music && self.transport.equalizer_open {
+                self.transport.equalizer_open = false;
             } else {
                 self.nav.request(View::Main);
             }
@@ -6818,28 +6941,28 @@ fn lacrima_window_frame(
             } else {
                 logo.oxide(&painter, chrome_rect, scale, back_alpha, animate_title, title_colors);
             }
-            if project_page && !mini_active && chrome_rect.width() >= 910. * scale
+            if project_page && !mini_active && chrome_rect.width() >= 1030. * scale
                 && (decomp.session.is_none() || decomp.viewport_dismissed) {
-                decomp.search.header(ui, chrome_rect.right() - 393. * scale, chrome_rect.center().y, scale, "Search projects");
+                decomp.search.header(ui, chrome_rect.right() - 453. * scale, chrome_rect.center().y, scale, "Search projects");
                 if chrome_rect.width() >= 1290. * scale && !decomp.search.is_open() {
                     painter.text(chrome_rect.center(), Align2::CENTER_CENTER, "De/Recompilation",
                         FontId::proportional(27. * scale), Color32::WHITE);
                 }
             }
-            if music_page && !mini_active && chrome_rect.width() >= 910.0 * scale {
-                music_search.header(ui, chrome_rect.right() - 393. * scale, chrome_rect.center().y, scale, "Search tracks");
+            if music_page && !mini_active && chrome_rect.width() >= 1030.0 * scale {
+                music_search.header(ui, chrome_rect.right() - 453. * scale, chrome_rect.center().y, scale, "Search tracks");
             }
-            if emu_page && !mini_active && chrome_rect.width() >= 910.0 * scale {
+            if emu_page && !mini_active && chrome_rect.width() >= 1030.0 * scale {
                 if let Some(session) = emu.session.as_ref().filter(|_| !emu.viewport_dismissed) {
                     let (name, _, system) = emu.cards.display_for(session.game());
                     let system = if system.is_empty() { emu.cards.album_title() } else { system };
                     let label = if system.is_empty() { name } else { format!("{name}   /   {system}") };
                     let font = FontId::proportional(24.0 * scale);
-                    let text = ellipsize(&painter, &label, &font, chrome_rect.width() - 880.0 * scale);
+                    let text = ellipsize(&painter, &label, &font, chrome_rect.width() - 1000.0 * scale);
                     let r = painter.text(chrome_rect.center(), Align2::CENTER_CENTER, text, font, Color32::WHITE);
                     ui.interact(r, ui.scope_id().with("running-title"), Sense::hover()).on_hover_text(label);
                 } else {
-                    emu.search.header(ui, chrome_rect.right() - 393.0 * scale, chrome_rect.center().y, scale, "Search games");
+                    emu.search.header(ui, chrome_rect.right() - 453.0 * scale, chrome_rect.center().y, scale, "Search games");
                 }
             }
 
@@ -6929,6 +7052,9 @@ fn lacrima_window_frame(
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
                     if title_button(ui, TitleButton::Minimize, scale).clicked() {
+                        #[cfg(windows)]
+                        emulation::host::minimize(&ctx);
+                        #[cfg(not(windows))]
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                     }
                     // The mini shell hides the fullscreen button — a
@@ -6988,6 +7114,7 @@ fn lacrima_window_frame(
                         *gear_clicked = true;
                     }
                     gear.on_hover_text("Settings");
+                    if !mini_active { remote::button(ui, scale); }
                     // Shell switch — left of the gear, the same swap
                     // glyph the emulator view uses for capture ⇄
                     // list. Lit while the mini shell is up; toggles
@@ -7138,7 +7265,9 @@ fn main_menu(ui: &mut egui::Ui, icons: &icons::MenuIcons, hover: &mut [f32; 4],
         let hot = interactive && response.hovered();
         if hot { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
         if interactive && response.clicked() { clicked = Some(i); }
-        let target = if hot || (interactive && (response.has_focus() || response.is_pointer_button_down_on())) {
+        let remote_focus = aes_companion::streaming()
+            && ui.ctx().data(|d| d.get_temp::<usize>(egui::Id::unique("phone-dock"))) == Some(i);
+        let target = if hot || (interactive && (remote_focus || response.has_focus() || response.is_pointer_button_down_on())) {
             1.
         } else { 0. };
         hover[i] += (target-hover[i])*(1.-(-dt*17.).exp());
@@ -7187,7 +7316,7 @@ fn song_tint(ctx: &egui::Context) -> Option<Color32> {
 }
 
 // Keep the waveform accent attached to the displayed art, including during
-// staged track changes. The same hue vote powers the Coverflow backdrop.
+// staged track changes. The same hue vote powers the Carousel backdrop.
 struct PlayingCover {
     texture: egui::TextureHandle,
     accent: Color32,
@@ -7208,7 +7337,8 @@ fn music_view(
     ui: &mut egui::Ui,
     content: Rect,
     alpha: f32,
-    interactive: bool,
+    player_interactive: bool,
+    music_icon: egui::TextureId,
     albums: &mut Vec<library::Album>,
     row: &mut album_row::AlbumRow,
     carousel: &mut carousel::Carousel,
@@ -7243,8 +7373,12 @@ fn music_view(
     Option<Vec<std::path::PathBuf>>,
     bool,
     bool,
+    Rect,
 ) {
-    let (above_footer, footer) = split_footer(content, 76. * s * (1. - transport.compact_mix()));
+    let eq_t = transport.equalizer_reveal(ui.ctx()).clamp(0., 1.);
+    let interactive = player_interactive && !transport.metadata_open && !transport.equalizer_open && eq_t < 0.001;
+    let unit = emulation::toolbar::BrowserFooter::unit(content.width(), s);
+    let (above_footer, footer) = split_footer(content, emulation::toolbar::BrowserFooter::HEIGHT * unit * (1. - transport.compact_mix()));
     let row_rect = album_row_rect(above_footer, s);
     let list_t = ease_in_out_cubic(ui.ctx().animate_bool_with_time(
         ui.scope_id().with("albumlist-open"),
@@ -7253,11 +7387,7 @@ fn music_view(
     ));
     let shelf_top = footer.top() - (footer.top() - row_rect.top()) * list_t;
     let slide = row_rect.translate(Vec2::Y * (shelf_top - row_rect.top()));
-    let eq_t = transport.equalizer_reveal(ui.ctx());
-    let eq_scale = s.min(((shelf_top - content.top() - 350. * s) / equalizer::PANEL_H).max(0.35 * s));
-    let eq_top = shelf_top - equalizer::PANEL_H * eq_scale * eq_t;
-    // The compact strip's overflow drawer reveals between the band
-    // and the EQ drawer — with its own damped lift.
+    // Only the compact overflow strip occupies space below playback.
     let ovf_t = {
         let id = ui.scope_id().with("ovf-drawer");
         let mut t = ui.ctx().data_mut(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
@@ -7273,7 +7403,7 @@ fn music_view(
         }
         t
     };
-    let ovf_top = eq_top - transport::OVF_H * s * ovf_t;
+    let ovf_top = shelf_top - transport::OVF_H * s * ovf_t;
     // Compact mode: the cover area clears the now-playing top bar.
     let cct = transport.compact_mix();
     let upper_top = content.min.y + COMPACT_BAR_H * s * cct;
@@ -7285,10 +7415,6 @@ fn music_view(
     );
     let ovf_rect = Rect::from_min_max(
         Pos2::new(content.min.x, ovf_top),
-        Pos2::new(content.max.x, eq_top),
-    );
-    let eq_rect = Rect::from_min_max(
-        Pos2::new(content.min.x, eq_top),
         Pos2::new(content.max.x, shelf_top),
     );
     let wave_row = Rect::from_min_max(
@@ -7341,26 +7467,8 @@ fn music_view(
         s,
     );
 
-    let list_alpha = alpha * carousel.layout_weight(carousel::Mode::TextList);
-    if let Some(header) = carousel::audio_list_header(upper, s).filter(|_| list_alpha > 0.001) {
-        let painter = ui.painter();
-        let name = carousel.album_title();
-        let font = carousel::oxide::bold(painter, 31. * s);
-        let name = ellipsize(painter, &name, &font, header.width() * 0.51);
-        crate::emoji::rich_text(painter, header.left_center() + Vec2::X * 28. * s, &name, &font,
-            Color32::WHITE.gamma_multiply(list_alpha));
-        for (x, label) in [(0.57, "Artist"), (0.82, "Duration")] {
-            painter.text(header.left_center() + Vec2::X * (header.width() * x), Align2::LEFT_CENTER,
-                label, FontId::proportional(21. * s), song_tint(ui.ctx()).unwrap_or(carousel::oxide::ICE).gamma_multiply(list_alpha));
-        }
-    }
     let painter = ui.painter().clone();
     painter.rect_filled(band, 0.0, BAND_BG.gamma_multiply(alpha));
-    if eq_t > 0.001 {
-        // Same fill as the transport band so the drawer reads as one
-        // lifted unit; the separators mark both its edges.
-        painter.rect_filled(eq_rect, 0.0, BAND_BG.gamma_multiply(alpha));
-    }
     if ovf_t > 0.001 {
         painter.rect_filled(ovf_rect, 0.0, BAND_BG.gamma_multiply(alpha));
     }
@@ -7383,19 +7491,16 @@ fn music_view(
             painter.hline(content.min.x..=content.max.x, y, line);
         }
     }
-    if eq_t > 0.001 {
-        painter.hline(content.min.x..=content.max.x, eq_rect.min.y, line);
-    }
     if ovf_t > 0.001 {
         painter.hline(content.min.x..=content.max.x, ovf_rect.min.y, line);
     }
 
-    let mut step = transport.ui(ui, band, player, alpha, interactive, accent, s);
+    let mut step = transport.ui(ui, band, player, alpha, player_interactive, accent, s);
     // Fallback only: SMTC normally owns the media keys (global, works
     // unfocused/minimized — see `taskbar`); polling as well would fire
     // every press twice. Without SMTC, keys work while focused.
     let mut edit = None;
-    if std::mem::take(&mut transport.edit_track) && interactive {
+    if std::mem::take(&mut transport.edit_track) && player_interactive {
         edit = playing_track.map(std::path::Path::to_path_buf).or_else(|| carousel.focused_path(&search.text));
     }
     if !taskbar::smtc_active() && ui.ctx().input(|i| i.viewport().focused.unwrap_or(false)) {
@@ -7431,31 +7536,7 @@ fn music_view(
     {
         transport.repeat.cycle();
     }
-    // The EQ drawer under the (lifted) transport band — input unlocks
-    // once the reveal finishes, like the album strip's gating.
-    if eq_t > 0.001 {
-        if equalizer::panel(
-            ui,
-            eq_rect,
-            &mut eq.bands,
-            alpha,
-            interactive && eq_t > 0.95,
-            eq_scale,
-            song_tint(ui.ctx()),
-        ) {
-            if let Some(p) = player {
-                for (i, &db) in eq.bands.iter().enumerate() {
-                    p.set_band_gain(i, db);
-                }
-            }
-        }
-    }
-    // The compact strip's overflow drawer — the kebab toggles it;
-    // input unlocks once the reveal settles, like the EQ panel. The
-    // strip keeps a FIXED height and slides vertically through the
-    // `ovf_rect` window (settings-overlay idiom, rotated 90°): pinned
-    // at the gap's top edge, it sinks behind the EQ boundary as the
-    // gap closes instead of squashing its icons.
+    // Compact overflow stays anchored to the bottom of the transport.
     if ovf_t > 0.001 {
         let strip = Rect::from_min_max(
             ovf_rect.min,
@@ -7467,7 +7548,7 @@ fn music_view(
             ovf_rect,
             player,
             alpha,
-            interactive && ovf_t > 0.95,
+            player_interactive && !transport.metadata_open && ovf_t > 0.95,
             s,
             &mut album_search.text,
             &mut carousel.shelves,
@@ -7484,30 +7565,10 @@ fn music_view(
             "Search tracks", true, false, alpha, interactive, s);
     }
     let full = alpha * (1. - cct);
-    let cy = footer.center().y;
-    let x = content.left();
-    let (toggle, heading) = transport::shelf_heading(x, cy, s);
     if full > 0.001 {
-        painter.rect_filled(footer, CornerRadius { sw: radius, se: radius, ..Default::default() },
-            BAND_BG.gamma_multiply(full));
-        painter.hline(footer.x_range(), footer.top(), line);
-        transport::icon_album_list(&painter, transport::toolbar_glyph(toggle, s), transport.album_list_open, full);
-        painter.text(heading, Align2::LEFT_CENTER, "Albums",
-            carousel::oxide::bold(&painter, 34. * s), Color32::WHITE.gamma_multiply(full));
-        let active = interactive && cct < 0.5;
-        if active && ui.interact(toggle, ui.scope_id().with("album-toggle"), egui::Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            transport.album_list_open = !transport.album_list_open;
-        }
-        let centers = [311., 247.].map(|offset| Pos2::new(content.right() - offset * s, cy));
-        carousel.shelves.buttons(ui, centers, full, active, s);
-        if let Some(mode) = emulation::toolbar::layout(ui, content.right() - 55. * s, cy, true,
-            transport.cover_layout, full, active, s) {
-            transport.cover_layout = mode;
-        }
+        audio_ui::footer(ui, footer, music_icon, transport, carousel, album_search,
+            full, interactive && cct < 0.5, unit, radius);
     }
-    album_search.ui_band(ui, Pos2::new(x + 284. * s, cy), content.right() - 360. * s,
-        "Filter Albums", !transport.compact(), false, full, interactive && cct < 0.5, s * 0.72);
     let bar_rect = wave_row.shrink2(Vec2::new(16., (WAVEFORM_ROW_H - WAVEFORM_BAR_H) * 0.5) * s);
     let meta_t = ui.ctx().animate_bool_with_time(ui.scope_id().with("trackinfo"), playing_track.is_some(), 0.6);
     if let Some(tp) = playing_track.filter(|_| full > 0.001) {
@@ -7583,7 +7644,7 @@ fn music_view(
             );
         }
     }
-    // The analyzer belongs to the coverflow layer, including during a crossfade.
+    // The analyzer belongs to the carousel layer, including during a crossfade.
     let spec_alpha = alpha * carousel.layout_weight(carousel::Mode::Carousel);
     let spec_h = (spec_cfg.height * s).min(upper.height() * 0.33);
     if spec_cfg.show && spec_alpha > 0.001 && spec_h > 0. {
@@ -7611,9 +7672,20 @@ fn music_view(
         duration,
         waveform_loading,
         alpha,
-        interactive,
+        player_interactive,
         s,
     );
+    if !transport.metadata_open && (transport.equalizer_open || eq_t > 0.001) {
+        if player_interactive && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            transport.equalizer_open = false;
+        }
+        if eq_t > 0.001 && equalizer::overlay(ui, upper, &mut eq.bands, &mut transport.equalizer_open,
+            alpha * eq_t, player_interactive && eq_t > 0.8, s) {
+            if let Some(p) = player {
+                for (i, &db) in eq.bands.iter().enumerate() { p.set_band_gain(i, db); }
+            }
+        }
+    }
     // Playhead ticks need frames even with no input events.
     if matches!(player.map(|p| p.state()), Some(audio::PlayerState::Playing)) {
         ui.ctx().request_repaint();
@@ -7730,7 +7802,7 @@ fn music_view(
         }
         transport::Step::None => {}
     }
-    (action, seek, play, edit, prompt, delete, clear, export)
+    (action, seek, play, edit, prompt, delete, clear, export, upper)
 }
 
 /// Drop an online item's on-disk caches — stream ranges, resolved
@@ -7851,6 +7923,7 @@ fn apply_delete_albums(
                     evict_url_caches(&u);
                 }
             }
+            lib.album_feeds.remove(&dir);
             lib.added_items.remove(&dir);
             lib.album_order.retain(|d| d != &dir);
             lib.cached_albums.retain(|d| d != &dir);
@@ -8223,7 +8296,8 @@ fn settings_glass(ui: &egui::Ui, rect: Rect, s: f32, t: f32) {
     let p = ui.painter();
     let r = 18. * s;
     p.rect_filled(rect.translate(Vec2::Y * 5. * s), r, Color32::from_black_alpha((38. * t) as u8));
-    p.rect_filled(rect, r, Color32::from_rgba_unmultiplied(7, 14, 23, (179. * t) as u8));
+    p.rect_filled(rect, r, home_dock::PANEL.gamma_multiply(t));
+    carousel::oxide::sheen(p, rect, r, Color32::from_white_alpha(12).gamma_multiply(t), Color32::TRANSPARENT);
     p.rect_stroke(rect, r, Stroke::new(s.max(1.), accent.gamma_multiply(0.20 * t)), StrokeKind::Inside);
 }
 
@@ -9923,8 +9997,8 @@ fn ice_dialog(p: &egui::Painter, dlg: Rect, s: f32, vis: f32) {
     use crate::carousel::oxide::sheen;
     let accent = carousel::oxide::highlight(p.ctx());
     sheen(p, dlg, 14. * s,
-        Color32::from_rgb(28, 43, 58).gamma_multiply(0.96 * vis),
-        Color32::from_rgb(8, 15, 23).gamma_multiply(0.98 * vis));
+        Color32::from_rgb(33, 34, 39).gamma_multiply(0.96 * vis),
+        home_dock::CHARCOAL.gamma_multiply(0.98 * vis));
     p.rect_stroke(dlg, 14. * s, Stroke::new(1., accent.gamma_multiply(0.42 * vis)), StrokeKind::Inside);
 }
 
@@ -10271,7 +10345,7 @@ fn flat_button(
         .width();
     let rect = Rect::from_min_size(origin, Vec2::new(tw + 30.0 * s, 30.0 * s));
     // The origin is part of the id: cards repeat labels ("Set default" on
-    // the built-in row and the RetroArch row), and a shared id let only the
+    // the built-in and external rows), and a shared id let only the
     // last button register its rect -- clicks landed on the wrong one.
     let at = (origin.x.round() as i32, origin.y.round() as i32);
     let resp = ui.interact(rect, ui.scope_id().with(("tool-btn", label, at)), Sense::click());
@@ -10882,7 +10956,7 @@ mod tests {
     }
 
     #[test]
-    fn music_views_keep_spectrum_in_coverflow_and_respect_palette() {
+    fn music_views_keep_spectrum_in_carousel_and_respect_palette() {
         let ctx = egui::Context::default();
         let mut carousel = carousel::Carousel::new();
         let tracks: Vec<_> = (0..35).map(|i| std::path::PathBuf::from(format!("track{i}.mp3"))).collect();
@@ -10903,7 +10977,7 @@ mod tests {
             let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1200.));
             let mut frame = || {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
-                    music_view(ui, area, 1., true, &mut vec![], &mut row, &mut carousel, None,
+                    music_view(ui, area, 1., true, egui::TextureId::default(), &mut vec![], &mut row, &mut carousel, None,
                         Some(&tracks[0]), None, None, false, &[0.4; 64], false, &mut bar, &mut controls,
                         &spectrum, &cfg, &settings::Carousel::default(), &mut eq,
                         Some(&[Color32::RED]), Color32::WHITE, &mut Default::default(),
@@ -10914,7 +10988,7 @@ mod tests {
             };
             let (mut out, mut weight) = frame();
             if layout == 3 {
-                assert_eq!(weight, 1., "outgoing coverflow starts fully visible");
+                assert_eq!(weight, 1., "outgoing carousel starts fully visible");
                 (out, weight) = frame();
                 assert!(weight > 0. && weight < 1.);
                 let fading = Color32::RED.gamma_multiply(0.17 * weight);

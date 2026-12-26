@@ -7,7 +7,7 @@ const SUB: Color32 = Color32::from_rgb(166, 185, 202);
 fn card(ui: &mut egui::Ui, k: f32, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     let accent = ui.visuals().selection.stroke.color;
     egui::Frame::new()
-        .fill(Color32::from_rgba_premultiplied(17, 23, 29, 211))
+        .fill(crate::home_dock::PANEL)
         .stroke(Stroke::new(1., accent.gamma_multiply(0.24)))
         .corner_radius(17. * k)
         .inner_margin(16. * k)

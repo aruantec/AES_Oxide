@@ -208,9 +208,21 @@ impl Default for Player {
 
 /// Media library roots: folders scanned for album folders (a directory
 /// that directly contains audio files becomes an album tile).
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct AlbumFeed {
+    pub link: String,
+    /// Stable source identity. Bare UC… for a channel, playlist:<id> for a list.
+    pub channel: String,
+    pub ids: Vec<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub published: std::collections::BTreeMap<String, i64>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Library {
+    pub album_feeds: std::collections::BTreeMap<String, AlbumFeed>,
     pub music_roots: Vec<PathBuf>,
     /// Album dir paths in the user's drag order; applied on top of the
     /// scan order, with unknown (new) albums appended at the end.
@@ -478,6 +490,12 @@ pub enum GcnIpl {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Emulation {
+    pub phone_audio_only: bool,
+    pub pc_audio_only: bool,
+    pub phone_volume: f32,
+    pub remote_game_volume: f32,
+    pub remote_to_tray: bool,
+    pub remote_accent: Option<[u8; 3]>,
     /// EmulationUseFirstItemCover — album tiles show the first ROM
     /// item's cover instead of the section art.
     pub use_first_item_cover: bool,
@@ -488,11 +506,11 @@ pub struct Emulation {
     /// letterbox bars with the game's back cover art.
     pub back_cover_letterbox_fill: bool,
     /// The emulation band's cover-layout mode: 0 = Carousel,
-    /// 1 = VerticalGrid, 2 = HorizontalGrid. Independent of the
+    /// 1 = VerticalGrid, 2 = HorizontalGrid (default), 3 = TextList. Independent of the
     /// music band's Carousel.LayoutMode (Lacrima shares one global
     /// CoverLayoutMode; the views cycle their own here).
     pub cover_layout_mode: u8,
-    /// The Re/Decomp view's cover-layout mode — same 0/1/2 mapping,
+    /// The Re/Decomp view's cover-layout mode — same layout mapping,
     /// independent of `cover_layout_mode`; defaults to the
     /// horizontal card rows.
     pub decomp_layout_mode: u8,
@@ -512,25 +530,9 @@ pub struct Emulation {
     /// `EmulationSectionConfiguration.DefaultHandlerId`) — which
     /// configured handler launches games for that console.
     pub default_handlers: std::collections::BTreeMap<String, String>,
-    /// The 3DS screen layout for every game, built-in core and RetroArch
-    /// alike (low bits = `retro_layout::Layout` index, bit 7 = screens
-    /// swapped). Once picked it stays — it used to be per game and
-    /// looked reset whenever another game started.
+    /// Shared 3DS layout index, with bit 7 set for swapped screens.
     pub three_ds_layout: u8,
     pub three_ds_overlay: ThreeDsOverlay,
-    /// Selected 3DS Libretro core id — handed to RetroArch via `-L`.
-    /// Empty means the first installed core by display name is the
-    /// default.
-    pub selected_3ds_core: String,
-    /// Same for the N64 section — `Emulators/N64/Libretro` cores.
-    pub selected_n64_core: String,
-    /// Same for the NES section — `Emulators/NES/Libretro` cores.
-    pub selected_nes_core: String,
-    /// Same for the Genesis section — `Emulators/GENESIS/Libretro`.
-    pub selected_genesis_core: String,
-    /// Same for the Sega 32X section — `Emulators/32X/Libretro`.
-    pub selected_32x_core: String,
-    pub selected_sega_cd_core: String,
     /// The built-in 32X core boots with Sega's boot ROMs from
     /// `Emulators/32X/AruanGEN/bios` instead of its own start-up. Off by
     /// default — no BIOS is needed; missing files fall back at launch.
@@ -580,18 +582,6 @@ pub struct Emulation {
     /// Zero follows the system language. Values 1 through 7 select a PS2 language.
     #[serde(default)]
     pub ps2_language: u8,
-    /// Same for the SNES section — `Emulators/SNES/Libretro`.
-    pub selected_snes_core: String,
-    /// Same for the GBA section — `Emulators/GBA/Libretro`.
-    pub selected_gba_core: String,
-    /// Same for the PSP section — `Emulators/PSP/Libretro`.
-    pub selected_psp_core: String,
-    /// Same for the Saturn section — `Emulators/SATURN/Libretro`.
-    pub selected_saturn_core: String,
-    /// Same for the CPS1-3 section (key `FBN`) — `Emulators/FBN/Libretro`.
-    pub selected_fbn_core: String,
-    /// Same for the Arcade section — `Emulators/ARCADE/Libretro`.
-    pub selected_arcade_core: String,
     /// Physical pad assignments follow the console section, like rendering options.
     pub gamepads: std::collections::BTreeMap<String, PadProfiles>,
     /// Per-section capture/render options (Lacrima's RenderOptions
@@ -612,6 +602,15 @@ pub struct Emulation {
     /// play exe and an optional setup launcher, paths relative to
     /// the install dir so they survive a moved tree.
     pub decomp_bins: std::collections::BTreeMap<String, DecompBins>,
+    pub decomp_locations: DecompLocations,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct DecompLocations {
+    pub default_root: Option<PathBuf>,
+    /// Project slug -> parent folder at installation time.
+    pub installed_roots: std::collections::BTreeMap<String, PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -959,10 +958,16 @@ impl Default for RenderOpts {
 impl Default for Emulation {
     fn default() -> Self {
         Self {
+            phone_audio_only: false,
+            pc_audio_only: false,
+            phone_volume: 1.,
+            remote_game_volume: 1.,
+            remote_to_tray: false,
+            remote_accent: None,
             use_first_item_cover: true,
             gameplay_autoplay: false,
             back_cover_letterbox_fill: false,
-            cover_layout_mode: 0,
+            cover_layout_mode: 2,
             decomp_layout_mode: 2,
             // Lacrima: MyVideos/AES_Lacrima, else DataRoot/Recordings.
             recording_dir: dirs::video_dir()
@@ -978,12 +983,6 @@ impl Default for Emulation {
             default_handlers: Default::default(),
             three_ds_layout: 0,
             three_ds_overlay: ThreeDsOverlay::default(),
-            selected_3ds_core: String::new(),
-            selected_n64_core: String::new(),
-            selected_nes_core: String::new(),
-            selected_genesis_core: String::new(),
-            selected_32x_core: String::new(),
-            selected_sega_cd_core: String::new(),
             sega32x_real_bios: false,
             dc_real_bios: false,
             saturn_real_bios: false,
@@ -999,12 +998,6 @@ impl Default for Emulation {
             wiiu_gamepad_mode: false,
             dc_language: 0,
             ps2_language: 0,
-            selected_snes_core: String::new(),
-            selected_gba_core: String::new(),
-            selected_psp_core: String::new(),
-            selected_saturn_core: String::new(),
-            selected_fbn_core: String::new(),
-            selected_arcade_core: String::new(),
             gamepads: Default::default(),
             render: Default::default(),
             stats: None,
@@ -1012,6 +1005,7 @@ impl Default for Emulation {
             decomp_recent: vec![],
             decomp_latest_seen: String::new(),
             decomp_bins: Default::default(),
+            decomp_locations: Default::default(),
         }
     }
 }
@@ -1181,14 +1175,9 @@ pub fn load() -> Settings {
         }
     };
     unset_shadertoy_to_default(&mut settings.effects);
-    // The shared RetroArch frontend moved Emulators/3DS/RetroArch →
-    // Emulators/RetroArch — repoint a saved path still aimed at the
-    // migrated tree so the settings card shows the live install.
-    if let Some(cfg) = settings.emulation.emulators.get_mut("retroarch") {
-        if let Some(moved) = crate::emulation::emu_dl::retroarch_migrate_configured_path(cfg) {
-            *cfg = moved;
-        }
-    }
+    // Drop retired handler overrides so old libraries use their built-in defaults.
+    settings.emulation.emulators.remove("retroarch");
+    settings.emulation.default_handlers.retain(|_, h| !h.eq_ignore_ascii_case("retroarch"));
     settings
 }
 
@@ -1526,5 +1515,15 @@ mod tests {
         std::fs::create_dir_all(base.join("AES_Rustified")).unwrap();
         assert!(!legacy_pending_at(&base));
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+impl Emulation {
+    pub fn output_route(&self) -> u8 {
+        if self.phone_audio_only { 0 } else if self.pc_audio_only { 2 } else { 1 }
+    }
+    pub fn set_output_route(&mut self, route: u8) {
+        self.phone_audio_only = route == 0;
+        self.pc_audio_only = route == 2;
     }
 }

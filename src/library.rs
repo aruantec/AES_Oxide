@@ -575,7 +575,7 @@ pub fn spawn_url_info(
 /// mirrors how FolderMediaItem displays untagged files. URL items
 /// have no local tags: cheap online scrape instead (Lacrima's
 /// MetadataScrapper → GetOnlineMetadataAsync).
-fn read_track_info(path: &Path, album_title: &str) -> TrackInfo {
+pub(crate) fn read_track_info(path: &Path, album_title: &str) -> TrackInfo {
     use lofty::file::{AudioFile, TaggedFileExt};
     use lofty::tag::Accessor;
     if is_url(path) {

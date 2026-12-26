@@ -6,8 +6,7 @@
 //! Drive pad here.
 //!
 //! A file the core can't run (no Mega Drive image, a 32X or SG-1000
-//! game, a .7z archive) is "not ours": with no pinned GENESIS default
-//! the launch falls back to RetroArch.
+//! game, a .7z archive) is rejected by the loader.
 //!
 //! The same session runs the 32X section's games on AruanGEN's 32X
 //! (`Machine::Mars`, `Session::start_32x`): the Mega Drive with the 32X
@@ -35,7 +34,7 @@ pub const REGION_JAPAN: u8 = 2;
 pub const REGION_EUROPE: u8 = 3;
 
 /// Extensions the core never runs: 32X and SG-1000 games need other
-/// hardware, and .7z archives are not read. RetroArch takes them.
+/// hardware, and .7z archives are not read.
 const NOT_OURS: &[&str] = &["32x", "sg", "7z"];
 
 /// Load and validate a game without starting anything — the launch
@@ -69,8 +68,7 @@ pub fn load(game: &Path) -> Result<MegaDrive, String> {
 const NOT_32X: &[&str] = &["sg", "7z"];
 
 /// Load a 32X game (`.32x` / `.bin`, plain or zipped). Anything without
-/// a 32X header is refused — an unpinned 32X launch of it goes to
-/// RetroArch. `bios` None = the core's built-in start-up.
+/// a 32X header is refused. No BIOS selects the built-in start-up.
 pub fn load_32x(game: &Path, bios: Option<Bios32x>) -> Result<Mars, String> {
     let ext = game
         .extension()
@@ -892,8 +890,6 @@ mod tests {
         assert_eq!(region_for(REGION_EUROPE, Region::Usa), Region::Europe);
     }
 
-    /// Files the core can't run are refused by the loader — that
-    /// refusal is what routes an unpinned GENESIS launch to RetroArch.
     /// 32X / SG-1000 games and .7z archives are refused by name.
     #[test]
     fn load_refuses_what_it_cant_run() {
@@ -1051,8 +1047,7 @@ mod tests {
     }
 
     /// The 32X loader takes 32X images (either header shape, any name
-    /// but SG / 7z) and refuses plain Mega Drive images — that refusal is
-    /// what sends an unpinned 32X launch of one to RetroArch.
+    /// but SG / 7z) and refuses plain Mega Drive images.
     #[test]
     fn load_32x_takes_32x_images_only() {
         let dir = std::env::temp_dir().join(format!("aes_32x_load_test_{}", std::process::id()));

@@ -287,8 +287,8 @@ fn transpose(r: Rect) -> Rect {
     Rect::from_min_max(flip(r.min), flip(r.max))
 }
 
-pub(super) fn vertical(mode: Mode) -> bool {
-    matches!(mode, Mode::VerticalGrid | Mode::TextList)
+pub(super) fn vertical(_mode: Mode) -> bool {
+    false
 }
 
 pub(crate) fn audio_rail_area(area: Rect) -> Rect {
@@ -311,7 +311,7 @@ pub(super) fn rail(rect: Rect, s: f32, mode: Mode, n: usize) -> Rect {
     }
     Rect::from_center_size(
         Pos2::new(rect.center().x, rect.bottom() - 48. * s),
-        Vec2::new((1250. * s).min(rect.width() * 0.72).min(span), 48. * s),
+        Vec2::new((800. * s).min(rect.width() * 0.65).min(span), 48. * s),
     )
 }
 
@@ -363,40 +363,28 @@ pub(crate) fn selected_row(p: &egui::Painter, row: Rect, s: f32, alpha: f32) {
 fn draw_ticks(p: &egui::Painter, track: Rect, upright: bool, scale: IndexScale,
     current: usize, pivot: Option<f32>, s: f32, alpha: f32, accent: Option<Color32>) {
     let ticks = scale.ticks;
-    let grouped = scale.items > ticks;
+    
     let selected_at = scale.position(current);
-    let base = track.center().y + 7. * s;
+    let step = track.width() / (ticks - 1) as f32;
+    let width = (step * 0.61).min(60. * s);
     for j in 0..ticks {
         let selected = j == selected_at.round() as usize;
-        let at = if selected { selected_at } else { j as f32 };
+        let at = j as f32;
         let d = pivot.map_or(99., |v| (v - at).abs());
-        let minor = grouped && j % 5 != 0 && j + 1 != ticks;
-        let wave = (-d * d * 0.245).exp();
-        let height = if selected { 21. } else if minor { 9. } else { 14. };
-        let h = (height + 27. * wave) * s;
-        let col = if selected && (accent.is_some() || d > 0.45) {
-            accent.unwrap_or(Color32::from_rgb(73, 228, 255))
+        let wave = (-d * d * 0.65).exp();
+        let col = if selected {
+            accent.unwrap_or(Color32::WHITE)
         } else {
-            let shade = if minor { 105. } else { 140. };
-            Color32::from_gray(egui::lerp(shade..=255., wave) as u8)
+            Color32::from_gray(egui::lerp(116.0..=220., wave) as u8)
         };
-        let center = Pos2::new(
-            track.left() + track.width() * at / (ticks - 1) as f32,
-            base - h / 2.,
-        );
-        let width = ((if selected { 5. } else { 2.8 } + 4. * wave) * s).max(1.2);
-        let mark = Rect::from_center_size(center, Vec2::new(width, h));
+        let center = Pos2::new(track.left() + step * at, track.center().y);
+        let mark = Rect::from_center_size(center, Vec2::new(width, ((7. + wave * 2.) * s).max(2.)));
         let mark = if upright { transpose(mark) } else { mark };
         if wave > 0.03 || selected {
-            for (e, v) in [(5., 0.055), (2., 0.13)] {
-                p.rect_filled(
-                    mark.expand(e * s),
-                    4. * s,
-                    col.gamma_multiply(alpha * v * if selected { 1. } else { wave }),
-                );
-            }
+            let glow = mark.expand2(Vec2::new(7., 8.) * s);
+            crate::home_dock::selection(p, glow, col, alpha * if selected { 0.86 } else { wave * 0.45 });
         }
-        p.rect_filled(mark, 2. * s, col.gamma_multiply(alpha));
+        p.rect_filled(mark, 5. * s, col.gamma_multiply(alpha));
     }
 }
 
@@ -407,7 +395,8 @@ pub(super) fn fading_index(ui: &egui::Ui, area: Rect, mode: Mode, n: usize, cur:
     if n < 2 || area.width() < 140. * s || !area.contains_rect(hit) { return; }
     let upright = vertical(mode);
     let track = if upright { transpose(hit) } else { hit };
-    let scale = IndexScale::new(n, track.width(), s);
+    let mut scale = IndexScale::new(n, track.width(), s);
+    scale.ticks = scale.ticks.min(9);
     draw_ticks(&ui.painter().with_clip_rect(area), track, upright, scale, cur, None, s, alpha, accent);
 }
 
@@ -472,11 +461,16 @@ impl Carousel {
         let focus = state.anchor.map(|i| i.min(n - 1));
         let cur = if self.mode == Mode::Carousel {
             self.current.round().clamp(0., (n - 1) as f32) as usize
+        } else if let Some((geo, _)) = &self.nav_geo && geo.max_scroll > 0. {
+            // Card scrolling does not select a new item. Follow the painted
+            // viewport on either axis, including drags and inertial motion.
+            ((self.grid_current / geo.max_scroll).clamp(0., 1.) * (n - 1) as f32).round() as usize
         } else {
             visible.iter().position(|&i| i == self.sel).unwrap_or(0)
         };
         // Group dense collections visually, but scrub the full item range.
-        let scale = IndexScale::new(n, track.width(), s);
+        let mut scale = IndexScale::new(n, track.width(), s);
+        scale.ticks = scale.ticks.min(9);
         // Follow every input frame. Only the row index is discrete.
         let pivot = focus.map(|_| state.fraction * (scale.ticks - 1) as f32);
         let accent = crate::song_tint(&ctx);
@@ -704,7 +698,8 @@ mod tests {
                 assert_eq!(index(short.left() + i as f32 * 38., short, 10), i);
             }
             assert_eq!(axis(2).width(), 38.);
-            assert_eq!(axis(1000).width(), if vertical(mode) { 864. } else { 1250. });
+            assert!(!vertical(mode));
+            assert_eq!(axis(1000).width(), 800.);
         }
     }
 
@@ -734,7 +729,7 @@ mod tests {
                 ..Default::default()
             }, |ui| c.index_ui(ui, area, &[0, 1], 1., true, 1.));
             out.textures_delta.clear();
-            let tick = accent.unwrap_or(Color32::from_rgb(73, 228, 255));
+            let tick = accent.unwrap_or(Color32::WHITE);
             assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == tick)));
             if c.legend.panel.is_some() {
                 let edge = accent.unwrap_or(ICE).gamma_multiply(0.65);
@@ -963,7 +958,7 @@ mod tests {
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 700.));
         let cfg = settings::Carousel::default();
         for grid in [
-            GridGeo::vertical(area, 43, &cfg, 1.),
+            GridGeo::vertical(area, 43, &cfg, 1., true),
             GridGeo::horizontal(area, 43, &cfg, 1., 2, true),
         ] {
             let at = |i| {

@@ -173,116 +173,6 @@ pub fn eden_dir() -> Option<PathBuf> {
     crate::settings::data_root().map(|d| d.join("Emulators").join("SWITCH").join("Eden"))
 }
 
-/// `<data>/Emulators/RetroArch` — the shared RetroArch frontend
-/// install (RetroArchEmulatorUpdateService installs to
-/// `Emulators/Retroarch` — a common dir, not a console section).
-/// Every RetroArch-backed section resolves this same frontend; only
-/// the Libretro core sets are section-specific —
-/// `Emulators/<SECTION>/Libretro`. The frontend used to live under
-/// `Emulators/3DS/` — existing installs are migrated in place.
-pub fn retroarch_dir() -> Option<PathBuf> {
-    let dir = crate::settings::data_root()?.join("Emulators").join("RetroArch");
-    if !dir.exists() {
-        let legacy = dir.parent()?.join("3DS").join("RetroArch");
-        if legacy.is_dir() {
-            let _ = std::fs::rename(&legacy, &dir);
-        }
-    }
-    Some(dir)
-}
-
-/// Case-insensitive `strip_prefix` — Windows paths compare
-/// case-insensitively on disk, so a configured path that differs in
-/// casing from `data_root()` still counts as inside the legacy tree.
-fn strip_prefix_ci(p: &Path, base: &Path) -> Option<PathBuf> {
-    let mut pc = p.components();
-    for bc in base.components() {
-        let ok = pc
-            .next()
-            .is_some_and(|c| {
-                c.as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&bc.as_os_str().to_string_lossy())
-            });
-        if !ok {
-            return None;
-        }
-    }
-    Some(pc.as_path().to_path_buf())
-}
-
-/// Configured-path half of the 3DS→common move: a saved `retroarch`
-/// emulator path under the legacy `Emulators/3DS/RetroArch` tree is
-/// repointed at the moved install. Without this the settings card
-/// keeps showing (and resolution keeps trying first) a path into a
-/// directory the folder migration emptied.
-/// Returns the remapped path, or None when `configured` doesn't live
-/// under the legacy dir.
-pub fn retroarch_migrate_configured_path(configured: &str) -> Option<String> {
-    let root = crate::settings::data_root()?;
-    let legacy = root.join("Emulators").join("3DS").join("RetroArch");
-    let rest = strip_prefix_ci(Path::new(configured.trim()), &legacy)?;
-    Some(
-        root.join("Emulators")
-            .join("RetroArch")
-            .join(rest)
-            .to_string_lossy()
-            .into_owned(),
-    )
-}
-
-/// Find `retroarch.exe` / `retroarch` under the managed install.
-/// Lacrima's ResolveLauncherPath walks the emulator dir for the
-/// launcher binary; macOS app bundles resolve their inner binary.
-/// The top level is checked first — the full walk runs ~10k files
-/// on a RetroArch install and callers poll it every frame.
-pub fn retroarch_exe() -> Option<PathBuf> {
-    let dir = retroarch_dir()?;
-    for want in ["retroarch.exe", "retroarch"] {
-        let p = dir.join(want);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let mut all = Vec::new();
-    walk(&dir, &mut all);
-    for want in ["retroarch.exe", "RetroArch.exe", "retroarch", "RetroArch"] {
-        if let Some(p) = all.iter().find(|p| {
-            p.file_name()
-                .and_then(|f| f.to_str())
-                .is_some_and(|f| f.eq_ignore_ascii_case(want))
-        }) {
-            return Some(p.clone());
-        }
-    }
-    // Loose match like resolve_exe's fallback — exe-shaped names
-    // only (retroarch_version.txt would otherwise win and spawn fails
-    // with ENOEXEC), newest first.
-    let exe = all
-        .into_iter()
-        .filter(|p| {
-            p.is_file()
-                && p.file_name().and_then(|f| f.to_str()).is_some_and(|f| {
-                    let low = f.to_lowercase();
-                    low.contains("retroarch")
-                        && (low.ends_with(".exe")
-                            || (cfg!(unix)
-                                && (low.ends_with(".appimage") || !low.contains('.'))))
-                        && arch_ok(&low)
-                })
-        })
-        .max_by_key(|p| {
-            p.metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-        })?;
-    // A user-placed binary may have lost its exec bit (downloads and
-    // zip extraction don't preserve it) — resolution must yield a
-    // runnable file.
-    mark_exec(&exe);
-    Some(exe)
-}
-
 /// Find the installed `Cemu.exe` under the managed dir.
 pub fn cemu_exe() -> Option<PathBuf> {
     resolve_exe(&cemu_dir()?, &CEMU_SPEC).ok()
@@ -842,134 +732,6 @@ pub fn download_eden() -> Shared {
     download_emu(&EDEN_SPEC)
 }
 
-/// Kick off the managed RetroArch install — the buildbot **stable**
-/// `RetroArch.7z` per platform. The nightly MinGW build is not used:
-/// its frontend segfaults under the citra-family cores on Windows.
-/// (macOS only ships a .dmg — no managed download there.)
-pub fn download_retroarch() -> Shared {
-    let dl: Shared = Arc::new(Mutex::new(DlProgress {
-        stage: "Starting RetroArch download…".into(),
-        ..Default::default()
-    }));
-    let shared = dl.clone();
-    std::thread::spawn(move || {
-        let res = work_retroarch(&shared);
-        let mut p = shared.lock().unwrap_or_else(|e| e.into_inner());
-        p.done = Some(res);
-    });
-    dl
-}
-
-const RETROARCH_STABLE_FALLBACK: &str = "1.22.2";
-
-/// Newest `X.Y.Z` dir in the buildbot stable listing — parse the
-/// h5ai index like Lacrima's nightly scraper, pick the max version
-/// tuple. Returns the pinned fallback when the listing is
-/// unreachable or holds no version dirs.
-fn retroarch_stable_version() -> String {
-    let Ok(html) = get_text("https://buildbot.libretro.com/stable/") else {
-        return RETROARCH_STABLE_FALLBACK.to_string();
-    };
-    best_stable_version(&html).unwrap_or_else(|| RETROARCH_STABLE_FALLBACK.to_string())
-}
-
-/// Max `X.Y.Z` dir among `href="/stable/<ver>/"` entries — a plain
-/// lexicographic max would rank 1.9.9 above 1.22.2, so compare
-/// version tuples.
-fn best_stable_version(html: &str) -> Option<String> {
-    let mut best = (0u64, 0u64, 0u64);
-    let mut rest = html;
-    while let Some(at) = rest.find("/stable/") {
-        rest = &rest[at + 8..];
-        let end = rest.find('/').unwrap_or(0);
-        let ver = &rest[..end];
-        let mut parts = ver.split('.');
-        if let (Some(a), Some(b), Some(c)) = (
-            parts.next().and_then(|p| p.parse().ok()),
-            parts.next().and_then(|p| p.parse().ok()),
-            parts.next().and_then(|p| p.parse().ok()),
-        ) {
-            best = best.max((a, b, c));
-        }
-        rest = &rest[end..];
-    }
-    (best != (0, 0, 0)).then(|| format!("{}.{}.{}", best.0, best.1, best.2))
-}
-
-/// The platform's RetroArch stable main-emulator archive for
-/// `version`. macOS only ships a .dmg, which our extractor can't
-/// open — the user installs it and browses instead.
-fn retroarch_stable_url(version: &str) -> Option<String> {
-    #[cfg(target_os = "windows")]
-    {
-        return Some(format!(
-            "https://buildbot.libretro.com/stable/{version}/windows/x86_64/RetroArch.7z"
-        ));
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        return Some(format!(
-            "https://buildbot.libretro.com/stable/{version}/linux/x86_64/RetroArch.7z"
-        ));
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        return Some(format!(
-            "https://buildbot.libretro.com/stable/{version}/linux/aarch64/RetroArch.7z"
-        ));
-    }
-    #[allow(unreachable_code)]
-    let _ = version;
-    None
-}
-
-fn work_retroarch(dl: &Shared) -> Result<String, String> {
-    let Some(emu_dir) = retroarch_dir() else {
-        return Err("Could not resolve the emulators directory".into());
-    };
-    set(dl, "Checking RetroArch releases…", 0.0);
-    let version = retroarch_stable_version();
-    let url = retroarch_stable_url(&version).ok_or_else(|| {
-        "No managed RetroArch build for this platform — install RetroArch and Browse to it"
-            .to_string()
-    })?;
-    let update_dir = emu_dir.join("Emu_Update");
-    std::fs::create_dir_all(&update_dir).map_err(|e| format!("Emu dir not writable: {e}"))?;
-
-    let asset_name = url.rsplit('/').next().unwrap_or("RetroArch.7z");
-    let zip_path = update_dir.join(asset_name);
-    download(
-        dl,
-        &format!("Downloading RetroArch {version}…"),
-        &url,
-        &zip_path,
-    )?;
-
-    set(dl, "Extracting RetroArch…", 0.0);
-    let extracted = update_dir.join("extracted");
-    let _ = std::fs::remove_dir_all(&extracted);
-    std::fs::create_dir_all(&extracted).map_err(|e| format!("Extract failed: {e}"))?;
-    extract_archive(&zip_path, &extracted)?;
-    let root = normalize_root(&extracted);
-    copy_dir_contents(&root, &emu_dir, "Emu_Update")?;
-
-    let _ = std::fs::write(emu_dir.join("retroarch_version.txt"), &version);
-    let _ = std::fs::remove_dir_all(&update_dir);
-    let _ = std::fs::create_dir_all(&update_dir);
-
-    set(dl, "Done", 1.0);
-    let exe = retroarch_exe()
-        .ok_or_else(|| "retroarch executable not found after install".to_string())?;
-    // Extracted binaries lose the exec bit (Lacrima's
-    // TryMarkRetroArchLinuxBinaryExecutable).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
-    }
-    Ok(exe.to_string_lossy().into_owned())
-}
-
 /// Lacrima's DolphinEmulatorUpdateService EmuCR fallback:
 /// feed entries → post HTML → the dl.dolphin-emu.org windows asset.
 /// "Dolphin XXXX[a]" posts are beta-track releases, "Dolphin Git
@@ -1152,7 +914,6 @@ fn marker_version(dir: Option<PathBuf>, marker: &str) -> Option<String> {
 
 /// Handler id → its spec (update checks key off the same ids the
 /// settings cards do). Dolphin has no managed release feed and
-/// RetroArch checks a buildbot listing instead of a releases API.
 fn spec_for_handler(handler: &str) -> Option<&'static EmuSpec> {
     Some(match handler {
         "xenia" => &XENIA_SPEC,
@@ -1171,9 +932,6 @@ fn spec_for_handler(handler: &str) -> Option<&'static EmuSpec> {
 /// The installed version string for a handler — the marker file the
 /// download worker writes into the managed emu dir.
 pub fn installed_version(handler: &str) -> Option<String> {
-    if handler == "retroarch" {
-        return marker_version(retroarch_dir(), "retroarch_version.txt");
-    }
     let spec = spec_for_handler(handler)?;
     marker_version((spec.dir)(), spec.version_marker)
 }
@@ -1187,9 +945,7 @@ pub fn update_check(handler: &str) -> VerShared {
     let handler = handler.to_string();
     std::thread::spawn(move || {
         let installed = installed_version(&handler);
-        let latest = if handler == "retroarch" {
-            Some(retroarch_stable_version())
-        } else {
+        let latest = {
             spec_for_handler(&handler)
                 .and_then(|spec| {
                     fetch_latest_release(spec).ok().and_then(|r| {
@@ -1353,9 +1109,7 @@ fn resolve_exe(dir: &Path, spec: &EmuSpec) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("{} exe not found after install", spec.name))
 }
 
-/// Set the exec bit on a unix binary — downloads and zip/7z
-/// extraction don't preserve it (Lacrima's
-/// TryMarkRetroArchLinuxBinaryExecutable).
+/// Restore the executable permission after extraction.
 #[cfg(unix)]
 fn mark_exec(p: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -1770,45 +1524,6 @@ mod tests {
             assert!(emucr_dolphin_asset(html, &DOLPHIN_SPEC).is_none());
         }
         assert!(emucr_dolphin_asset("<a href=\"https://example.com/x\">", &DOLPHIN_SPEC).is_none());
-    }
-
-    /// RetroArch stable channel — the newest `X.Y.Z` dir wins, with
-    /// tuple (not lexicographic) ordering and the fallback on junk.
-    #[test]
-    fn retroarch_stable_version_prefers_newest_tuple() {
-        let html = r#"
-            <a href="/stable/1.9.9/">1.9.9</a>
-            <a href="/stable/1.22.2/">1.22.2</a>
-            <a href="/stable/1.22.1/">1.22.1</a>
-            <a href="/stable/altstore.json">altstore.json</a>
-            <a href="/nightly/">nightly</a>
-        "#;
-        assert_eq!(best_stable_version(html).as_deref(), Some("1.22.2"));
-        assert_eq!(best_stable_version("<a href=\"/stable/x\">"), None);
-    }
-
-    /// Legacy→common frontend migration: a configured path under
-    /// `Emulators/3DS/RetroArch` remaps to `Emulators/RetroArch`
-    /// (case-insensitive prefix, Windows semantics); anything outside
-    /// the legacy tree is left alone.
-    #[test]
-    fn retroarch_configured_path_migration() {
-        let root = crate::settings::data_root().expect("data root");
-        let legacy = root.join("Emulators").join("3DS").join("RetroArch");
-        let old = legacy.join("retroarch.exe").to_string_lossy().into_owned();
-        let moved = retroarch_migrate_configured_path(&old).expect("remaps");
-        let expect = root
-            .join("Emulators")
-            .join("RetroArch")
-            .join("retroarch.exe")
-            .to_string_lossy()
-            .into_owned();
-        assert_eq!(moved, expect);
-        // Casing differences in the saved path still migrate.
-        let odd = old.replace("3DS", "3ds");
-        assert_eq!(retroarch_migrate_configured_path(&odd).as_deref(), Some(expect.as_str()));
-        // Unrelated configured paths are untouched.
-        assert!(retroarch_migrate_configured_path("D:\\Tools\\retroarch.exe").is_none());
     }
 
     /// SelectAssetForPlatform — Cemu ships windows/macos/linux per

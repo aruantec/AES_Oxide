@@ -140,6 +140,7 @@ pub struct Transport {
     /// CoverLayoutMode toggle.
     pub cover_layout: u8,
     pub equalizer_open: bool,
+    pub metadata_open: bool,
     eq_motion: EqualizerMotion,
     /// Press-down instants driving the deflate/inflate bounce, per id.
     bounce: HashMap<egui::Id, Instant>,
@@ -418,13 +419,17 @@ impl Transport {
         );
 
         let r = hit(layout, "t-tag", "Edit track metadata");
-        self.edit_track = r.clicked();
+        self.edit_track = r.clicked() && !self.metadata_open;
         hover_cursor(ui, &r);
         let icon = toolbar_glyph(scaled(layout, self.press_scale(ui, &r)), s);
+        if self.metadata_open {
+            crate::home_dock::selection(ui.painter(), layout.shrink(5. * s),
+                crate::carousel::oxide::highlight(ui.ctx()), alpha);
+        }
         icon_tag(ui.painter(), icon, alpha);
 
         let r = hit(eq, "t-eq", "Equalizer");
-        if r.clicked() {
+        if r.clicked() && !self.metadata_open {
             self.equalizer_open = !self.equalizer_open;
             ui.ctx().request_repaint();
         }
@@ -894,16 +899,17 @@ impl Transport {
         let ic = scaled(repeat, self.press_scale(ui, &r));
         icon_repeat(&cp, ic, self.repeat, alpha);
 
-        let r = hit(ui, layout, "t-olayout", "Cover Layout");
+        let hint = if self.cover_layout == 0 { "Carousel · Change layout" } else { "Change layout" };
+        let r = hit(ui, layout, "t-olayout", hint);
         if r.clicked() {
-            self.cover_layout = (self.cover_layout + 1) % 4;
+            self.cover_layout = crate::carousel::next_layout(self.cover_layout);
         }
         hover_cursor(ui, &r);
         let ic = scaled(layout, self.press_scale(ui, &r));
         icon_layout(&cp, ic, self.cover_layout, alpha);
 
         let r = hit(ui, eq, "t-oeq", "Equalizer");
-        if r.clicked() {
+        if r.clicked() && !self.metadata_open {
             self.equalizer_open = !self.equalizer_open;
             ui.ctx().request_repaint();
         }
@@ -1458,6 +1464,17 @@ pub(crate) fn icon_tag(p: &egui::Painter, rect: Rect, alpha: f32) {
     p.circle_stroke(at(71., 29.), rect.width() * 0.075, line);
 }
 
+/// Keep the neighbouring covers legible even at compact toolbar sizes.
+pub(crate) fn icon_carousel(p: &egui::Painter, center: Pos2, s: f32, color: Color32) {
+    let stroke = Stroke::new((2.3 * s).max(1.), color);
+    p.rect_stroke(Rect::from_center_size(center, Vec2::new(29., 26.) * s),
+        5. * s, stroke, StrokeKind::Inside);
+    for x in [-19., 19.] {
+        let side = center + Vec2::X * x * s;
+        p.line_segment([side - Vec2::Y * 9. * s, side + Vec2::Y * 9. * s], stroke);
+    }
+}
+
 pub(crate) fn icon_layout(painter: &egui::Painter, rect: Rect, mode: u8, alpha: f32) {
     let k = rect.height() / 100.0;
     let c = WHITE.gamma_multiply(alpha);
@@ -1468,21 +1485,7 @@ pub(crate) fn icon_layout(painter: &egui::Painter, rect: Rect, mode: u8, alpha: 
                 painter.line_segment([cv(rect, 100., 26., y), cv(rect, 100., 92., y)], Stroke::new(5. * k, c));
             }
         }
-        0 => {
-            for x in [1.0, 6.0, 90.0, 95.0] {
-                painter.rect_filled(
-                    cv_rect(rect, 100.0, x, 25.0, 4.0, 50.0),
-                    CornerRadius::same((2.0 * k) as u8),
-                    c,
-                );
-            }
-            painter.rect_stroke(
-                cv_rect(rect, 100.0, 12.0, 12.0, 76.0, 76.0),
-                CornerRadius::same((12.0 * k) as u8),
-                Stroke::new(7.5 * k, c),
-                StrokeKind::Inside,
-            );
-        }
+        0 => icon_carousel(painter, rect.center(), rect.width().min(rect.height()) / 42., c),
         1 => {
             let c = c.gamma_multiply(0.9);
             for (x, y) in [(12.0, 12.0), (52.0, 12.0), (12.0, 52.0), (52.0, 52.0)] {
@@ -1731,7 +1734,7 @@ pub(crate) fn icon_pointer(painter: &egui::Painter, rect: Rect, on: bool, alpha:
 }
 
 /// Three staggered faders, highlighted while the drawer is open.
-fn icon_eq(painter: &egui::Painter, rect: Rect, open: bool, alpha: f32) {
+pub(crate) fn icon_eq(painter: &egui::Painter, rect: Rect, open: bool, alpha: f32) {
     let c = (if open { crate::carousel::oxide::highlight(painter.ctx()) } else { WHITE }).gamma_multiply(alpha);
     let k = rect.width() / 100.;
     for (x, y) in [(16., 34.), (50., 70.), (84., 46.)] {

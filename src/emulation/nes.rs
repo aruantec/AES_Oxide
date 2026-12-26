@@ -5,8 +5,7 @@
 //! (keyboard + gilrs merge) and is remapped to the NES pad here.
 //!
 //! The core picks the cartridge board from the iNES / NES 2.0 header;
-//! an image it can't run (an unsupported mapper, an FDS disk) is "not
-//! ours": with no pinned NES default the launch falls back to RetroArch.
+//! an unsupported image is refused.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -537,8 +536,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Non-NES files are refused by the loader — that refusal is what
-    /// routes an unpinned NES launch to RetroArch.
     #[test]
     fn load_refuses_non_nes_files() {
         let dir = std::env::temp_dir().join("aes_nes_load_test");

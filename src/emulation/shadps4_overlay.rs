@@ -1,6 +1,5 @@
 //! shadPS4 per-game overlays — ports of Lacrima's
-//! `ShadPs4PatchesOverlay` + `ShadPs4CheatsOverlay` on the
-//! `xenia_overlay`/`rpcs3_overlay` chrome.
+//! ShadPs4PatchesOverlay and ShadPs4CheatsOverlay.
 //!
 //! Patches: `user/patches/<repo>/*.xml` — `<Metadata isEnabled>`
 //! toggles, rewritten in place on Save. Cheats:
@@ -11,6 +10,7 @@
 
 use eframe::egui::{self, CornerRadius, Rect, Stroke, UiBuilder};
 use std::collections::HashMap;
+use super::patch_ui::{self, Editor, Kind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -280,6 +280,8 @@ impl ShadPs4PatchesOverlay {
         }
     }
 
+    pub(super) fn dismiss(&mut self) { self.shown = false; }
+
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -288,7 +290,7 @@ impl ShadPs4PatchesOverlay {
         *self = Self::new();
         self.open = true;
         self.shown = true;
-        self.header = format!("{title} — Patches");
+        self.header = title.to_owned();
         self.status = "Detecting title ID and loading patches…".into();
         self.root = root;
         let rom = rom.to_path_buf();
@@ -417,204 +419,32 @@ impl ShadPs4PatchesOverlay {
             }
         }
 
-        let (shown, open) = overlay_frame(
-            ui,
-            content,
-            s,
-            "shadps4_patches",
-            self.shown,
-            self.open,
-            |ui, area| {
-                let head = header(ui, area, s, &self.header, &self.title_id, &self.app_version);
-                let footer_h = 36.0 * s;
-                let panel = Rect::from_min_max(
-                    egui::pos2(area.min.x, head.max.y + 12.0 * s),
-                    egui::pos2(area.max.x, area.max.y - footer_h - 12.0 * s),
-                );
-                // Panel — patch entries.
-                ui.painter().rect(
-                    panel,
-                    CornerRadius::same((10.0 * s).round() as u8),
-                    PANEL_BG,
-                    Stroke::new(1.0, PANEL_LINE),
-                    egui::StrokeKind::Inside,
-                );
-                let inner = panel.shrink(12.0 * s);
-                ui.scope_builder(
-                    UiBuilder::new()
-                        .max_rect(inner)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                    |ui| {
-                        ui.set_clip_rect(inner.intersect(ui.clip_rect()));
-                        let head2 = Rect::from_min_max(
-                            inner.min,
-                            egui::pos2(inner.max.x, inner.min.y + 30.0 * s),
-                        );
-                        let mut all: i8 = 0;
-                        ui.scope_builder(
-                            UiBuilder::new()
-                                .max_rect(head2)
-                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                            |ui| {
-                                ui.label(
-                                    egui::RichText::new("Patches")
-                                        .size(22.0 * s)
-                                        .strong()
-                                        .color(egui::Color32::WHITE),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if T::button(
-                                            ui,
-                                            "Disable All",
-                                            egui::Vec2::ZERO,
-                                            egui::vec2(12.0, 6.0) * s,
-                                        )
-                                        .clicked()
-                                        {
-                                            all = -1;
-                                        }
-                                        if T::button(
-                                            ui,
-                                            "Enable All",
-                                            egui::Vec2::ZERO,
-                                            egui::vec2(12.0, 6.0) * s,
-                                        )
-                                        .clicked()
-                                        {
-                                            all = 1;
-                                        }
-                                    },
-                                );
-                            },
-                        );
-                        if all != 0 {
-                            for e in &mut self.entries {
-                                e.enabled = all > 0;
-                            }
-                            self.dirty = true;
-                            self.status = format!(
-                                "{} {} patch row(s).",
-                                if all > 0 { "Enabled" } else { "Disabled" },
-                                self.entries.len()
-                            );
-                        }
-                        ui.advance_cursor_after_rect(head2);
-                        ui.add_space(8.0 * s);
-                        let scroll = Rect::from_min_max(
-                            egui::pos2(inner.min.x, head2.max.y + 8.0 * s),
-                            inner.max,
-                        );
-                        ui.scope_builder(
-                            UiBuilder::new()
-                                .max_rect(scroll)
-                                .layout(egui::Layout::top_down(egui::Align::Min)),
-                            |ui| {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("shadps4_patch_entries")
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        if self.entries.is_empty() && self.rx.is_none() {
-                                            ui.label(
-                                                egui::RichText::new("No patches match this game.")
-                                                    .size(18.0 * s)
-                                                    .color(SUBTEXT),
-                                            );
-                                        }
-                                        let w = ui.available_width();
-                                        for i in 0..self.entries.len() {
-                                            let e = &self.entries[i];
-                                            let mut sub = format!("App {}", e.app_ver);
-                                            if !e.note.is_empty() {
-                                                sub = format!("{sub} — {}", e.note);
-                                            }
-                                            let name = e.name.clone();
-                                            let en = entry_card(
-                                                ui,
-                                                w,
-                                                66.0 * s,
-                                                s,
-                                                &name,
-                                                &sub,
-                                                e.enabled,
-                                                "shadps4_patch_toggle",
-                                                i,
-                                            );
-                                            if en != self.entries[i].enabled {
-                                                self.entries[i].enabled = en;
-                                                self.dirty = true;
-                                            }
-                                        }
-                                    });
-                            },
-                        );
-                    },
-                );
-                // Footer — status + repo + Download + Save + Close.
-                let foot = Rect::from_min_max(
-                    egui::pos2(area.min.x + 6.0 * s, area.max.y - 36.0 * s),
-                    area.max,
-                );
-                let mut close = false;
-                let mut do_save = false;
-                let mut do_dl = false;
-                let busy = self.dl.is_some();
-                let mut repo = self.repo;
-                ui.scope_builder(
-                    UiBuilder::new()
-                        .max_rect(foot)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new(self.status.clone())
-                                .size(18.0 * s)
-                                .color(SUBTEXT),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if T::button(ui, "Close", egui::Vec2::ZERO, egui::vec2(14.0, 8.0) * s)
-                                .clicked()
-                            {
-                                close = true;
-                            }
-                            if T::button(ui, "Save", egui::Vec2::ZERO, egui::vec2(14.0, 8.0) * s)
-                                .clicked()
-                            {
-                                do_save = true;
-                            }
-                            if !busy
-                                && T::button(
-                                    ui,
-                                    "Download Patches",
-                                    egui::Vec2::ZERO,
-                                    egui::vec2(14.0, 8.0) * s,
-                                )
-                                .clicked()
-                            {
-                                do_dl = true;
-                            }
-                            repo_button(ui, s, &mut repo);
-                        });
-                    },
-                );
-                self.repo = repo;
-                if do_dl {
-                    if let Some(root) = self.root.clone() {
-                        self.dl = Some(shadps4::download_patches(root, self.repo));
-                    } else {
-                        self.status = "No shadPS4 emulator directory.".into();
-                    }
-                }
-                if do_save && self.save() {
-                    close = true;
-                }
-                if close {
-                    self.shown = false;
-                }
-            },
-        );
-        self.shown &= shown;
-        self.open = open;
+        let Some(mut editor) = Editor::begin(ui, content, s, "shadps4_patches",
+            Kind::Patches, self.shown, &mut self.open) else { return };
+        editor.context(&self.header, &format!("shadPS4    /    Title ID {}    /    App version {}",
+            patch_ui::known(&self.title_id), patch_ui::known(&self.app_version)));
+        let body = editor.at(40., 96., 1020., 444.);
+        self.dirty |= patch_ui::patches(&mut editor.ui, body, editor.k, &mut self.entries,
+            self.rx.is_some(), &mut self.status, |e| {
+                let mut sub = format!("App {}", e.app_ver);
+                if !e.note.is_empty() { sub.push_str(&format!("  /  {}", e.note)); }
+                (&e.name, sub)
+            }, |e| &mut e.enabled);
+        if editor.tool(250., 178., &format!("Repo: {}", self.repo.label()), true) {
+            self.repo = self.repo.next();
+        }
+        let busy = self.dl.is_some() || self.rx.is_some();
+        if editor.download(self.rx.is_none(), self.dl.is_some()) {
+            if let Some(root) = self.root.clone() {
+                self.dl = Some(shadps4::download_patches(root, self.repo));
+            } else {
+                self.status = "No shadPS4 emulator directory.".into();
+            }
+        }
+        let ready = !busy && !self.entries.is_empty();
+        if editor.footer(&self.status, 446., ready, &mut self.shown) && self.save() {
+            self.shown = false;
+        }
     }
 }
 

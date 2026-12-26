@@ -247,7 +247,7 @@ fn parallel<T: Sync>(items: &[T], f: impl Fn(&T) -> bool + Sync) {
     });
 }
 
-pub(super) struct Filter {
+pub(crate) struct Filter {
     groups: Groups,
     pending: Option<mpsc::Receiver<Found>>,
     /// Files not in the cache, and how many of them are done.
@@ -385,6 +385,12 @@ impl Filter {
         }
         false
     }
+    pub(crate) fn labels(&self) -> HashMap<PathBuf, &'static str> {
+        self.groups.iter().flat_map(|(&name, paths)| {
+            paths.iter().cloned().map(move |path| (path, name))
+        }).collect()
+    }
+
     pub fn has(&self, which: &str) -> bool {
         self.groups.contains_key(which)
     }
@@ -670,6 +676,9 @@ mod tests {
         drop(tx);
         assert!(f.poll(&ctx));
         assert!(f.has("Sega Model 3") && f.pending.is_none());
+        let phone = f.labels();
+        assert_eq!(phone[Path::new("one.zip")], "Sega Model 1");
+        assert_eq!(phone[Path::new("three.zip")], "Sega Model 3");
         assert_eq!(f.rows()[0].1, 2);
     }
 

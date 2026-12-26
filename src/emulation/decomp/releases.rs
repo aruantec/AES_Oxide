@@ -25,7 +25,7 @@ struct ProjectBuild {
     status: String,
 }
 
-fn valid_part(s: &str) -> bool {
+pub(super) fn valid_part(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('.')
         && s.len() <= 150

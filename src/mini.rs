@@ -73,7 +73,6 @@ pub(crate) enum MiniMenu {
     AddUrl,
     /// Playlist: "Add Playlist" — open the playlist URL prompt.
     AddPlaylist,
-    Channel,
     /// Albums list: "Create Album" — append an empty virtual album.
     CreateAlbum,
     /// Albums list: "Open Folder" — pick a folder as a music root.
@@ -839,7 +838,6 @@ pub(crate) fn view(
         let items: &[(&str, MiniMenu)] = if albums_open {
             &[
                 ("Create Album", MiniMenu::CreateAlbum),
-                ("Add YouTube Channel", MiniMenu::Channel),
                 ("Open Folder", MiniMenu::AddFolder),
             ]
         } else {
@@ -1880,10 +1878,6 @@ pub(crate) fn view(
                         out.menu = Some(MiniMenu::CreateAlbum);
                         ui.close();
                     }
-                    if ui.button(egui::RichText::new("Add YouTube Channel").font(font.clone())).clicked() {
-                        out.menu = Some(MiniMenu::Channel);
-                        ui.close();
-                    }
                     if ui
                         .button(egui::RichText::new("Open Folder").font(font))
                         .clicked()
@@ -2211,11 +2205,6 @@ pub(crate) fn view(
                                 {
                                     out.create_after = Some(dir.clone());
                                     out.menu = Some(MiniMenu::CreateAlbum);
-                                    ui.close();
-                                }
-                                if ui.button(egui::RichText::new("Add YouTube Channel").font(font.clone())).clicked() {
-                                    out.create_after = Some(dir.clone());
-                                    out.menu = Some(MiniMenu::Channel);
                                     ui.close();
                                 }
                                 ui.separator();

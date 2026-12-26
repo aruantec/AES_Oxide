@@ -85,7 +85,9 @@ pub fn save(url: &str, meta: &CachedMeta) {
     };
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+        if std::fs::rename(&tmp, &path).is_ok() {
+            REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -102,7 +104,9 @@ pub fn save_image(url: &str, bytes: &[u8]) {
     }
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+        if std::fs::rename(&tmp, &path).is_ok() {
+            REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -133,7 +137,9 @@ pub fn save_cover(url: &str, bytes: &[u8]) {
     }
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+        if std::fs::rename(&tmp, &path).is_ok() {
+            REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -153,4 +159,9 @@ pub fn remove(url: &str) {
     }
     remove_cover(url);
     let _ = std::fs::remove_file(meta_path(url));
+}
+
+static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn revision() -> u64 {
+    REVISION.load(std::sync::atomic::Ordering::Relaxed)
 }

@@ -60,10 +60,10 @@ pub(super) fn start(
     e: &Entry,
     library: Vec<PathBuf>,
     manual: bool,
+    dir: Option<PathBuf>,
 ) -> mpsc::Receiver<Result<(), String>> {
     let (tx, rx) = mpsc::channel();
     let profile = profile(e).unwrap().clone();
-    let dir = install_dir(&e.slug);
     std::thread::spawn(move || {
         let result = (|| {
             let dir = dir.ok_or("Missing installation")?;

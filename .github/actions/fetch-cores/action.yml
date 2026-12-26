@@ -7,6 +7,10 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Pin AruanPS4 and AES Companion from GitHub for this build
+      shell: bash
+      run: python .github/pin-local-deps.py
+
     # Forks can read shared caches. Keep private Git sources and build outputs out.
     - uses: actions/cache@v5
       with:

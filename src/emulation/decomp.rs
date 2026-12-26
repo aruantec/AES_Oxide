@@ -2,6 +2,7 @@
 mod releases;
 mod browser;
 mod preparation;
+mod locations;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -284,7 +285,7 @@ fn prepare_entries(entries: &mut [Entry]) {
     }
 }
 
-/// `<data>/Decomps/<slug>` — installed project trees live here.
+/// Catalog and artwork cache, also the built-in project install root.
 pub fn decomps_root() -> Option<PathBuf> {
     #[cfg(test)]
     { Some(std::env::temp_dir().join(format!("aes-projects-test-{}",std::process::id()))) }
@@ -417,11 +418,10 @@ pub struct DecompView {
     /// slug → `entries` index — card paths are slugs, so the info
     /// pane resolves the focused item through this.
     slug_idx: HashMap<String, usize>,
-    /// slug → installed-stamp cache — refreshed on catalog load,
-    /// download completion and a staleness timer (every frame would
-    /// mean ~900 fs stats).
+    /// Snapshot refreshed when catalog, installation or setup changes.
     installed: HashMap<String, Option<String>>,
-    installed_at: Instant,
+    versions: HashMap<String, String>,
+    missing_data: HashSet<String>,
     /// Working catalog — the fallback manifest until the fetched or
     /// cached `catalog.json` lands.
     entries: Vec<Entry>,
@@ -448,6 +448,7 @@ pub struct DecompView {
     /// One-shot flag for hydrating `favorites`/`bins` from cfg —
     /// DecompView::new runs before cfg is in scope.
     persisted_loaded: bool,
+    locations: settings::DecompLocations,
     /// `favorites` changed — view() writes it into cfg.
     favorites_dirty: bool,
     /// Per-slug play/launcher exe choices — mirror of
@@ -485,12 +486,16 @@ pub struct DecompView {
     sort: SortKey,
     /// The search pill's filter text lives in `search.text`.
     pub search: SearchPill,
-    /// slugs whose cover fetch was already queued this session.
-    cover_requested: HashSet<String>,
-    cover_req_tx: mpsc::Sender<(String, String, String, Option<PathBuf>)>,
-    cover_req_rx: Option<mpsc::Receiver<(String, String, String, Option<PathBuf>)>>,
-    cover_res_rx: mpsc::Receiver<(String, bool)>,
-    cover_res_tx: mpsc::Sender<(String, bool)>,
+    /// Completed misses are remembered until the next catalog refresh.
+    cover_requested: HashSet<PathBuf>,
+    cover_pending: HashSet<PathBuf>,
+    // At most one delayed retry per failed transfer per catalog generation.
+    cover_retries: HashMap<PathBuf, Option<Instant>>,
+    album_requests: Vec<PathBuf>,
+    cover_req_tx: mpsc::Sender<CoverRequest>,
+    cover_req_rx: Option<mpsc::Receiver<CoverRequest>>,
+    cover_res_rx: mpsc::Receiver<(String, PathBuf, CoverOutcome)>,
+    cover_res_tx: mpsc::Sender<(String, PathBuf, CoverOutcome)>,
     /// The band's layout toggle wrote a persisted setting — the app
     /// consumes this and saves.
     pub settings_dirty: bool,
@@ -593,6 +598,8 @@ enum DecompTab {
     Latest,
     Recent,
     Installed,
+    Updates,
+    Setup,
     Favorites,
     All,
     Kind(Kind),
@@ -632,6 +639,7 @@ impl Default for DecompView {
         // ROM projects get the ROM-file placeholder — the music note
         // reads wrong for coverless decomp/recomp entries.
         row.use_rom_placeholder();
+        row.rom_menu = true;
         row.read_only = true;
         row.filtered = true;
         Self {
@@ -639,7 +647,8 @@ impl Default for DecompView {
             row,
             slug_idx: HashMap::new(),
             installed: HashMap::new(),
-            installed_at: Instant::now() - std::time::Duration::from_secs(60),
+            versions: HashMap::new(),
+            missing_data: HashSet::new(),
             #[cfg(test)]
             entries: fallback_entries(),
             #[cfg(not(test))]
@@ -656,6 +665,7 @@ impl Default for DecompView {
             platform_tiles: vec![], last_fetch: Instant::now(),
             prepare: None, library: vec![],
             persisted_loaded: false,
+            locations: Default::default(),
             favorites_dirty: false,
             bins: BTreeMap::new(),
             bins_dirty: false,
@@ -672,6 +682,9 @@ impl Default for DecompView {
             sort: SortKey::Catalog,
             search: SearchPill::default(),
             cover_requested: HashSet::new(),
+            cover_pending: HashSet::new(),
+            cover_retries: HashMap::new(),
+            album_requests: Vec::new(),
             cover_req_tx: req_tx,
             cover_req_rx: Some(req_rx),
             cover_res_rx: res_rx,
@@ -795,19 +808,16 @@ impl DecompView {
                 let e = &self.entries[i];
                 carousel::Item {
                     path: PathBuf::from(&e.slug),
-                    cover: cover_cache(&e.slug)
+                    cover: cover_cache(e)
                         .filter(|c| c.is_file())
                         .map(CoverSrc::File)
                         .unwrap_or_else(|| CoverSrc::Web(Vec::new())),
                     fallback: None,
                     title: e.name.clone(),
-                    artist: if self.tab == DecompTab::Latest {
-                        browser::activity(e)
-                    } else if !e.developer.is_empty() {
-                        e.developer.clone()
-                    } else {
-                        e.author.clone()
-                    },
+                    artist: [
+                        e.year.map(|year| year.to_string()).unwrap_or_default(),
+                        if e.developer.is_empty() { e.author.clone() } else { e.developer.clone() },
+                    ].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("   ·   "),
                     album: format!("{} · {}", catalog::console_label(&e.console), e.kind.label()),
                     keywords: e.search_blob.clone(),
                     duration: None,
@@ -851,6 +861,8 @@ impl DecompView {
             DecompTab::Recent => self.recent.contains(&e.slug),
             DecompTab::Latest => !e.builds.is_empty(),
             DecompTab::Installed => self.installed.get(&e.slug).is_some_and(Option::is_some),
+            DecompTab::Updates => self.update_available(e),
+            DecompTab::Setup => self.missing_data.contains(&e.slug) || self.missing_program(e),
             DecompTab::Favorites => self.favorites.contains(&e.slug),
             DecompTab::All => true,
             DecompTab::Kind(k) => e.kind == k,
@@ -941,17 +953,30 @@ impl DecompView {
     /// Re-stat every install marker — throttled so a frame never pays
     /// ~900 fs stats; called on catalog load, download completion and
     /// when the cache has gone stale.
+    fn update_available(&self, e: &Entry) -> bool {
+        card_action(self.installed.get(&e.slug).and_then(Option::as_deref),
+            self.remote.get(&e.slug)) == Action::Update
+    }
+
+    fn missing_program(&self, e: &Entry) -> bool {
+        self.installed_exes.get(&e.slug).is_some_and(Vec::is_empty)
+    }
+
+    fn set_install_root(&mut self, root: Option<PathBuf>) {
+        self.locations.default_root = root;
+        self.refresh_installed();
+        self.notice = Some("Default folder updated. Existing projects stay in place.".into());
+    }
+
     fn refresh_installed(&mut self) {
-        self.installed = self
-            .entries
-            .iter()
-            .map(|e| {
-                (
-                    e.slug.clone(),
-                    install_dir(&e.slug).filter(|d| installed_release(d).is_some()).as_deref().and_then(installed_stamp),
-                )
-            })
-            .collect();
+        self.versions.clear();
+        self.installed.clear();
+        for e in &self.entries {
+            if let Some((tag, stamp)) = self.locations.discover(&e.slug) {
+                self.versions.insert(e.slug.clone(), tag);
+                self.installed.insert(e.slug.clone(), Some(stamp));
+            }
+        }
         // Exe inventory for installed games — the multi-exe picker,
         // the menu's "Choose executables" gate and Play's saved
         // choice all read this instead of re-walking the disk.
@@ -964,18 +989,22 @@ impl DecompView {
                     .and_then(|s| s.as_ref())
                     .is_some()
             })
-            .filter_map(|e| install_dir(&e.slug).map(|d| (e.slug.clone(), find_exes(&d))))
+            .filter_map(|e| self.locations.dir(&e.slug).map(|d| (e.slug.clone(), find_exes(&d))))
             .collect();
+        self.missing_data.clear();
         for e in &self.entries {
+            let version = self.versions.get(&e.slug);
             if let Some(remote) = self.remote.get_mut(&e.slug) {
-                remote.pushed_at = e.pushed_at.clone();
-                if self.installed.get(&e.slug).is_some_and(Option::is_some)
-                    && let Some(tag) = install_dir(&e.slug).as_deref().and_then(installed_release) {
-                    if tag == e.version { remote.pushed_at.clear(); }
-                }
+                remote.pushed_at = if version == Some(&e.version) { String::new() } else { e.pushed_at.clone() };
+            }
+            if version.is_some() && let Some(target) = preparation::profile(e).and_then(|p| p.target.as_ref())
+                && let Some(dir) = self.locations.dir(&e.slug)
+            {
+                let exe = preparation::preferred(e, &self.installed_exes[&e.slug]);
+                let base = exe.as_deref().and_then(Path::parent).unwrap_or(&dir);
+                if !base.join(target).is_file() { self.missing_data.insert(e.slug.clone()); }
             }
         }
-        self.installed_at = Instant::now();
         self.rebuild_platforms();
         self.apply_subset();
     }
@@ -987,6 +1016,11 @@ impl DecompView {
 
     /// Play always opens a standalone desktop process.
     pub fn play_entry(&mut self, e: &Entry, dir: &Path) {
+        if self.downloads.contains_key(&e.slug) || self.uninstalling.contains(&e.slug) { return; }
+        if self.missing_data.contains(&e.slug) && preparation::profile(e).is_some() {
+            if self.prepare.is_none() { self.prepare = Some(preparation::start(e, vec![], true, Some(dir.to_owned()))); }
+            return;
+        }
         // A saved choice wins only while the file still exists — a
         // reinstall that dropped it re-opens the picker.
         let exe = match self.saved_bin(&e.slug, dir, |b| &b.play) {
@@ -1008,8 +1042,9 @@ impl DecompView {
             }
         };
         let Some(exe) = exe else {
-            self.notice = Some("No executable found — opening the folder".into());
-            open_in_file_manager(dir);
+            self.refresh_installed();
+            self.notice = Some("No executable found. Check the install folder or repair the project.".into());
+            self.details = true;
             return;
         };
         self.launch_desktop(&e.slug, dir, &exe, true);
@@ -1142,7 +1177,10 @@ impl DecompView {
                 if play { self.record_recent(slug.to_owned()); }
                 self.notice = None;
             }
-            Err(err) => self.notice = Some(format!("Could not start {}: {err}", exe.display())),
+            Err(err) => {
+                if !exe.is_file() { self.refresh_installed(); }
+                self.notice = Some(format!("Could not start {}: {err}", exe.display()));
+            }
         }
     }
 
@@ -1182,14 +1220,17 @@ impl DecompView {
 
     /// Recheck after confirmation, since the user could have started the game.
     pub fn uninstall(&mut self, slug: &str, ctx: &egui::Context) {
-        let Some(dir) = install_dir(slug) else { return };
-        if self.desktop_running(slug) || !self.uninstalling.insert(slug.to_string()) { return; }
+        if !self.versions.contains_key(slug) { return; }
+        let Some(dir) = self.locations.dir(slug) else { return };
+        if self.desktop_running(slug) || self.downloads.contains_key(slug)
+            || self.uninstall_rx.is_some() || !self.uninstalling.insert(slug.to_string()) { return; }
         self.notice = Some(format!("Uninstalling {slug}…"));
         let (tx, rx) = mpsc::channel();
         let slug_c = slug.to_string();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = std::fs::remove_dir_all(&dir).map_err(|e| e.to_string());
+            let res = locations::check_target(&dir, true)
+                .and_then(|_| std::fs::remove_dir_all(&dir).map_err(|e| e.to_string()));
             let _ = tx.send((slug_c, res));
             ctx.request_repaint();
         });
@@ -1262,12 +1303,14 @@ impl DecompView {
     /// Arrow-key navigation — the shared list's directional walk:
     /// ±1 horizontally, ±columns vertically in the grids.
     pub fn move_selection(&mut self, dx: i32, dy: i32) {
+        if self.details || self.filter_open || self.picker_open() { return; }
         self.cards.arrow(&self.search.text, dx, dy);
     }
 
     /// Enter — runs the focused entry's action (Install/Update/
     /// Play/Open), same as its pane buttons.
     pub fn activate_selected(&mut self) {
+        if self.details || self.filter_open || self.picker_open() { return; }
         if let Some(p) = self.cards.focused_path(&self.search.text) {
             self.activate_slug(&p.to_string_lossy());
         }
@@ -1275,7 +1318,7 @@ impl DecompView {
 
     /// The card's resolved action, run for `entry`.
     fn activate(&mut self, e: &Entry) {
-        if let Some(dir) = install_dir(&e.slug) && installed_release(&dir).is_some() {
+        if let Some(dir) = self.locations.dir(&e.slug) && installed_release(&dir).is_some() {
             self.play_entry(e, &dir);
         } else {
             self.download(e);
@@ -1289,8 +1332,7 @@ impl DecompView {
         }
     }
 
-    /// Release/zipball → extract → copy into `<data>/Decomps/<slug>`
-    /// on a worker; `DlProgress` carries stage/frac for the card.
+    /// Snapshot the destination before starting the background download.
     fn download(&mut self, e: &Entry) {
         if let Err(reason) = releases::availability(e) {
             self.notice = Some(reason);
@@ -1300,7 +1342,7 @@ impl DecompView {
             self.notice = Some("Close the game before updating".into());
             return;
         }
-        if self.downloads.contains_key(&e.slug) {
+        if self.downloads.contains_key(&e.slug) || self.uninstalling.contains(&e.slug) {
             return;
         }
         let dl: crate::emulation::emu_dl::Shared = std::sync::Arc::new(std::sync::Mutex::new(
@@ -1309,10 +1351,14 @@ impl DecompView {
                 ..Default::default()
             },
         ));
+        let Some(dest) = self.locations.dir(&e.slug) else {
+            self.notice = Some("Choose an install folder in Details".into());
+            return;
+        };
         let shared = dl.clone();
         let project = e.clone();
         std::thread::spawn(move || {
-            let res = download_work(&shared, &project);
+            let res = download_work(&shared, &project, &dest);
             let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
             g.done = Some(res);
         });
@@ -1323,6 +1369,7 @@ impl DecompView {
     /// Adopt a fetched/cached catalog: entries, per-repo stats as the
     /// remote map, search blobs.
     fn adopt_catalog(&mut self, mut c: catalog::Catalog) {
+        let previous = self.cards.focused_path(&self.search.text);
         c.entries.retain(releases::eligible);
         prepare_entries(&mut c.entries);
         self.remote = c
@@ -1339,12 +1386,19 @@ impl DecompView {
             })
             .collect();
         self.entries = std::mem::take(&mut c.entries);
+        self.cover_requested.retain(|file| self.cover_pending.contains(file));
+        self.cover_retries.clear();
         self.notice = None;
         self.rebuild_index();
         self.sync_items();
         self.apply_subset();
         self.refresh_installed();
         self.cards.focus(&self.search.text);
+        if let Some(path) = previous && let Some(idx) = self.cards.index_of(&path)
+            && self.cards.visible(&self.search.text).contains(&idx)
+        {
+            self.cards.reveal(&path);
+        }
     }
 
     /// Per-frame bookkeeping: kick the catalog + cover workers, drain
@@ -1358,6 +1412,7 @@ impl DecompView {
             } {
                 self.notice = Some(result.err().unwrap_or_else(|| "Game data ready".into()));
                 self.prepare = None;
+                self.refresh_installed();
             } else { ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
         }
         if !self.catalog_started || self.last_fetch.elapsed().as_secs() >= catalog::STALE_AFTER_SECS as u64 {
@@ -1365,8 +1420,11 @@ impl DecompView {
         }
         if let Some(req_rx) = self.cover_req_rx.take() {
             let res_tx = self.cover_res_tx.clone();
-            let c = ctx.clone();
-            std::thread::spawn(move || cover_work(req_rx, res_tx, c));
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(req_rx));
+            for _ in 0..3 {
+                let (rx, tx, c) = (requests.clone(), res_tx.clone(), ctx.clone());
+                std::thread::spawn(move || cover_work(rx, tx, c));
+            }
         }
         let mut catalog_msgs = Vec::new();
         let mut catalog_dead = false;
@@ -1392,20 +1450,39 @@ impl DecompView {
             self.catalog_rx = None;
             self.catalog_loading = false;
         }
-        loop {
-            match self.cover_res_rx.try_recv() {
-                // The worker cached art to disk — swap the item's
-                // cover source so the row's decode pool picks it up.
-                Ok((slug, true)) => {
-                    if let Some(c) = cover_cache(&slug).filter(|f| f.is_file()) {
-                        self.cards
-                            .set_cover(&PathBuf::from(&slug), CoverSrc::File(c));
-                    }
+        let mut refresh_tiles = false;
+        while let Ok((slug, file, outcome)) = self.cover_res_rx.try_recv() {
+            self.cover_pending.remove(&file);
+            if self.slug_idx.get(&slug).and_then(|&i| cover_cache(&self.entries[i])).as_ref() != Some(&file) {
+                continue;
+            }
+            match outcome {
+                CoverOutcome::Ready => {
+                    self.cover_retries.remove(&file);
+                    let src = CoverSrc::File(file);
+                    self.row.invalidate_cover(&src);
+                    self.cards.set_cover(Path::new(&slug), src);
                 }
-                Ok((_, false)) => {}
-                Err(_) => break,
+                CoverOutcome::Interrupted => {
+                    self.cover_retries.entry(file).or_insert_with(||
+                        Some(Instant::now() + std::time::Duration::from_secs(10)));
+                }
+                CoverOutcome::Missing => {}
+            }
+            refresh_tiles = true;
+        }
+        let now = Instant::now();
+        for (file, deadline) in &mut self.cover_retries {
+            let Some(due) = *deadline else { continue };
+            if due <= now {
+                *deadline = None;
+                self.cover_requested.remove(file);
+                refresh_tiles = true;
+            } else {
+                ctx.request_repaint_after(due - now);
             }
         }
+        if refresh_tiles { self.refresh_album_art(); }
         let mut finished = Vec::new();
         for (slug, dl) in &self.downloads {
             let g = dl.lock().unwrap_or_else(|e| e.into_inner());
@@ -1422,7 +1499,7 @@ impl DecompView {
                     if let Some(i) = self.slug_idx.get(&slug) {
                         let e = &self.entries[*i];
                         if preparation::profile(e).is_some() {
-                            self.prepare = Some(preparation::start(e, self.library.clone(), false));
+                            self.prepare = Some(preparation::start(e, self.library.clone(), false, self.locations.dir(&slug)));
                         }
                     }
                 }
@@ -1588,10 +1665,11 @@ fn is_archive(name: &str) -> bool {
 fn download_work(
     dl: &crate::emulation::emu_dl::Shared,
     e: &Entry,
+    dest: &Path,
 ) -> Result<String, String> {
     let agent = crate::emulation::emu_dl::agent();
     let first = match releases::pinned(&agent, e) {
-        Ok(release) => match stage_asset(dl, &e.slug, &release) {
+        Ok(release) => match stage_asset(dl, dest, &release) {
             Err(err) if err.contains("404") => err,
             result => return result,
         },
@@ -1601,15 +1679,17 @@ fn download_work(
     let rows = releases::github(&agent, &e.repo)
         .map_err(|err| format!("{} {} unavailable ({first}). Release lookup failed ({err}). Try Releases.", e.repo, e.version))?;
     let release = pick_release(&rows).ok_or("No published game build")?;
-    stage_asset(dl, &e.slug, release)
+    stage_asset(dl, dest, release)
 }
 
 fn stage_asset(
     dl: &crate::emulation::emu_dl::Shared,
-    slug: &str,
+    dest: &Path,
     release: &serde_json::Value,
 ) -> Result<String, String> {
-    let root = decomps_root().ok_or("Could not resolve the data directory")?;
+    let root = dest.parent().ok_or("Missing install folder")?;
+    locations::check_root(root)?;
+    locations::check_target(dest, false)?;
     use crate::emulation::emu_dl;
     use sha2::{Digest, Sha256};
     let assets = release["assets"].as_array().ok_or("Release missing files")?;
@@ -1621,9 +1701,10 @@ fn stage_asset(
         || !(is_archive(name) || name.to_ascii_lowercase().ends_with(if cfg!(windows) { ".exe" } else { ".appimage" })) {
         return Err("Manual installation required".into());
     }
-    let stage = root.join("dl_tmp").join(format!("{}-{}-{}", slug, std::process::id(),
-        chrono::Utc::now().timestamp_micros()));
-    std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(root).map_err(|e| format!("Cannot create {} ({e})",root.display()))?;
+    let stage = root.join(format!(".aes-{}-{}-{}", dest.file_name().unwrap().to_string_lossy(),
+        std::process::id(), chrono::Utc::now().timestamp_micros()));
+    std::fs::create_dir(&stage).map_err(|e| format!("Cannot download to {} ({e})",root.display()))?;
     let result = (|| {
         let path = stage.join(name);
         let tag = release["tag_name"].as_str().ok_or("Missing release tag")?;
@@ -1642,7 +1723,6 @@ fn stage_asset(
             let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
             if actual != expected { return Err("Release checksum mismatch".into()); }
         }
-        let dest = install_dir(slug).ok_or("Missing install folder")?;
         emu_dl::set(dl, "Installing...", 0.);
         let unpacked = stage.join("package");
         std::fs::create_dir(&unpacked).map_err(|e| e.to_string())?;
@@ -1655,7 +1735,8 @@ fn stage_asset(
         if find_exes(&src).is_empty() {
             return Err("No runnable game found in this package".into());
         }
-        emu_dl::copy_dir_contents(&src, &dest, "")?;
+        locations::check_target(dest, false)?;
+        emu_dl::copy_dir_contents(&src, dest, "")?;
         std::fs::write(dest.join(MARKER), format!("{date}\n{tag}")).map_err(|e| e.to_string())?;
         emu_dl::set(dl, "Done", 1.);
         Ok(dest.to_string_lossy().into_owned())
@@ -1675,49 +1756,68 @@ fn open_in_file_manager(dir: &Path) {
 }
 
 /// Cache path for a project's box art — `Decomps/covers/<slug>.png`.
-fn cover_cache(slug: &str) -> Option<PathBuf> {
-    decomps_root().map(|d| d.join("covers").join(format!("{slug}.png")))
+// Legacy covers/<slug>.png files came from unconstrained web searches.
+// Keep those files intact but never reuse them as verified project artwork.
+fn cover_cache(e: &Entry) -> Option<PathBuf> {
+    let mut identity = format!("{}|{}|{:?}|{}", e.console, e.name, e.year, e.cover_url);
+    // Keep existing caches unless board or edition evidence changes the lookup.
+    if let Some((system, title)) = aruangi::project_art_identity(&e.console, &e.name, &e.tags, &e.description)
+        && Some((system, title)) != aruangi::project_identity(&e.console, &e.name)
+    {
+        identity.push_str(&format!("|{system}|{title}"));
+    }
+    let key = crate::audio::stream_cache::hash_key(&identity);
+    Some(decomps_root()?.join("covers").join(format!("gi-{key:016x}")).join(format!("{}.png", e.slug)))
 }
 
-/// The cover worker: requests arrive per visible card, disk cache
-/// first. A decomps.net `cover_url` fetches the thumb directly
-/// (decode-validated); `boxart_bytes` on the search phrase is the
-/// fallback when there's no direct URL or it 404s. The row's decode
-/// pool owns pixels — the worker only reports whether a cover file
-/// now exists so the view can `set_cover` the item.
+enum CoverOutcome { Ready, Missing, Interrupted }
+
+struct CoverRequest {
+    slug: String,
+    identity: Option<(&'static str, String)>,
+    year: Option<u32>,
+    url: String,
+    file: PathBuf,
+}
+
+fn save_image(file: &Path, image: &[u8]) -> bool {
+    let Some(parent) = file.parent() else { return false };
+    let temp = file.with_extension(format!("{}.tmp",std::process::id()));
+    std::fs::create_dir_all(parent).is_ok() && std::fs::write(&temp, image).is_ok()
+        && std::fs::rename(temp, file).is_ok()
+}
+
 fn cover_work(
-    rx: mpsc::Receiver<(String, String, String, Option<PathBuf>)>,
-    tx: mpsc::Sender<(String, bool)>,
+    rx: std::sync::Arc<std::sync::Mutex<mpsc::Receiver<CoverRequest>>>,
+    tx: mpsc::Sender<(String, PathBuf, CoverOutcome)>,
     ctx: egui::Context,
 ) {
-    while let Ok((slug, url, query, cache)) = rx.recv() {
-        let bytes = if cache.as_ref().is_some_and(|f| f.is_file()) {
-            None
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(8))).build().new_agent();
+    loop {
+        let request = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+        let Ok(CoverRequest { slug, identity, year, url, file }) = request else { break };
+        let outcome = if file.is_file() {
+            CoverOutcome::Ready
         } else {
-            (!url.is_empty())
-                .then(|| crate::emulation::emu_meta::fetch_image(&url))
-                .flatten()
-                .or_else(|| {
-                    (!query.is_empty())
-                        .then(|| crate::emulation::emu_meta::boxart_bytes(&query))
-                        .flatten()
-                })
+            let result = identity.map_or(Ok(None), |(system, title)|
+                super::emu_meta::intelligence::project_images(&agent, system, &title, year));
+            match result {
+                Ok(Some((cover, art))) => {
+                    if let Some(bytes) = art { save_image(&file.with_extension("art.jpg"), &bytes); }
+                    if save_image(&file, &cover) { CoverOutcome::Ready } else { CoverOutcome::Interrupted }
+                }
+                _ if url.starts_with("https://") && std::env::var_os("ARUANGI_OFFLINE").is_none() => {
+                    // Only a thumbnail explicitly associated with this project can stand in.
+                    if super::emu_meta::fetch_image(&url).is_some_and(|b| save_image(&file, &b)) {
+                        CoverOutcome::Ready
+                    } else { CoverOutcome::Interrupted }
+                }
+                Err(()) => CoverOutcome::Interrupted,
+                Ok(None) => CoverOutcome::Missing,
+            }
         };
-        let ok = cache.as_ref().is_some_and(|f| f.is_file())
-            || bytes
-                .map(|b| {
-                    if let Some(f) = &cache {
-                        if let Some(d) = f.parent() {
-                            let _ = std::fs::create_dir_all(d);
-                        }
-                        let _ = std::fs::write(f, &b);
-                    }
-                    true
-                })
-                .unwrap_or(false);
-        if tx.send((slug, ok)).is_err() {
-            return;
-        }
+        if tx.send((slug, file, outcome)).is_err() { break; }
         ctx.request_repaint();
     }
 }
@@ -1760,6 +1860,10 @@ pub fn view(
     if !view.downloads.is_empty() && view.library.is_empty() {
         view.library = emu_cfg.games.values().flatten().map(PathBuf::from).collect();
     }
+    if !view.persisted_loaded && view.locations != emu_cfg.decomp_locations {
+        view.locations = emu_cfg.decomp_locations.clone();
+        view.refresh_installed();
+    }
     view.pump(ui.ctx());
 
     let band_h = if view.session.is_some() { crate::TRANSPORT_BAND_H * s } else { 0. };
@@ -1780,6 +1884,7 @@ pub fn view(
             Ok((slug, res)) => {
                 view.uninstall_rx = None;
                 view.uninstalling.remove(&slug);
+                if res.is_ok() { view.locations.installed_roots.remove(&slug); }
                 view.refresh_installed();
                 view.notice = Some(match res {
                     Ok(()) => format!("Uninstalled {slug}"),
@@ -1982,7 +2087,7 @@ pub fn view(
     let (work, strip, tiles) = browser::platform_layout(upper, s, reveal);
     if !covered {
         browser::strip(ui, view, strip, tiles, reveal, &mut emu_cfg.decomp_layout_mode,
-            alpha, content_interactive, s);
+            alpha, content_interactive && !view.details, s);
     }
     let mode = match emu_cfg.decomp_layout_mode {
         1 => Mode::VerticalGrid,
@@ -1990,34 +2095,13 @@ pub fn view(
         3 => Mode::TextList,
         _ => Mode::Carousel,
     };
-    let side = mode != Mode::Carousel && work.width() > 970.*s;
-    let heading = match view.tab {
-        DecompTab::Recent => "Recently played".into(),
-        DecompTab::Favorites => "Favorites".into(),
-        DecompTab::Latest => "Latest".into(),
-        DecompTab::Installed => "Installed".into(),
-        DecompTab::Kind(k) => tab_label(k).into(),
-        DecompTab::All if view.platforms.len()==1 => catalog::console_label(view.platforms.iter().next().unwrap()),
-        _ => "All Projects".to_string(),
-    };
-    let top = if mode == Mode::Carousel && view.tab == DecompTab::All { 0. } else { 62.*s };
-    if top > 0. && !covered {
-        painter.text(work.min+Vec2::new(28.,32.)*s,Align2::LEFT_CENTER,
-            &heading,crate::carousel::oxide::bold(&painter,30.*s),Color32::WHITE.gamma_multiply(alpha));
-    }
-    let flow = mode == Mode::Carousel;
-    let viewport = Rect::from_min_max(work.min + Vec2::Y * top, work.max);
-    let (grid,pane,card_scale) = if flow {
-        browser::flow_layout(viewport, s)
-    } else if side {
-        let split = work.right()-work.width()*0.355;
-        (Rect::from_min_max(work.min+Vec2::Y*top,Pos2::new(split,work.bottom())),
-         Rect::from_min_max(Pos2::new(split,work.top()),work.max).shrink(16.*s), s)
-    } else {
-        let split = work.bottom()-(98.*s).min(work.height()*0.23);
-        (Rect::from_min_max(work.min+Vec2::Y*top,Pos2::new(work.right(),split)),
-         Rect::from_min_max(Pos2::new(work.left(),split),work.max), s)
-    };
+    let side = mode == Mode::TextList;
+    view.cards.set_album_title(&view.heading());
+    let viewport = work;
+    let (grid, actions, card_scale) = browser::flow_layout(viewport, s);
+    let pane = if side {
+        Rect::from_min_max(Pos2::new(work.left()+work.width()*0.51, work.bottom()-138.*card_scale), work.max)
+    } else { actions };
     let browse = content_interactive && !view.filter_open && !view.details && view.exe_prompt.is_none();
 
     // --- Filter drawer (EQ-style damped reveal) -------------------
@@ -2045,9 +2129,10 @@ pub fn view(
     // Never smaller than the pane — the open drawer covers the whole
     // selected-entry area, extending over the list only when the
     // options need more room.
-    let drawer_full = filter_drawer_height(&painter, view, upper.width(), upper.height(), s)
-        .max(160.*s)
-        .min(upper.height());
+    let filter_scale = s.min(work.width()/1120.).min(work.height()/430.);
+    let drawer_full = filter_drawer_height(&painter, view, work.width(), work.height(), filter_scale)
+        .max(160.*filter_scale)
+        .min(work.height());
     let drawer = Rect::from_min_max(
         Pos2::new(work.min.x, work.max.y - drawer_full * filter_t),
         work.max,
@@ -2056,23 +2141,23 @@ pub fn view(
     // Lazy cover fetches — the list reports which items are on
     // screen; the worker caches bytes to disk and `set_cover` swaps
     // the source into the row's decode pool when one lands.
-    let featured = view.platform_tiles.iter().flat_map(|t| t.covers.iter().take(1))
-        .filter_map(|src| match src {
-            CoverSrc::File(f) => f.file_stem().map(PathBuf::from),
-            _ => None,
-        });
-    for p in view.cards.onscreen_paths(&view.search.text).into_iter().chain(featured) {
-        let slug = p.to_string_lossy().into_owned();
-        if !view.cover_requested.insert(slug.clone())
-            || cover_cache(&slug).is_some_and(|c| c.is_file())
-        {
-            continue;
-        }
-        if let Some(&ei) = view.slug_idx.get(&slug) {
-            let e = &view.entries[ei];
-            let _ = view
-                .cover_req_tx
-                .send((slug, e.cover_url.clone(), e.cover_q.clone(), cover_cache(&e.slug)));
+    let featured = std::mem::take(&mut view.album_requests);
+    let focused = view.cards.focused_path(&view.search.text);
+    for p in focused.iter().cloned().chain(view.cards.onscreen_paths(&view.search.text)).chain(featured) {
+        let Some(&ei) = view.slug_idx.get(p.to_string_lossy().as_ref()) else { continue };
+        let e = &view.entries[ei];
+        let Some(file) = cover_cache(e) else { continue };
+        if !view.cover_requested.insert(file.clone()) || file.is_file() { continue; }
+        if view.cover_req_tx.send(CoverRequest {
+            slug: e.slug.clone(),
+            identity: aruangi::project_art_identity(&e.console, &e.name, &e.tags, &e.description)
+                .map(|(key, name)| (key, name.to_owned())),
+            year: e.year.or_else(|| e.name.strip_suffix(')')?.rsplit_once(" (")?.1.parse().ok()
+                .filter(|y| (1950..=2100).contains(y))),
+            url: e.cover_url.clone(), file: file.clone(),
+        }).is_ok() {
+            view.cover_pending.insert(file);
+            if view.cover_pending.len() == 1 { ui.ctx().request_repaint(); }
         }
     }
     // Card status markers — the widget paints the dot + the download
@@ -2081,7 +2166,7 @@ pub fn view(
         let installed = &view.installed;
         let remote = &view.remote;
         let dls = &view.downloads;
-        view.cards.update_markers(&move |p| {
+        view.cards.update_markers(&|p| {
             let slug = p.to_string_lossy();
             if let Some(dl) = dls.get(slug.as_ref()) {
                 let g = dl.lock().unwrap_or_else(|e| e.into_inner());
@@ -2089,6 +2174,9 @@ pub fn view(
                     Some(Color32::from_rgb(70, 130, 200)),
                     Some(g.frac.clamp(0.0, 1.0)),
                 );
+            }
+            if view.missing_data.contains(slug.as_ref()) || view.installed_exes.get(slug.as_ref()).is_some_and(Vec::is_empty) {
+                return (Some(Color32::from_rgb(240, 145, 110)), None);
             }
             let stamp = installed.get(slug.as_ref()).and_then(|s| s.as_deref());
             match card_action(stamp, remote.get(slug.as_ref())) {
@@ -2099,7 +2187,6 @@ pub fn view(
         });
     }
 
-    let focused = view.cards.focused_path(&view.search.text);
     // The card menu's "Uninstall" shows only on installed slugs —
     // the stamp cache is already fresh enough for menu state.
     view.cards.decomp_available = view.remote.iter()
@@ -2129,14 +2216,12 @@ pub fn view(
     // The artwork now has its own bounds. Retain the user's offset relative
     // to the old center, leaving a little room for the reflection.
     let mut card_cfg = cfg.clone();
-    if flow {
-        card_cfg.vertical_offset += 130.;
-    }
+    card_cfg.vertical_offset += 130.;
     let action = if !covered {
         view.cards.ui(
             ui,
             // The caption and index use the full view. Only the covers use the shorter grid.
-            if flow { viewport } else { grid },
+            viewport,
             grid,
             &mut view.row,
             focused.as_deref(),
@@ -2165,7 +2250,7 @@ pub fn view(
             view.activate_slug(&p.to_string_lossy());
         }
         carousel::Action::OpenFolder(p) => {
-            if let Some(dir) = install_dir(&p.to_string_lossy()) {
+            if let Some(dir) = view.locations.dir(&p.to_string_lossy()) {
                 open_in_file_manager(&dir);
             }
         }
@@ -2183,7 +2268,7 @@ pub fn view(
             let slug = p.to_string_lossy().into_owned();
             if let Some(&i) = view.slug_idx.get(&slug) {
                 let e = view.entries[i].clone();
-                if let Some(dir) = install_dir(&slug) {
+                if let Some(dir) = view.locations.dir(&slug) {
                     view.edit_executables(&e, &dir);
                 }
             }
@@ -2198,7 +2283,7 @@ pub fn view(
             .as_deref()
             .and_then(|p| view.slug_idx.get(&*p.to_string_lossy()).copied());
         if !view.details && !picking {
-            browser::panel(ui,view,pane,sel_idx,side,flow,alpha,browse,s);
+            browser::panel(ui,view,pane,sel_idx,alpha,browse,card_scale);
         }
         if sel_idx.is_none() {
             let msg = if view.catalog_loading { "Checking releases..." } else if view.tab == DecompTab::Recent {
@@ -2207,18 +2292,17 @@ pub fn view(
             else { "No matching projects" };
             painter.text(grid.center(),Align2::CENTER_CENTER,msg,FontId::proportional(24.*s), Color32::LIGHT_GRAY.gamma_multiply(alpha));
         }
-        if view.details && !picking {
-            let (overlay, size) = project_panel(&painter, work, s, alpha);
-            info_pane(ui,overlay,view,sel_idx,alpha,content_interactive,size);
-            if project_close(ui, overlay, size, alpha) && content_interactive {
-                view.details = false;
-            }
+        if view.details && sel_idx.is_none() { view.details = false; }
+        if view.details && !picking && let Some(i) = sel_idx {
+            info_pane(ui, work, view, i, alpha, content_interactive, s);
         }
 
         // The drawer paints last, over the pane — it slides up from the
         // footer separator and covers whatever sits behind it.
         if filter_t > 0.001 {
-            painter.rect_filled(drawer, 0.0, crate::BAND_BG.gamma_multiply(alpha));
+            painter.rect_filled(drawer, 0.0, crate::home_dock::surface(247).gamma_multiply(alpha));
+            crate::carousel::oxide::sheen(&painter,drawer,0.,Color32::from_white_alpha(14).gamma_multiply(alpha),
+                Color32::from_black_alpha(42).gamma_multiply(alpha));
             painter.hline(
                 drawer.min.x..=drawer.max.x,
                 drawer.min.y,
@@ -2227,7 +2311,7 @@ pub fn view(
                     Color32::from_white_alpha((51.0 * alpha) as u8),
                 ),
             );
-            filter_drawer(ui, &painter, drawer, drawer_full, view, alpha, content_interactive, s);
+            filter_drawer(ui, &painter, drawer, drawer_full, view, alpha, content_interactive, filter_scale);
         }
 
         // The item search pill — docked in the top-right corner with a
@@ -2237,6 +2321,11 @@ pub fn view(
             view.search.ui(ui,content.right()-18.*s,upper.top()+24.*s,"Search projects",
                 true,false,alpha,browse,s);
         }
+    }
+
+    if emu_cfg.decomp_locations != view.locations {
+        emu_cfg.decomp_locations = view.locations.clone();
+        view.settings_dirty = true;
     }
 
     if view.cap_t > 0.0 {
@@ -2496,8 +2585,13 @@ pub fn view(
         return;
     }
     let Some(slug) = view.exe_prompt.as_ref().map(|pk| pk.slug.clone()) else { return };
-    ui.interact(content, ui.scope_id().with("decomp-pick-scrim"), Sense::click());
-    let (panel, k) = project_panel(&painter, if covered {content} else {work}, s, alpha);
+    let area = if covered {content} else {work};
+    let mut picker = ui.new_child(egui::UiBuilder::new().id_salt("project-picker").max_rect(area));
+    picker.set_opacity(alpha);
+    let ui = &mut picker;
+    let (outer,k,dismiss) = project_panel(ui,area,s,"Choose executables",Vec2::new(970.,522.),view.cards.gamepad_icon);
+    let panel = Rect::from_min_max(outer.min+Vec2::Y*74.*k,outer.max);
+    let painter = ui.painter().clone();
     let slot = project_cover(ui, view, &slug, panel, k, alpha);
     let mut picker_out = 0u8;
     if let Some(pk) = view.exe_prompt.as_mut() {
@@ -2506,11 +2600,9 @@ pub fn view(
         let width = panel.right() - 42.*k - x;
         let at = |y: f32| Pos2::new(x, panel.top() + y*k);
         let muted = Color32::from_rgb(195,216,236).gamma_multiply(alpha);
-        painter.text(at(64.), Align2::LEFT_CENTER, "Choose executables", bold(&painter,29.*k),
-            Color32::WHITE.gamma_multiply(alpha));
-        let font = FontId::proportional(20.*k);
+        let font = bold(&painter,26.*k);
         let title = crate::ellipsize(&painter,&pk.name,&font,width);
-        painter.text(at(102.),Align2::LEFT_CENTER,title,font,muted);
+        painter.text(at(81.),Align2::LEFT_CENTER,title,font,muted);
         for (y, label) in [(154., "Play executable"),(251., "Launcher executable (optional)")] {
             painter.text(at(y),Align2::LEFT_CENTER,label,bold(&painter,18.*k),muted);
         }
@@ -2535,7 +2627,7 @@ pub fn view(
             picker_out = 1;
         }
         if pane_button(ui,&painter,cancel,"pick-cancel","Cancel",true,interactive,alpha,k)
-            || (project_close(ui,panel,k,alpha) && interactive) {
+            || (dismiss && interactive) {
             picker_out = 2;
         }
     }
@@ -2969,53 +3061,27 @@ fn draw_capture(
     }
 }
 
-/// `painter.layout_job` equivalent — the card painter doesn't carry
-/// a Ui, so lay the title job out through the painter's context.
-fn ui_fonts_job(painter: &egui::Painter, job: egui::text::LayoutJob) -> std::sync::Arc<egui::Galley> {
-    painter.ctx().fonts_mut(|f| f.layout_job(job))
-}
-
-// ---- Selected-entry info pane ---------------------------------------------
-
-fn project_panel(painter: &egui::Painter, work: Rect, scale: f32, alpha: f32) -> (Rect,f32) {
-    use crate::carousel::oxide::sheen;
-    let s = (scale * 1.15).min(work.width()/1040.).min(work.height()/504.).max(0.01);
-    let pane = Rect::from_center_size(work.center(),Vec2::new(970.,448.)*s);
-    painter.rect_filled(work,0.,Color32::from_rgba_unmultiplied(2,7,13,(208.*alpha) as u8));
-    let radius = 30.*s;
-    let ice = crate::song_tint(painter.ctx()).unwrap_or(Color32::from_rgb(155,218,255));
-    for (width, strength) in [(25.,0.035),(12.,0.06),(5.,0.12)] {
-        painter.rect_stroke(pane,radius,Stroke::new(width*s,ice.gamma_multiply(strength*alpha)),StrokeKind::Middle);
+// Shared charcoal glass frame for Details and the executable picker.
+fn project_panel(ui: &mut egui::Ui, work: Rect, scale: f32, title: &str,
+    size: Vec2, icon: Option<egui::TextureId>) -> (Rect, f32, bool) {
+    ui.interact(work, ui.scope_id().with("block"), Sense::click());
+    let (panel, k, dismiss) = crate::audio_ui::panel(ui, work, size, scale, title);
+    crate::tag_editor::scale_style(ui.style_mut(), k);
+    super::mapping::ice_controls(ui, 10.*k);
+    if let Some(icon) = icon {
+        ui.painter().image(icon, Rect::from_min_size(panel.min + Vec2::new(25.,19.)*k, Vec2::splat(36.*k)),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.,1.)), Color32::WHITE);
     }
-    sheen(&painter,pane,radius,Color32::from_rgba_unmultiplied(34,53,71,237).gamma_multiply(alpha),
-        Color32::from_rgba_unmultiplied(8,17,29,245).gamma_multiply(alpha));
-    painter.rect_stroke(pane,radius,Stroke::new(1.5*s,ice.gamma_multiply(0.8*alpha)),StrokeKind::Inside);
-
-    (pane,s)
-}
-
-fn project_close(ui: &egui::Ui, overlay: Rect, size: f32, alpha: f32) -> bool {
-    let painter = ui.painter();
-    let c = overlay.right_top()+Vec2::new(-38.,35.)*size;
-    let close = Rect::from_center_size(c,Vec2::splat(44.*size));
-    let x = ui.interact(close,ui.scope_id().with("detail-close"),Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    for sign in [-1.,1.] {
-        let v = Vec2::new(8.,8.*sign)*size;
-        painter.line_segment([c-v,c+v],Stroke::new(1.7*size,if x.hovered() {
-            crate::song_tint(painter.ctx()).unwrap_or(Color32::from_rgb(115,215,255))
-        } else { Color32::WHITE }.gamma_multiply(alpha)));
-    }
-    x.clicked()
+    (panel, k, dismiss)
 }
 
 fn project_cover(ui: &egui::Ui, view: &mut DecompView, slug: &str, pane: Rect, s: f32, alpha: f32) -> Rect {
     let painter = ui.painter();
     let pad_x = 42.*s;
-    let ice = crate::song_tint(painter.ctx()).unwrap_or(Color32::from_rgb(155,218,255));
+    let ice = Color32::from_white_alpha(150);
     let slot = Rect::from_min_size(pane.min+Vec2::splat(pad_x), Vec2::new(258.,364.)*s);
     painter.rect_filled(slot,12.*s, Color32::from_black_alpha(65));
-    let pane_tex = cover_cache(slug)
+    let pane_tex = view.slug_idx.get(slug).and_then(|&i| cover_cache(&view.entries[i]))
         .filter(|c| c.is_file())
         .and_then(|c| view.row.cover_tex(ui.ctx(), &CoverSrc::File(c)));
     if let Some(tex) = &pane_tex {
@@ -3031,406 +3097,183 @@ fn project_cover(ui: &egui::Ui, view: &mut DecompView, slug: &str, pane: Rect, s
     slot
 }
 
-/// Floating project details over the current library layout.
-fn info_pane(
-    ui: &mut egui::Ui,
-    pane: Rect,
-    view: &mut DecompView,
-    e_idx: Option<usize>,
-    alpha: f32,
-    interactive: bool,
-    s: f32,
-) {
-    let painter = ui.painter().clone();
-    use crate::carousel::oxide::bold;
-    let ice = crate::song_tint(painter.ctx()).unwrap_or(Color32::from_rgb(155,218,255));
-    let e = e_idx.map(|i| view.entries[i].clone());
-    let Some(e) = e else {
-        painter.text(
-            pane.center(),
-            Align2::CENTER_CENTER,
-            "Select a project — its details and actions show here",
-            FontId::proportional(13.0 * s),
-            Color32::from_gray(140).gamma_multiply(alpha),
-        );
-        return;
-    };
-
-    // The pane needs the cover even when the card itself scrolled
-    // out of view.
-    if !cover_cache(&e.slug).is_some_and(|c| c.is_file())
-        && view.cover_requested.insert(e.slug.clone())
-    {
-        let _ = view.cover_req_tx.send((
-            e.slug.clone(),
-            e.cover_url.clone(),
-            e.cover_q.clone(),
-            cover_cache(&e.slug),
-        ));
-    }
-
-    let pad_x = 42.0 * s;
-    let dir = install_dir(&e.slug);
-    let stamp = view.installed.get(&e.slug).cloned().flatten();
-    let disp = dir
-        .as_deref()
-        .and_then(installed_release)
-        .or_else(|| stamp.clone());
-    let act = card_action(stamp.as_deref(), view.remote.get(&e.slug));
-    let dl = view.downloads.get(&e.slug).cloned();
-    let installed = stamp.is_some();
-    let (status_txt, status_c) = if let Some(dl) = &dl {
-        (
-            dl.lock().unwrap_or_else(|e| e.into_inner()).stage.clone(),
-            Color32::from_rgb(120, 180, 255),
-        )
-    } else {
-        match (disp.as_deref(), act) {
-            (Some(st), Action::Update) => (
-                format!("Installed · {st} — update available"),
-                Color32::from_rgb(255, 190, 90),
-            ),
-            (Some(st), _) => (
-                format!("Installed · {st}"),
-                Color32::from_rgb(120, 200, 120),
-            ),
-            (None, _) if e.repo.is_empty() => (
-                "Listed — no repository yet".to_string(),
-                Color32::from_gray(150),
-            ),
-            (None, _) => (releases::availability(&e).err().or_else(||view.notice.clone())
-                .unwrap_or_else(|| format!("{}  ·  {}",releases::host_label(), e.version)), ice),
+impl DecompView {
+    // All layouts and Details use the same release and setup gates.
+    fn primary_ops(&self, e: &Entry) -> Vec<(&'static str, PaneOp)> {
+        if self.downloads.contains_key(&e.slug) || self.uninstalling.contains(&e.slug) {
+            return vec![];
         }
-    };
-
-    let slot = project_cover(ui,view,&e.slug,pane,s,alpha);
-    let tx = slot.right() + 36.*s;
-    let tw = pane.right() - pad_x - tx;
-    let bh = 49.*s;
-    let gap = 10.0 * s;
-    let row_top = slot.bottom() - bh;
-    let mut ty = pane.top() + 82.*s;
-    let lh = 30.*s;
-    let font = bold(&painter,29.*s);
-    let title = crate::ellipsize(&painter,&e.name,&font,tw);
-    let bounds = painter.text(Pos2::new(tx,ty),Align2::LEFT_CENTER,title,font,Color32::WHITE.gamma_multiply(alpha));
-    ui.interact(bounds,ui.scope_id().with("detail-title"),Sense::hover()).on_hover_text(&e.name);
-    ty += 41.*s;
-    let mut subtitle = format!("{}   ·   {}",catalog::console_label(&e.console),e.kind.label());
-    if e.ai { subtitle.push_str("   ·   AI-assisted"); }
-    if e.abandoned { subtitle.push_str("   ·   Abandoned"); }
-    else if let Some((flag,_)) = catalog::status_label(&e.status) {
-        subtitle.push_str(&format!("   ·   {flag}"));
-    }
-    let font = FontId::proportional(20.*s);
-    painter.text(Pos2::new(tx,ty),Align2::LEFT_CENTER,crate::ellipsize(&painter,&subtitle,&font,tw),
-        font,Color32::from_rgb(202,221,238).gamma_multiply(alpha));
-    ty += 46.*s;
-
-    let mut link_clicks: Vec<String> = Vec::new();
-    if !e.repo.is_empty() {
-        let g = painter.layout_no_wrap(
-            crate::ellipsize(&painter,&e.repo,&FontId::proportional(20.*s),tw-105.*s),
-            FontId::proportional(20.*s),
-            Color32::from_rgb(120, 180, 255),
-        );
-        let rr = Rect::from_min_size(Pos2::new(tx, ty - g.size().y * 0.5), g.size());
-        let resp = if interactive {
-            ui.interact(rr, ui.scope_id().with("decomp-pane-repo"), Sense::click())
-        } else {
-            ui.interact(rr, ui.scope_id().with("decomp-pane-repo"), Sense::hover())
-        };
-        let col = if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            Color32::from_rgb(170, 210, 255)
-        } else {
-            Color32::from_rgb(120, 180, 255)
-        };
-        painter.galley(rr.min, g, col.gamma_multiply(alpha));
-        if resp.clicked() {
-            link_clicks.push(format!("https://github.com/{}", e.repo));
-        }
-        let mut lx = rr.max.x + 14.0 * s;
-        if !e.homepage.is_empty() {
-            let hg = painter.layout_no_wrap(
-                "homepage".to_string(),
-                FontId::proportional(13.0 * s),
-                Color32::from_rgb(120, 180, 255),
-            );
-            let hr = Rect::from_min_size(Pos2::new(lx, ty - hg.size().y * 0.5), hg.size());
-            let resp = if interactive {
-                ui.interact(hr, ui.scope_id().with("decomp-pane-home"), Sense::click())
+        let mut ops = Vec::new();
+        let available = self.remote.get(&e.slug).is_some_and(|r| r.err.is_none());
+        if self.installed.get(&e.slug).is_some_and(Option::is_some) {
+            if self.missing_program(e) {
+                if available { ops.push(("Repair", PaneOp::Download)); }
+                else { ops.push(("Releases", PaneOp::Releases)); }
             } else {
-                ui.interact(hr, ui.scope_id().with("decomp-pane-home"), Sense::hover())
-            };
-            let col = if resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                Color32::from_rgb(170, 210, 255)
-            } else {
-                Color32::from_rgb(120, 180, 255)
-            };
-            painter.galley(hr.min, hg, col.gamma_multiply(alpha));
-            if resp.clicked() {
-                link_clicks.push(e.homepage.clone());
-            }
-            lx = hr.max.x + 14.0 * s;
-        }
-        // First couple of curated links ride the same row.
-        for (label, url) in e.links.iter().take(2) {
-            let lg = painter.layout_no_wrap(
-                label.clone(),
-                FontId::proportional(13.0 * s),
-                Color32::from_rgb(120, 180, 255),
-            );
-            if lx + lg.size().x > tx + tw {
-                break;
-            }
-            let lr = Rect::from_min_size(Pos2::new(lx, ty - lg.size().y * 0.5), lg.size());
-            let resp = if interactive {
-                ui.interact(lr, ui.scope_id().with(("decomp-pane-link", url)), Sense::click())
-            } else {
-                ui.interact(lr, ui.scope_id().with(("decomp-pane-link", url)), Sense::hover())
-            };
-            let col = if resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                Color32::from_rgb(170, 210, 255)
-            } else {
-                Color32::from_rgb(120, 180, 255)
-            };
-            painter.galley(lr.min, lg, col.gamma_multiply(alpha));
-            if resp.clicked() {
-                link_clicks.push(url.clone());
-            }
-            lx = lr.max.x + 14.0 * s;
-        }
-    }
-    ty += lh;
-
-    // Meta — year · dev · author · toolchain · progress, one line.
-    let mut meta: Vec<String> = Vec::new();
-    if let Some(yr) = e.year {
-        meta.push(yr.to_string());
-    }
-    if !e.developer.is_empty() {
-        meta.push(e.developer.clone());
-    }
-    if !e.author.is_empty() && e.author != e.developer {
-        meta.push(e.author.clone());
-    }
-    if !e.toolchain.is_empty() {
-        meta.push(e.toolchain.clone());
-    }
-    if let Some(p) = e.progress {
-        meta.push(format!("{p}%"));
-    }
-    if let Some(st) = e.stars {
-        meta.push(format!("★ {st}"));
-    }
-    if !e.language.is_empty() {
-        meta.push(e.language.clone());
-    }
-    if !meta.is_empty() {
-        painter.text(
-            Pos2::new(tx, ty),
-            Align2::LEFT_CENTER,
-            crate::ellipsize(
-                &painter,
-                &meta.join("  ·  "),
-                &FontId::proportional(13.5 * s),
-                tw,
-            ),
-            FontId::proportional(13.5 * s),
-            Color32::from_gray(150).gamma_multiply(alpha),
-        );
-        ty += lh;
-    }
-
-    // Description — wrapped, up to two lines with ellipsis.
-    if !e.description.is_empty() {
-        let mut job = egui::text::LayoutJob::default();
-        job.wrap = egui::text::TextWrapping {
-            max_width: tw,
-            max_rows: 2,
-            break_anywhere: false,
-            overflow_character: Some('…'),
-        };
-        job.append(
-            &e.description,
-            0.0,
-            egui::text::TextFormat::simple(
-                FontId::proportional(18.0 * s),
-                Color32::PLACEHOLDER,
-            ),
-        );
-        let g = ui_fonts_job(&painter, job);
-        painter.galley(
-            Pos2::new(tx, ty - 8.0 * s),
-            g.clone(),
-            Color32::from_gray(205).gamma_multiply(alpha),
-        );
-        ty += g.size().y + 5.0 * s;
-    }
-
-    // Setup requirements — amber, what the user needs to supply.
-    if !e.requirements.is_empty() && ty + lh < row_top - 25.0 * s {
-        painter.text(
-            Pos2::new(tx, ty),
-            Align2::LEFT_CENTER,
-            crate::ellipsize(
-                &painter,
-                &format!("Setup: {}", e.requirements),
-                &FontId::proportional(13.5 * s),
-                tw,
-            ),
-            FontId::proportional(13.5 * s),
-            Color32::from_rgb(235, 190, 120).gamma_multiply(alpha),
-        );
-        ty += lh;
-    }
-
-    // Tags ride the last line when there's room.
-    if !e.tags.is_empty() && ty + lh < row_top - 25.0 * s {
-        painter.text(
-            Pos2::new(tx, ty),
-            Align2::LEFT_CENTER,
-            crate::ellipsize(
-                &painter,
-                &e.tags.join("  ·  "),
-                &FontId::proportional(12.5 * s),
-                tw,
-            ),
-            FontId::proportional(12.5 * s),
-            Color32::from_gray(120).gamma_multiply(alpha),
-        );
-    }
-
-    // --- Action row (bottom of the info column) -------------------
-    let status_width = tw;
-    let (status_txt, status_c) = if installed && dl.is_none()
-        && let Some(message) = view.notice.as_ref().filter(|m| m.starts_with("Could not start")
-            || m.starts_with("Close the game") || m.starts_with("Wait for the installation"))
-    {
-        (message.clone(), Color32::from_rgb(255,190,90))
-    } else { (status_txt,status_c) };
-    if !status_txt.is_empty() {
-        painter.text(
-            Pos2::new(tx, row_top - 22.0 * s),
-            Align2::LEFT_BOTTOM,
-            crate::ellipsize(
-                &painter,
-                &status_txt,
-                &FontId::proportional(18.0 * s),
-                status_width,
-            ),
-            FontId::proportional(18.0 * s),
-            status_c.gamma_multiply(alpha),
-        );
-    }
-    let mut bx = tx;
-    if let Some(dl) = &dl {
-        let g = dl.lock().unwrap_or_else(|e| e.into_inner());
-        let btn = Rect::from_min_size(Pos2::new(bx, row_top), Vec2::new(170.0 * s, bh));
-        painter.rect_filled(
-            btn,
-            CornerRadius::same((bh * 0.5).round() as u8),
-            Color32::from_white_alpha((10.0 * alpha) as u8),
-        );
-        let fill_w = (btn.width() * g.frac.clamp(0.0, 1.0)).max(0.0);
-        if fill_w > 1.0 {
-            let mut fr = btn;
-            fr.max.x = fr.min.x + fill_w;
-            painter.rect_filled(
-                fr,
-                CornerRadius::same((bh * 0.5).round() as u8),
-                Color32::from_rgb(70, 130, 200).gamma_multiply(0.8 * alpha),
-            );
-        }
-        painter.text(
-            btn.center(),
-            Align2::CENTER_CENTER,
-            crate::ellipsize(
-                &painter,
-                &g.stage,
-                &FontId::proportional(13.0 * s),
-                btn.width() - 12.0 * s,
-            ),
-            FontId::proportional(13.0 * s),
-            Color32::from_gray(220).gamma_multiply(alpha),
-        );
-        ui.ctx().request_repaint();
-    } else {
-        let mut ops: Vec<(&str, PaneOp, bool)> = Vec::new();
-        if e.repo.is_empty() && !installed {
-            ops.push(("No repository", PaneOp::Download, false));
-        } else {
-            ops.push(match act {
-                Action::Install => ("Install", PaneOp::Download, releases::availability(&e).is_ok()),
-                _ => ("Play", PaneOp::Play, true),
-            });
-            // A configured setup launcher gets its own button next
-            // to Play — chosen via the exe picker on multi-exe
-            // installs.
-            if installed
-                && view
-                    .bins
-                    .get(&e.slug)
-                    .is_some_and(|b| !b.launcher.is_empty())
-            {
-                ops.push(("Launcher", PaneOp::Launcher, true));
-            }
-            if installed {
-                if view.installed_exes.get(&e.slug).is_some_and(|v| v.len() > 1) {
-                    ops.push(("Choose executables", PaneOp::ChooseExe, true));
+                if !self.missing_data.contains(&e.slug) { ops.push(("Play", PaneOp::Play)); }
+                if self.update_available(e) { ops.push(("Update", PaneOp::Download)); }
+                if preparation::profile(e).is_some() && self.prepare.is_none() {
+                    ops.push(("Locate game", PaneOp::Locate));
                 }
-                ops.push(("Open folder", PaneOp::OpenFolder, true));
-                // The worker-delete sets this — the button dims to
-                // "Uninstalling…" so a second click can't queue a
-                // confirm for a tree already going away.
-                ops.push(if view.uninstalling.contains(&e.slug) {
-                    ("Uninstalling…", PaneOp::Uninstall, false)
-                } else {
-                    ("Uninstall", PaneOp::Uninstall, true)
-                });
             }
-            if act == Action::Update {
-                ops.push(("Update", PaneOp::Download, true));
-            }
+        } else if available {
+            ops.push(("Install", PaneOp::Download));
+        } else if !e.repo.is_empty() {
+            ops.push(("Releases", PaneOp::Releases));
         }
-        if !installed { ops.push(("Releases", PaneOp::Releases, true)); }
-        // Keep a single row and allocate space in proportion to each label.
-        let count = ops.len();
-        let weights: f32 = ops.iter().map(|(label,_,_)| label.len() as f32 + 7.).sum();
-        let unit = (tw - gap * (count - 1) as f32) / weights;
-        for (label, op, enabled) in ops {
-            let width = if count <= 3 { 188.*s } else { (label.len() as f32 + 7.) * unit };
-            let btn =
-                Rect::from_min_size(Pos2::new(bx, row_top), Vec2::new(width, bh));
-            if pane_button(
-                ui, &painter, btn, label, label, enabled, interactive, alpha, s,
-            ) {
-                run_pane_op(ui.ctx(), view, &e, &dir, op);
-            }
-            bx += width + gap;
-        }
+        ops
     }
-    // CC BY-SA attribution for the upstream dataset docks to the
-    // pane's bottom-right corner, clear of the action row.
-    painter.text(
-        Pos2::new(pane.max.x - pad_x, pane.max.y - 12.0 * s),
-        Align2::RIGHT_BOTTOM,
-        "Catalog data: recompendium.com · CC BY-SA 4.0",
-        FontId::proportional(11.0 * s),
-        Color32::from_gray(100).gamma_multiply(alpha),
-    );
-    for url in link_clicks {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+
+    fn project_status(&self, e: &Entry) -> String {
+        if let Some(dl) = self.downloads.get(&e.slug) {
+            let g = dl.lock().unwrap_or_else(|e| e.into_inner());
+            return format!("{}   {:.0}%", g.stage, g.frac*100.);
+        }
+        if self.uninstalling.contains(&e.slug) { return "Uninstalling…".into(); }
+        if let Some(tag) = self.versions.get(&e.slug) {
+            let mut line = format!("Installed  {tag}");
+            if self.update_available(e) { line.push_str(&format!("   →   {}", e.version)); }
+            if self.missing_program(e) { line.push_str("   ·   Missing executable"); }
+            else if self.missing_data.contains(&e.slug) { line.push_str("   ·   Game file required"); }
+            return line;
+        }
+        if let Some(err) = self.remote.get(&e.slug).and_then(|r| r.err.as_ref()) { return err.clone(); }
+        format!("{}   ·   {}   ·   {}", releases::host_label(), e.version, browser::activity(e))
     }
 }
 
-/// What the pane's buttons do — kept separate from `Action` since
-/// Play is pane-only.
+fn info_pane(parent: &mut egui::Ui, work: Rect, view: &mut DecompView, i: usize,
+    alpha: f32, interactive: bool, scale: f32) {
+    use crate::carousel::oxide::bold;
+    use egui::{RichText, UiBuilder};
+    let e = &view.entries[i];
+    let mut ui = parent.new_child(UiBuilder::new().id_salt(("project-details", &e.slug)).max_rect(work));
+    ui.set_opacity(alpha);
+    if !interactive { ui.disable(); }
+    let (pane,k,close) = project_panel(&mut ui,work,scale,"Project details",Vec2::new(1080.,716.),view.cards.gamepad_icon);
+    if close { view.details = false; return; }
+    let e = e.clone();
+    let dir = view.locations.dir(&e.slug);
+    let installed = view.versions.contains_key(&e.slug);
+    let p = ui.painter().clone();
+    let muted = Color32::from_gray(198);
+    project_cover(&ui,view,&e.slug,pane.translate(Vec2::Y*89.*k),k,1.);
+    let at = |x,y| pane.min+Vec2::new(x,y)*k;
+    let heading = Rect::from_min_max(at(336.,95.),at(1040.,141.));
+    let font = bold(&p,30.*k);
+    p.text(heading.left_center(),Align2::LEFT_CENTER,crate::ellipsize(&p,&e.name,&font,heading.width()),font,Color32::WHITE);
+    ui.interact(heading,ui.scope_id().with("project-title"),Sense::hover()).on_hover_text(&e.name);
+    let mut meta = vec![catalog::console_label(&e.console),e.kind.label().to_string()];
+    if let Some((flag,_)) = catalog::status_label(&e.status) { meta.push(flag.into()); }
+    if e.ai { meta.push("AI-assisted".into()); }
+    if e.abandoned { meta.push("Abandoned".into()); }
+    let font = FontId::proportional(20.*k);
+    p.text(at(336.,157.),Align2::LEFT_CENTER,crate::ellipsize(&p,&meta.join("   ·   "),&font,heading.width()),font,muted);
+    let body = Rect::from_min_max(at(336.,188.),at(1040.,525.));
+    let mut detail = ui.new_child(UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
+    detail.set_clip_rect(body.intersect(ui.clip_rect()));
+    egui::ScrollArea::vertical().id_salt("notes").auto_shrink([false,false]).show(&mut detail, |ui| {
+        ui.set_max_width(ui.available_width()-12.*k);
+        let mut fields = vec![];
+        if let Some(year) = e.year { fields.push(year.to_string()); }
+        for label in [&e.developer,&e.author,&e.toolchain,&e.language,&e.license] {
+            if !label.is_empty() && !fields.contains(label) { fields.push(label.clone()); }
+        }
+        if let Some(progress) = e.progress { fields.push(format!("{progress}% complete")); }
+        if let Some(stars) = e.stars { fields.push(format!("{stars} stars")); }
+        if !fields.is_empty() { ui.label(RichText::new(fields.join("   ·   ")).color(muted).size(17.*k)); }
+        ui.horizontal_wrapped(|ui| {
+            if !e.repo.is_empty() {
+                ui.hyperlink_to(&e.repo,format!("https://github.com/{}",e.repo));
+            }
+            if e.homepage.starts_with("https://") { ui.hyperlink_to("Website",&e.homepage); }
+            for (name,url) in &e.links {
+                if url.starts_with("https://") { ui.hyperlink_to(name,url); }
+            }
+        });
+        let mut section = |label: &str, body: &str| {
+            if body.is_empty() { return; }
+            ui.add_space(12.*k);
+            ui.label(RichText::new(label).size(19.*k).strong().color(Color32::WHITE));
+            ui.add(egui::Label::new(RichText::new(body).size(18.*k).color(Color32::from_gray(211))).wrap());
+        };
+        if let Some(profile) = preparation::profile(&e) {
+            let how = if profile.target.is_some() {
+                "AES checks the library after installation. Use Locate game to choose a matching .z64 file."
+            } else { "Select your .z64 file in the project's startup dialog." };
+            section("Game files",&format!("{}  ·  {how}", profile.title));
+        }
+        section("Setup",&e.requirements);
+        if let Some(d) = &dir {
+            section(if installed { "Installed in" } else { "Install destination" }, &d.display().to_string());
+        }
+        section("Release",&match releases::availability(&e) {
+            Ok(package) => format!("{}   ·   {}\n{package}", releases::host_label(),e.version),
+            Err(reason) => reason,
+        });
+        section("About",&e.description);
+        section("Tags",&e.tags.join("   ·   "));
+    });
+    p.line_segment([at(42.,539.),at(1038.,539.)],Stroke::new(k,Color32::from_white_alpha(55)));
+    let root = view.locations.root();
+    let path = root.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "Choose a folder".into());
+    p.text(at(42.,559.),Align2::LEFT_CENTER,"Default install folder for new projects",bold(&p,17.*k),Color32::WHITE);
+    let font = FontId::proportional(16.*k);
+    let bounds = p.text(at(42.,581.),Align2::LEFT_CENTER,crate::ellipsize(&p,&path,&font,660.*k),font,muted);
+    ui.interact(bounds,ui.scope_id().with("default-root"),Sense::hover()).on_hover_text(path);
+    let can_change = view.downloads.is_empty();
+    let choose = Rect::from_min_max(at(744.,552.),at(921.,588.));
+    let reset = Rect::from_min_max(at(933.,552.),at(1038.,588.));
+    if pane_button(&mut ui,&p,choose,"choose-root","Choose folder",can_change,interactive,1.,k) {
+        let mut picker = rfd::FileDialog::new().set_title("Default install folder for new projects");
+        if let Some(d) = root.filter(|d| d.is_dir()) { picker = picker.set_directory(d); }
+        if let Some(folder) = picker.pick_folder() {
+            match locations::check_root(&folder) {
+                Ok(()) => view.set_install_root(Some(folder)),
+                Err(msg) => view.notice = Some(msg),
+            }
+        }
+    }
+    if pane_button(&mut ui,&p,reset,"reset-root","Reset",can_change && view.locations.default_root.is_some(),interactive,1.,k) {
+        view.set_install_root(None);
+    }
+    let status = view.project_status(&e);
+    let font = bold(&p,17.*k);
+    let bounds = p.text(at(42.,609.),Align2::LEFT_CENTER,crate::ellipsize(&p,&status,&font,985.*k),font,Color32::WHITE);
+    ui.interact(bounds,ui.scope_id().with("status"),Sense::hover()).on_hover_text(status);
+    if let Some(note) = &view.notice {
+        let font = FontId::proportional(16.*k);
+        let rect = p.text(at(42.,630.),Align2::LEFT_CENTER,crate::ellipsize(&p,note,&font,985.*k),font,muted);
+        ui.interact(rect,ui.scope_id().with("notice"),Sense::hover()).on_hover_text(note);
+    }
+    let mut ops = view.primary_ops(&e);
+    if installed && !view.downloads.contains_key(&e.slug) && !view.uninstalling.contains(&e.slug) {
+        if view.bins.get(&e.slug).is_some_and(|b| !b.launcher.is_empty()) {
+            ops.push(("Launcher",PaneOp::Launcher));
+        }
+        if view.installed_exes.get(&e.slug).is_some_and(|v| v.len()>1) {
+            ops.push(("Executables",PaneOp::ChooseExe));
+        }
+        ops.push(("Open folder",PaneOp::OpenFolder));
+        ops.push(("Uninstall",PaneOp::Uninstall));
+    }
+    if !e.repo.is_empty() && !ops.iter().any(|(_,op)| *op==PaneOp::Releases) {
+        ops.push(("Releases",PaneOp::Releases));
+    }
+    let step = (996./ops.len().max(1) as f32).min(186.);
+    for (i,(label,op)) in ops.into_iter().enumerate() {
+        let rect = Rect::from_min_size(at(42.+i as f32*step,648.),Vec2::new(step-9.,36.)*k);
+        if pane_button(&mut ui,&p,rect,label,label,true,interactive,1.,k) {
+            run_pane_op(ui.ctx(),view,&e,&dir,op);
+        }
+    }
+    p.text(at(1038.,694.), Align2::RIGHT_CENTER,"Catalog data: recompendium.com · CC BY-SA 4.0", FontId::proportional(13.*k),muted);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum PaneOp {
+    Details,
+    Locate,
     ChooseExe,
     Releases,
     Download,
@@ -3465,7 +3308,7 @@ fn filter_drawer_height(
         + 26.0 * s;
     let per_row = ((avail + gap) / (cw + gap)).floor().max(1.0) as usize;
     let rows = plats.len().div_ceil(per_row).max(1) as f32;
-    let need = 64.0 * s
+    let need = 64.0 * s + chip_h + 12.*s
         + chip_h
         + 12.0 * s
         + chip_h
@@ -3757,9 +3600,7 @@ fn filter_drawer(
     }
 }
 
-/// One pane pill button — white-alpha fill/edge like the settings
-/// buttons, three states (idle/hover/pressed) plus a disabled dim.
-/// Returns true on click.
+/// Shared project action, details and executable picker buttons.
 #[allow(clippy::too_many_arguments)]
 fn pane_button(
     ui: &mut egui::Ui,
@@ -3777,35 +3618,23 @@ fn pane_button(
     } else {
         ui.interact(rect, ui.scope_id().with(("decomp-pane-btn", id)), Sense::hover())
     };
-    let hot = enabled && resp.hovered();
-    let down = hot && resp.is_pointer_button_down_on();
-    let (fill, edge) = if !enabled {
-        (4.0, 30.0)
-    } else if down {
-        (30.0, 160.0)
-    } else if hot {
-        (22.0, 120.0)
-    } else {
-        (10.0, 70.0)
-    };
-    let primary = enabled && matches!(label,"Play" | "Install" | "Update" | "Save");
-    let r = rect.height()*0.5;
-    let ice = crate::song_tint(painter.ctx()).unwrap_or(Color32::from_rgb(137,217,255));
-    if primary {
-        painter.rect_stroke(rect,r,Stroke::new(10.*s,ice.gamma_multiply(0.1*alpha)),StrokeKind::Middle);
-        crate::carousel::oxide::sheen(painter,rect,r,ice.gamma_multiply(alpha),
-            crate::song_tint(painter.ctx()).map_or(Color32::from_rgb(57,177,238), |c| c.lerp_to_gamma(Color32::BLACK, 0.18)).gamma_multiply(alpha));
-    }
-    painter.rect_filled(rect,r,Color32::from_white_alpha((fill*alpha) as u8));
-    painter.rect_stroke(rect,r,Stroke::new(1.5*s,ice.gamma_multiply(alpha*if primary {1.} else {edge/155.})),StrokeKind::Inside);
-    let color = if primary { Color32::from_rgb(2,19,32) } else if enabled { Color32::WHITE }
-        else { Color32::GRAY }.gamma_multiply(alpha);
-    let mut font = crate::carousel::oxide::bold(painter,20.*s);
+    let hot = enabled && interactive && (resp.hovered() || resp.has_focus());
+    let primary = matches!(label,"Install" | "Update" | "Repair" | "Play" | "Save" | "Locate game");
+    let mut glass = painter.clone();
+    glass.multiply_opacity(alpha);
+    let tint = if label=="Uninstall" { Color32::from_rgb(250,148,136) } else { crate::carousel::oxide::highlight(ui.ctx()) };
+    let focus = ui.ctx().animate_bool_with_time(resp.id.with("focus"), hot, 0.12);
+    crate::home_dock::smoked_button(&glass, rect, primary, focus, tint);
+    let color = (if !enabled { Color32::GRAY } else if label == "Uninstall" {
+        Color32::from_rgb(255,172,159)
+    } else { Color32::WHITE }).gamma_multiply(alpha);
+    let mut font = crate::carousel::oxide::bold(painter,(20.*s).min(rect.height()*0.48));
     let measured = painter.layout_no_wrap(label.to_string(),font.clone(),color).size().x;
     font.size *= ((rect.width()-18.*s)/measured.max(1.)).min(1.);
     let icon = label=="Install" && rect.width()>150.*s;
     if icon {
         let c = rect.center()-Vec2::X*43.*s;
+        let s = s.min(rect.height()/47.);
         for (a,b) in [((0.,-10.),(0.,5.)),((-6.,0.),(0.,6.)),((6.,0.),(0.,6.)),((-9.,10.),(9.,10.))] {
             painter.line_segment([c+Vec2::new(a.0,a.1)*s,c+Vec2::new(b.0,b.1)*s],Stroke::new(2.*s,color));
         }
@@ -3826,6 +3655,12 @@ fn run_pane_op(ctx: &egui::Context, view: &mut DecompView, e: &Entry, dir: &Opti
         PaneOp::Releases => ctx.open_url(egui::OpenUrl::new_tab(format!("https://github.com/{}/releases", e.repo))),
         PaneOp::ChooseExe => {
             if let Some(dir) = dir { view.edit_executables(e, dir); }
+        }
+        PaneOp::Details => view.details = true,
+        PaneOp::Locate => {
+            if view.prepare.is_none() && preparation::profile(e).is_some() {
+                view.prepare = Some(preparation::start(e, vec![], true, dir.clone()));
+            }
         }
         PaneOp::Download => view.download(e),
         PaneOp::Play => {
@@ -3900,9 +3735,51 @@ fn find_exes(dir: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
-    /// The card's action from marker + remote: missing install →
-    /// Install, newer remote stamp → Update, same stamp → Open, a
-    /// failed check never blocks Open on an installed copy.
+    #[test]
+    fn arcade_evidence_changes_the_cover_without_moving_the_project() {
+        let mut entry = fallback_entries().remove(0);
+        entry.name = "Cobra The Arcade".into();
+        entry.console = "ps2".into();
+        entry.tags.clear();
+        let retail = cover_cache(&entry).unwrap();
+        entry.tags.push("arcade".into());
+        entry.description = "Arcade game on Namco System 256".into();
+        assert_ne!(retail, cover_cache(&entry).unwrap());
+        assert_eq!(entry.console, "ps2");
+    }
+
+    #[test]
+    fn project_cache_is_scoped_to_the_game_not_just_the_project_slug() {
+        let mut entry = fallback_entries().remove(0);
+        entry.slug = "ballance".into();
+        entry.console = "pc".into();
+        entry.name = "Ballance".into();
+        let correct = cover_cache(&entry).unwrap();
+        assert_ne!(correct, decomps_root().unwrap().join("covers/ballance.png"));
+        entry.console = "ps2".into();
+        assert_ne!(correct, cover_cache(&entry).unwrap());
+    }
+
+    #[test]
+    fn setup_and_update_collections_follow_inventory() {
+        let mut v = DecompView::default();
+        let e = v.entries[0].clone();
+        v.tab = DecompTab::Setup;
+        assert!(!v.tab_matches(&e));
+        v.installed.insert(e.slug.clone(), Some("2025".into()));
+        v.installed_exes.insert(e.slug.clone(), vec![]);
+        assert!(v.tab_matches(&e));
+        v.installed_exes.insert(e.slug.clone(), vec!["game.exe".into()]);
+        assert!(!v.tab_matches(&e));
+        v.missing_data.insert(e.slug.clone());
+        assert!(v.tab_matches(&e));
+        v.tab = DecompTab::Updates;
+        v.remote.insert(e.slug.clone(), RemoteInfo { pushed_at:"2026".into(), err:None });
+        assert!(v.tab_matches(&e));
+        v.remote.get_mut(&e.slug).unwrap().err = Some("not available".into());
+        assert!(!v.tab_matches(&e));
+    }
+
     #[test]
     fn card_action_resolves_state() {
         // Nothing installed.
@@ -4483,7 +4360,7 @@ mod tests {
         for (repo, exe) in [("peiikai/LASRecomp", "lasrecomp.exe"),
             ("valentderah/totk-pc-recomp", "TotK-Setup.exe"), ("HarbourMasters/Starship", "")] {
             let e = catalog.entries.iter().find(|e| e.repo.eq_ignore_ascii_case(repo)).unwrap();
-            let dir = download_work(&dl, e).unwrap_or_else(|err| panic!("{repo}: {err}"));
+            let dir = download_work(&dl, e, &install_dir(&e.slug).unwrap()).unwrap_or_else(|err| panic!("{repo}: {err}"));
             assert!(installed_release(Path::new(&dir)).is_some());
             let files = find_exes(Path::new(&dir));
             assert!(!files.is_empty());

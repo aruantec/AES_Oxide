@@ -1,4 +1,4 @@
-//! Artwork inside the ROM carousel's colored light.
+//! Selected game artwork behind the entire ROM carousel.
 use super::*;
 use crate::emulation::emu_meta;
 use std::sync::mpsc;
@@ -12,6 +12,7 @@ pub(super) struct Backdrop {
     pending: Option<mpsc::Receiver<(PathBuf, Option<egui::ColorImage>)>>,
     texture: Option<egui::TextureHandle>,
     opacity: f32,
+    missing: bool,
 }
 
 impl Backdrop {
@@ -19,8 +20,8 @@ impl Backdrop {
         &mut self,
         p: &egui::Painter,
         rect: Rect,
-        center: Pos2,
         path: &Path,
+        project: bool,
         alpha: f32,
     ) {
         let now = Instant::now();
@@ -28,6 +29,7 @@ impl Backdrop {
             self.selected = path.to_owned();
             self.texture = None;
             self.opacity = 0.;
+            self.missing = false;
             self.stamp = None;
             // Do not decode every game passed during a fling.
             self.check_at = Some(now + Duration::from_millis(85));
@@ -37,6 +39,7 @@ impl Backdrop {
                 Ok((rom, image)) => {
                     self.pending = None;
                     if rom == path {
+                        self.missing = image.is_none();
                         self.texture = image.map(|img| {
                             crate::shared_tex::load_tex(
                                 p.ctx(),
@@ -47,7 +50,10 @@ impl Backdrop {
                         });
                     }
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    self.missing = self.texture.is_none();
+                },
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
@@ -58,20 +64,30 @@ impl Backdrop {
                 p.ctx().request_repaint_after(when - now);
             } else {
                 // Both the editor and AruanGI commit the metadata last.
-                let stamp = emu_meta::meta_doc_path(path)
-                    .metadata()
+                let source = if project { path.to_owned() } else { emu_meta::meta_doc_path(path) };
+                let stamp = source.metadata()
                     .and_then(|m| m.modified())
                     .ok();
                 self.check_at = Some(now + Duration::from_secs(2));
+                if stamp.is_none() {
+                    self.missing = true;
+                }
                 if stamp != self.stamp {
                     self.stamp = stamp;
                     if stamp.is_some() {
+                        self.missing = false;
                         let (tx, rx) = mpsc::channel();
                         let ctx = p.ctx().clone();
                         let rom = path.to_owned();
                         self.pending = Some(rx);
                         std::thread::spawn(move || {
-                            let image = load(&rom);
+                            let image = if project {
+                                std::fs::read(&rom).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|img| {
+                                    let rgba = img.into_rgba8();
+                                    egui::ColorImage::from_rgba_unmultiplied(
+                                        [rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
+                                })
+                            } else { load(&rom) };
                             let _ = tx.send((rom, image));
                             ctx.request_repaint();
                         });
@@ -86,16 +102,36 @@ impl Backdrop {
         if self.opacity < 1. {
             p.ctx().request_repaint();
         }
-        let height = rect.height().min(rect.width() * 0.58);
-        let size = Vec2::new(height * 16. / 9., height);
-        let pos = center.lerp(rect.center(), 0.55);
-        p.image(
-            tex.id(),
-            Rect::from_center_size(pos, size),
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
-            Color32::WHITE.gamma_multiply(alpha * self.opacity),
-        );
+        p.add(Shape::mesh(background_mesh(rect, tex.id(), tex.size(), alpha * self.opacity)));
     }
+
+    // Wait for the lookup before enabling the fallback. Otherwise a
+    // colored light flashes behind every new selection during decoding.
+    pub(super) fn needs_glow(&self) -> bool {
+        self.missing && self.texture.is_none()
+    }
+}
+
+// Fill the carousel at its actual aspect ratio. Keep the edges visible
+// and dim the lower portion behind the game title and index.
+fn background_mesh(rect: Rect, id: egui::TextureId, size: [usize; 2], alpha: f32) -> Mesh {
+    let uv = crate::paint::fill_uv(size, rect);
+    let mut mesh = Mesh::with_texture(id);
+    for (t, opacity) in [(0., 0.24), (0.55, 0.24), (0.76, 0.12), (1., 0.12)] {
+        let color = Color32::WHITE.gamma_multiply(alpha * opacity);
+        for x in [0., 1.] {
+            let at = Vec2::new(x, t);
+            mesh.vertices.push(Vertex {
+                pos: rect.min + rect.size() * at,
+                uv: uv.min + uv.size() * at,
+                color,
+            });
+        }
+    }
+    for i in [0, 2, 4] {
+        mesh.indices.extend_from_slice(&[i, i + 1, i + 2, i + 2, i + 1, i + 3]);
+    }
+    mesh
 }
 
 fn load(rom: &Path) -> Option<egui::ColorImage> {
@@ -118,7 +154,18 @@ fn load(rom: &Path) -> Option<egui::ColorImage> {
                 if let Ok(bytes) = std::fs::read(path)
                     && let Ok(img) = image::load_from_memory(&bytes)
                 {
-                    return Some(feather(img));
+                    // Bound upload size while retaining the original aspect for
+                    // resize and shelf transitions. No mask baked into the image.
+                    let img = if img.width() > 1920 || img.height() > 1080 {
+                        img.resize(1920, 1080, image::imageops::FilterType::Triangle)
+                    } else {
+                        img
+                    };
+                    let rgba = img.into_rgba8();
+                    return Some(egui::ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize],
+                        rgba.as_raw(),
+                    ));
                 }
             }
         }
@@ -126,26 +173,35 @@ fn load(rom: &Path) -> Option<egui::ColorImage> {
     None
 }
 
-// Precompute the elliptical fade once. Keep the image just visible at
-// the sides of the box and let the existing cover color show through.
-fn feather(img: image::DynamicImage) -> egui::ColorImage {
-    let w = img.width().min(896).max(16);
-    let h = w * 9 / 16;
-    let mut rgba = img
-        .resize_to_fill(w, h, image::imageops::FilterType::Triangle)
-        .into_rgba8();
-    for (x, y, pixel) in rgba.enumerate_pixels_mut() {
-        let u = (2. * x as f32 / (w - 1) as f32) - 1.;
-        let v = (2. * y as f32 / (h - 1) as f32) - 1.;
-        let mask = (1. - u * u - v * v).max(0.);
-        pixel[3] = (pixel[3] as f32 * 0.22 * mask * mask) as u8;
-    }
-    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glow_waits_for_a_confirmed_miss() {
+        let mut art = Backdrop::default();
+        assert!(!art.needs_glow());
+        art.missing = true;
+        assert!(art.needs_glow());
+        art.missing = false;
+        assert!(!art.needs_glow());
+    }
+
+    #[test]
+    fn artwork_fills_the_view_with_subtle_edges_and_dimmer_labels() {
+        for size in [Vec2::new(1200., 750.), Vec2::new(1800., 640.), Vec2::new(540., 900.)] {
+            let view = Rect::from_min_size(Pos2::new(32., 80.), size);
+            let mesh = background_mesh(view, egui::TextureId::default(), [1600, 900], 1.);
+            assert_eq!(mesh.calc_bounds(), view);
+            let v = &mesh.vertices;
+            let crop = v.last().unwrap().uv - v[0].uv;
+            assert!((crop.x * 1600. / (crop.y * 900.) - size.x / size.y).abs() < 0.001);
+            assert!(v.iter().all(|p| p.color.a() > 0 && p.color.a() <= 64));
+            assert!(v[0].color.a() > v.last().unwrap().color.a());
+            let hidden = background_mesh(view, egui::TextureId::default(), [1600, 900], 0.);
+            assert!(hidden.vertices.iter().all(|p| p.color.a() == 0));
+        }
+    }
+
     #[test]
     fn banner_first_then_gameplay_then_plain_glow() {
         let rom = Path::new("aes-test-backdrop-selection.gcm");
@@ -168,9 +224,8 @@ mod tests {
         }
         emu_meta::save_meta(rom, &doc).unwrap();
         let img = load(rom).unwrap();
-        assert_eq!(img[(0, 45)].a(), 0);
-        assert!(img[(80, 45)].r() > 0 && img[(80, 45)].a() <= 57);
-        assert!(img[(40, 45)].a() < img[(80, 45)].a());
+        assert_eq!(img[(0, 45)], Color32::RED);
+        assert_eq!(img[(159, 89)], Color32::RED);
         std::fs::write(emu_meta::meta_image_path(rom, 1), b"bad image").unwrap();
         assert!(load(rom).unwrap()[(80, 45)].g() > 0);
         for i in 0..2 {

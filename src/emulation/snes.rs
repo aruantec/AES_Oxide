@@ -5,8 +5,7 @@
 //! (keyboard + gilrs merge) and is remapped to the SNES pad here.
 //!
 //! The core reads the cartridge layout from its header; a cart it can't
-//! run (a coprocessor it doesn't have yet) is "not ours": with no
-//! pinned SNES default the launch falls back to RetroArch.
+//! run is refused.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -459,8 +458,6 @@ mod tests {
         assert_eq!(i.p1, button::A | button::Y | button::X | button::L | button::R | button::SELECT);
     }
 
-    /// Non-SNES files are refused by the loader — that refusal is what
-    /// routes an unpinned SNES launch to RetroArch.
     #[test]
     fn load_refuses_non_snes_files() {
         let dir = std::env::temp_dir().join("aes_snes_load_test");

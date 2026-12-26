@@ -96,7 +96,9 @@ pub enum Action {
     Import,
     /// Insert after the pointed album (None means the leading gap).
     Create(Option<String>),
-    Channel(Option<String>),
+    Feed(String),
+    RefreshFeed(String),
+    DisconnectFeed(String),
     /// Inline title edit committed — carries the album's dir (stable
     /// key) and the new title.
     Rename(String, String),
@@ -296,7 +298,10 @@ pub struct AlbumRow {
     cancel: DragCancel,
     /// Album index the context menu was opened on (PointedFolder).
     menu_album: Option<usize>,
+    menu_dir: Option<String>,
     menu_after: Option<String>,
+    pub feed_dirs: std::collections::BTreeSet<String>,
+    pub syncing_feeds: std::collections::BTreeSet<String>,
     /// Cached cover decodes keyed by source, stamped with the file
     /// signature read at decode time (`cover_sig`) — a changed file
     /// re-decodes instead of serving the stale frame forever.
@@ -456,7 +461,10 @@ impl AlbumRow {
             drag: None,
             cancel: DragCancel::default(),
             menu_album: None,
+            menu_dir: None,
             menu_after: None,
+            feed_dirs: Default::default(),
+            syncing_feeds: Default::default(),
             accents: HashMap::new(),
             textures: HashMap::new(),
             placeholder: None,
@@ -1449,6 +1457,7 @@ impl AlbumRow {
                 .map(|p| self.hit_tile(rect, &m, albums.len(), p))
                 .filter(|&h| h >= 0)
                 .map(|h| h as usize);
+            self.menu_dir = self.menu_album.map(|i| albums[i].dir.to_string_lossy().into_owned());
             // Explorer semantics: right-clicking an unselected tile
             // selects just it; right-clicking a selected one keeps the
             // group so the menu acts on the whole selection. Without
@@ -2107,16 +2116,40 @@ impl AlbumRow {
             }
             return;
         }
+        // The album list can change while a context menu is open. Keep the
+        // feed attached to the directory that was actually right-clicked.
+        if let Some(dir) = self.menu_dir.clone().or_else(|| self.selected_dir())
+            .filter(|dir| albums.iter().any(|a| a.dir.to_string_lossy() == dir.as_str()))
+        {
+            let subscribed = self.feed_dirs.contains(&dir);
+            if ui.button(if subscribed { "Edit Album Feed" } else { "Album Feed" })
+                .on_hover_text("Keep this album up to date from a channel or playlist.")
+                .clicked() {
+                *action = Action::Feed(dir.clone());
+                self.menu_album = None;
+                ui.close();
+            }
+            let busy = self.syncing_feeds.contains(&dir);
+            if subscribed && ui.add_enabled(!busy, egui::Button::new(
+                if busy { "Updating Album Feed…" } else { "Refresh Album Feed" })).clicked() {
+                *action = Action::RefreshFeed(dir.clone());
+                self.menu_album = None;
+                ui.close();
+            }
+            if subscribed && ui.button("Disconnect Album Feed")
+                .on_hover_text("Stop updating this album and keep its tracks").clicked() {
+                *action = Action::DisconnectFeed(dir);
+                self.menu_album = None;
+                ui.close();
+            }
+            ui.separator();
+        }
         if ui.button("Add music folder").clicked() {
             *action = Action::AddFolder;
             ui.close();
         }
         if ui.button("Rescan library").clicked() {
             *action = Action::Rescan;
-            ui.close();
-        }
-        if ui.button("Add YouTube Channel").clicked() {
-            *action = Action::Channel(self.menu_after.take());
             ui.close();
         }
         if ui.button("Import Playlist").clicked() {
@@ -2137,6 +2170,7 @@ impl AlbumRow {
         }
         if let Some(i) = self.menu_album {
             ui.separator();
+            if i >= albums.len() { return; }
             if ui.button("Rename Album").clicked() {
                 let dir = albums[i].dir.to_string_lossy().into_owned();
                 let title = albums[i].title.clone();
@@ -2232,7 +2266,7 @@ impl AlbumRow {
         // title bar becomes a hover-revealed overlay on its bottom
         // edge instead of a layout region.
         let band_h = TITLE_BAR_H * self.scale * scale;
-        let cover_h = if self.show_titles {
+        let cover_h = if self.show_titles && !self.rom_menu {
             m.tile_h * scale - band_h
         } else {
             m.tile_h * scale
@@ -2250,13 +2284,14 @@ impl AlbumRow {
         // own art draw the album cover (Lacrima's UseFolderCover layers),
         // not the note placeholder.
         let n = album.covers.len().min(MAX_COVERS);
-        // n==0 on a coverless album — `n - 1` would underflow.
-        let top_tex = n.checked_sub(1).and_then(|i| album.covers.get(i)).and_then(|src| {
-            match self.textures.get(src) {
-                Some((CoverTex::Ready(t), _)) => Some(t.clone()),
-                _ => None,
-            }
-        });
+        // Project albums can receive a new front cover while its texture
+        // is still decoding. Keep the next ready layer visible until then.
+        let layers = &album.covers[..n];
+        let top_tex = if self.read_only && self.rom_menu {
+            layers.iter().rev().find_map(|src| self.cached_tex(src))
+        } else {
+            layers.last().and_then(|src| self.cached_tex(src))
+        };
         let placeholder = self.placeholder_tex(ctx);
         let mut draw_i = 0usize;
         for (i, src) in album.covers.iter().take(n).enumerate() {
@@ -2316,7 +2351,7 @@ impl AlbumRow {
         // per-tile while hovered (`title_fade`).
         let title_rect =
             Rect::from_min_max(Pos2::new(tile.min.x, tile.max.y - band_h), tile.max);
-        let title_a = if self.show_titles {
+        let title_a = if self.show_titles || self.rom_menu {
             alpha
         } else {
             alpha * self
@@ -2331,7 +2366,11 @@ impl AlbumRow {
             // the mismatch reads as stray bright pixels at the corner.
             // With titles off the corner_notch stamps below carve the
             // silhouette back out of the square bar instead.
-            painter.rect_filled(title_rect, 0.0, TITLE_BG.gamma_multiply(title_a));
+            if self.rom_menu {
+                crate::carousel::oxide::sheen(painter,title_rect,0.,Color32::from_black_alpha(20).gamma_multiply(title_a),Color32::from_black_alpha(235).gamma_multiply(title_a));
+            } else {
+                painter.rect_filled(title_rect, 0.0, TITLE_BG.gamma_multiply(title_a));
+            }
         }
         // While the inline editor is open on this tile the painted
         // title stays out — it would bleed around the TextEdit's frame.
@@ -2370,6 +2409,26 @@ impl AlbumRow {
             );
         }
 
+        if !self.feed_dirs.is_empty() && self.feed_dirs.contains(album.dir.to_string_lossy().as_ref()) {
+            let k = self.scale;
+            let c = tile.left_top() + egui::vec2(23., 23.) * k;
+            painter.circle_filled(c, 15. * k, Color32::from_black_alpha(195));
+            if self.syncing_feeds.contains(album.dir.to_string_lossy().as_ref()) {
+                let angle = painter.ctx().input(|i| i.time as f32 * 4.);
+                let arc = (0..=24).map(|i| c + egui::Vec2::angled(angle + i as f32 * 0.17)
+                    * (16. * k)).collect();
+                painter.add(egui::Shape::line(arc, egui::Stroke::new(2. * k, crate::carousel::oxide::ICE)));
+                painter.ctx().request_repaint();
+            }
+            let origin = c + egui::vec2(-6., 6.) * k;
+            painter.circle_filled(origin, 2. * k, Color32::WHITE);
+            for radius in [7., 13.] {
+                let arc = (0..=12).map(|i| origin + egui::Vec2::angled(-std::f32::consts::FRAC_PI_2 * i as f32 / 12.)
+                    * (radius * k)).collect();
+                painter.add(egui::Shape::line(arc, egui::Stroke::new(1.7 * k, Color32::WHITE)));
+            }
+        }
+
         // Track-count badge, top-right — files + url items (Lacrima
         // counts all album Children, not just disk tracks).
         let count = album.tracks.len() + album.added.len() + album.url_count;
@@ -2404,7 +2463,9 @@ impl AlbumRow {
 
         // Selection ring: crisp white border, drawn un-clipped so it can
         // bleed outside the tile (Lacrima draws it after Restore).
-        if is_selected && fade > 0.001 {
+        if is_selected && fade > 0.001 && self.rom_menu {
+            crate::home_dock::frame(painter, tile, TILE_RADIUS * self.scale, self.scale, fade * alpha);
+        } else if is_selected && fade > 0.001 {
             let ice = crate::carousel::oxide::highlight(painter.ctx());
             for k in [4., 8., 12.] {
                 painter.rect_stroke(

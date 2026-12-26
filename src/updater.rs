@@ -388,6 +388,7 @@ pub fn apply_and_relaunch() -> Result<(), String> {
         return Err(format!("install failed: {e}"));
     }
     std::process::Command::new(&exe)
+        .arg("--after-update")
         .spawn()
         .map_err(|e| format!("relaunch failed: {e}"))?;
     Ok(())
@@ -414,7 +415,7 @@ pub fn apply_update_helper(target: &Path) -> ! {
         if std::fs::rename(&selfp, target).is_err() {
             let _ = std::fs::copy(&selfp, target);
         }
-        let _ = std::process::Command::new(target).spawn();
+        let _ = std::process::Command::new(target).arg("--after-update").spawn();
     }
     std::process::exit(0);
 }

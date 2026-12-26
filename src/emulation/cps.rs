@@ -7,8 +7,7 @@
 //!
 //! The core needs no BIOS and no per-game table — the ROM loader
 //! derives the board layout from the romset's contents — so a set
-//! that does not assemble as a CPS-1 board is simply "not ours":
-//! with no pinned FBN default the launch falls back to RetroArch.
+//! that does not assemble as a CPS-1 board is refused.
 
 mod modelx;
 pub(super) const MODEL3_FAULT: u32 = u32::MAX - 1;
@@ -1199,8 +1198,6 @@ mod tests {
         assert_eq!(panel_inputs(b::TRIANGLE | b::L1 | b::R1).p1, 0x380);
     }
 
-    /// Non-CPS files are refused by the loader — that refusal is what
-    /// routes an unpinned FBN launch to RetroArch.
     #[test]
     fn load_refuses_non_cps_files() {
         let dir = std::env::temp_dir().join("aes_cps_load_test");

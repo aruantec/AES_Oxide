@@ -31,6 +31,7 @@ pub enum Update {
     Stop,
     Error(String),
     Playlist(Vec<String>),
+    RefreshFeed(String),
     Stored {
         index: usize,
         urls: Vec<String>,
@@ -176,6 +177,15 @@ impl Channel {
         albums: &mut Vec<library::Album>,
         lib: &mut settings::Library,
     ) -> Update {
+        // The channel may already be bound to a user-named or folder album.
+        // Re-importing it must not allocate a second apl://youtube-* tile.
+        if self.added == 0 && !feed.id.is_empty() {
+            if let Some((dir, _)) = lib.album_feeds.iter().find(|(dir, sub)| {
+                sub.channel == feed.id && self.target.as_ref().is_none_or(|t| t == *dir)
+            }) {
+                return Update::RefreshFeed(dir.clone());
+            }
+        }
         if urls.is_empty() {
             return Update::Error("No new public videos found".into());
         }
@@ -303,6 +313,20 @@ mod tests {
                 assert_eq!(albums[0].url_count, 50);
             }
         }
+    }
+
+    #[test]
+    fn importing_a_subscribed_channel_requests_an_in_place_refresh() {
+        let dir = "apl://mine";
+        let mut albums = vec![library::Album::virtual_album(dir, "Mine".into(), &[])];
+        let mut lib = settings::Library::default();
+        lib.album_feeds.insert(dir.into(), settings::AlbumFeed { channel: "example".into(), ..Default::default() });
+        let mut job = Channel { target: None, after: None, added: 0, state: State::Confirm(Uploads::default()) };
+        let mut feed = youtube::tests::uploads(1);
+        feed.id = "example".into();
+        assert!(matches!(job.store(feed, vec![], &mut albums, &mut lib), Update::RefreshFeed(d) if d == dir));
+        assert_eq!(albums.len(), 1);
+        assert!(lib.virtual_albums.is_empty());
     }
 
     #[test]

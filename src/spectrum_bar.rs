@@ -34,7 +34,7 @@ const MAX_RISE_ABS: f32 = 0.05;
 
 /// `GetTargetBarCount`: derived from the fixed render width and the
 /// configured bar pitch, capped at MaxBarCount.
-fn bar_count(bar_width: f32, bar_spacing: f32) -> usize {
+pub(crate) fn bar_count(bar_width: f32, bar_spacing: f32) -> usize {
     let pitch = (bar_width * BAR_W_SCALE + bar_spacing).max(1.0);
     ((RENDER_W / pitch) as usize).clamp(1, MAX_BARS)
 }
@@ -91,9 +91,19 @@ impl SpectrumBar {
             self.shader_snapshot.extend_from_slice(a.shader_bins());
         }
 
+        self.advance_bars(dt, bar_count(cfg.bar_width, cfg.bar_spacing))
+    }
+
+    pub(crate) fn phone_frame(&mut self, bins: &[f32], dt: f32, count: usize) -> [u8; 32] {
+        self.snapshot.clear();
+        self.snapshot.extend_from_slice(bins);
+        self.advance_bars(dt, count);
+        self.phone_bars()
+    }
+
+    fn advance_bars(&mut self, dt: f32, count: usize) -> bool {
         // Bar count follows the configured pitch; resizing the physics
         // arrays re-triggers the first-frame snap like the C# control.
-        let count = bar_count(cfg.bar_width, cfg.bar_spacing);
         if self.displayed.len() != count {
             self.displayed = vec![0.0; count];
             self.peaks = vec![0.0; count];
@@ -188,6 +198,31 @@ impl SpectrumBar {
         &self.shader_snapshot
     }
 
+    // Window and handset both use the same moving reference level, attack,
+    // release and peak hold. Shader bins have a different (log magnitude) scale.
+    fn display_sample(&self, at: f32) -> (f32, f32) {
+        let lo = at as usize;
+        let hi = (lo + 1).min(self.displayed.len() - 1);
+        let denom = self.global_max * 1.1 + 1e-9;
+        let sample = |bins: &[f32]| {
+            (egui::lerp(bins[lo]..=bins[hi], at.fract()) / denom).clamp(0., 1.)
+        };
+        (sample(&self.displayed), sample(&self.peaks))
+    }
+
+    /// The phone mirrors these sixteen (level, peak) pairs beside the artwork.
+    pub(crate) fn phone_bars(&self) -> [u8; 32] {
+        let mut frame = [0; 32];
+        if self.displayed.is_empty() { return frame; }
+        for (i, pair) in frame.chunks_exact_mut(2).enumerate() {
+            let at = (i as f32 / 15.) * (self.displayed.len() - 1) as f32;
+            let (level, peak) = self.display_sample(at);
+            pair[0] = (level * 100.).round() as u8;
+            pair[1] = (peak * 100.).round() as u8;
+        }
+        frame
+    }
+
     /// A fixed input keeps comparisons repeatable, even with no track loaded.
     /// Use the music view renderer without consuming samples from the player.
     pub(crate) fn settings_preview(p: &egui::Painter, rect: Rect, cfg: &settings::Spectrum,
@@ -226,7 +261,6 @@ impl SpectrumBar {
             return;
         }
         let painter = painter.with_clip_rect(rect);
-        let denom = self.global_max * 1.1 + 1e-9;
         let rail = crate::carousel::oxide::audio_rail_bounds(rect, s);
         let bridge = (rect.bottom() - rail.bottom() - 3. * s).clamp(0., rect.height());
         let half = rect.width() * 0.5;
@@ -254,14 +288,8 @@ impl SpectrumBar {
                 (half - offset) / (half - shoulder).max(1.)
             };
             let at = fraction.clamp(0., 1.) * (count - 1) as f32;
-            let lo = at as usize;
-            let hi = (lo + 1).min(count - 1);
-            let sample = |bins: &[f32]| {
-                let v = egui::lerp(bins[lo]..=bins[hi], at.fract());
-                (v / denom).clamp(0., 1.) * limit
-            };
-            let level = sample(&self.displayed);
-            let peak = sample(&self.peaks);
+            let (level, peak) = self.display_sample(at);
+            let (level, peak) = (level * limit, peak * limit);
             let color = gradient_color(colors, at.round() as usize, count);
             let rows = ((limit - block) / step).floor() as usize + 1;
             let lit = ((level / step).ceil() as usize).clamp(1, rows);

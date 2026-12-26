@@ -56,6 +56,9 @@ struct AutoScale {
     /// Fields until the ceiling is lifted, and for how long it is set next.
     hold: u32,
     backoff: u32,
+    /// Separate retries below the normal starting scale. A demanding
+    /// scene above 4x must not lock a later scene at native resolution.
+    recovery_backoff: u32,
     /// Fields to ignore after a change: they rebuild the picture memory.
     settle: u32,
     /// Fields, their time and their waits in this window, in field periods.
@@ -69,7 +72,8 @@ struct AutoScale {
 
 impl Default for AutoScale {
     fn default() -> Self {
-        Self { level: 4, limit: MAX_SCALE, ceiling: MAX_SCALE, hold: 0, backoff: Self::HOLD, settle: 0,
+        Self { level: Self::BASE, limit: MAX_SCALE, ceiling: MAX_SCALE, hold: 0, backoff: Self::HOLD, settle: 0,
+            recovery_backoff: Self::RETRY,
             fields: 0, time: 0., wait: 0., calm: 0, busy: 0 }
     }
 }
@@ -79,6 +83,8 @@ impl AutoScale {
     const WINDOW: u32 = 30;
     /// A minute without another trial, at first.
     const HOLD: u32 = 3600;
+    const BASE: u32 = 4;
+    const RETRY: u32 = 4 * Self::WINDOW;
 
     fn observe_scale(&mut self, actual: u32) {
         // The adapter may not be able to bind all requested sample planes.
@@ -113,7 +119,10 @@ impl AutoScale {
         self.wait += wait.min(3.);
         self.fields += 1;
         self.calm += 1;
-        self.busy += u32::from(elapsed > 0.8 || wait > 0.05);
+        // Near a full CPU field there may still be plenty of GPU headroom.
+        // Recover towards the startup scale if the GPU is keeping up.
+        let recovering = self.level < Self::BASE;
+        self.busy += u32::from(wait > 0.05 || (!recovering && elapsed > 0.8));
         if self.fields == Self::WINDOW {
             let (time, wait) = (self.time / f64::from(self.fields), self.wait / f64::from(self.fields));
             (self.fields, self.time, self.wait) = (0, 0., 0.);
@@ -121,15 +130,27 @@ impl AutoScale {
                 // The GPU's work grows with the square of the scale.
                 let fits = (f64::from(self.level) * (0.9 / time).sqrt()) as u32;
                 let level = fits.clamp(1, self.level - 1);
+                if self.level <= Self::BASE {
+                    // A chain of drops during one transition is one failure.
+                    if self.hold == 0 || self.ceiling >= Self::BASE {
+                        self.hold = self.recovery_backoff;
+                        self.recovery_backoff = (2 * self.recovery_backoff).min(Self::HOLD);
+                    }
+                } else {
+                    self.hold = self.backoff;
+                    self.backoff = (2 * self.backoff).min(10 * Self::HOLD);
+                }
                 self.ceiling = self.level - 1;
-                self.hold = self.backoff;
-                self.backoff = (2 * self.backoff).min(10 * Self::HOLD);
                 self.change(level);
                 return;
             }
         }
-        if self.calm == 12 * Self::WINDOW {
-            let spare = self.busy <= Self::WINDOW;
+        let interval = if recovering { 3 } else { 12 } * Self::WINDOW;
+        if self.calm == interval {
+            let spare = self.busy <= interval / 12;
+            if !recovering && self.hold == 0 && self.busy <= Self::WINDOW {
+                self.recovery_backoff = Self::RETRY;
+            }
             (self.calm, self.busy) = (0, 0);
             if spare && self.level < self.limit.min(self.ceiling) { self.change(self.level + 1); }
         }
@@ -529,64 +550,9 @@ pub(super) fn prepare_renderer() -> Option<&'static std::thread::JoinHandle<Resu
     }))
 }
 
-// PS2 produces one stereo packet per emulated field. A late field can
-// drain the reserve faster than the device's small clock trim can correct.
-// When low, extend by waveform-aligned overlaps. Never change the SPU
-// clock, resample at a lower pitch, or reuse audio from a previous state.
-const AUDIO_PREFILL: usize = 3200;
-
-fn audio_packet(samples: &[i16], fill: usize, packet: &mut Vec<(i16, i16)>) {
-    const FADE: usize = 192; // 4 ms at 48 kHz
-    let frames = samples.len() / 2;
-    packet.clear();
-    let mut append = |a: usize, b: usize| {
-        packet.extend(samples[a*2..b*2].chunks_exact(2).map(|p| (p[0], p[1])));
-    };
-    if fill >= 1900 || frames < 2 * FADE {
-        append(0, frames);
-        return;
-    }
-    // A single overlap adds at most ~600 frames, insufficient when a
-    // field takes 30-40 ms. Keep complete periods at one stereo lag and
-    // taper back to the untouched tail before the next packet. No carry
-    // across a seek, pause or state change.
-    let limit = (frames - FADE).min(768);
-    let goal = (AUDIO_PREFILL - frames.min(1000) - fill).min(3 * limit);
-    let mut best = f64::INFINITY;
-    let mut lag = limit;
-    let mut repeats = 1;
-    let end = frames - FADE;
-    for n in FADE..=limit {
-        let count = ((goal + n / 2) / n).clamp(1, 3);
-        let distance = goal.abs_diff(count * n);
-        if distance > 192 { continue; }
-        let mut diff = 0i64;
-        for i in (end..frames).step_by(4) {
-            let l = samples[i*2] as i64 - samples[(i-n)*2] as i64;
-            let r = samples[i*2+1] as i64 - samples[(i-n)*2+1] as i64;
-            diff += l*l + r*r;
-        }
-        let cost = (diff as f64 + 1.) * (1. + distance as f64 / 192.) * count as f64;
-        if cost < best {
-            best = cost;
-            lag = n;
-            repeats = count;
-        }
-    }
-    append(0, end);
-    let splice = packet.len();
-    for i in end..frames {
-        let mix = |ch| {
-            let a = samples[i*2+ch] as i32;
-            let b = samples[(i-lag)*2+ch] as i32;
-            (a + (b-a) * (i-end) as i32 / FADE as i32) as i16
-        };
-        packet.push((mix(0usize), mix(1usize)));
-    }
-    packet.extend(samples[(frames-lag)*2..end*2].chunks_exact(2).map(|p| (p[0], p[1])));
-    for _ in 1..repeats { packet.extend_from_within(splice..splice+lag); }
-    packet.extend(samples[end*2..frames*2].chunks_exact(2).map(|p| (p[0], p[1])));
-}
+/// The reserve the player keeps, in frames. When fields come late it makes the
+/// sound longer at its own pitch (see [`super::grains`]).
+const AUDIO_RESERVE: usize = 3200;
 
 type Scanout = (Arc<Vec<u32>>, usize, usize);
 const BOOT_FIELDS: usize = 6;
@@ -613,16 +579,12 @@ fn boot_target(next: Option<Instant>, now: Instant, period: Duration) -> Instant
     next.unwrap_or(now + period * BOOT_FIELDS as u32).max(now)
 }
 
-fn feed_audio(audio: &psx::AudioQueue, samples: &[i16], packet: &mut Vec<(i16,i16)>, primed: &mut bool) {
-    let fill = audio.lock().unwrap().len();
-    if fill == 0 { *primed = false; }
-    if fill < 8192 {
-        // Keep the search outside the device callback's lock.
-        audio_packet(samples, if *primed { fill } else { AUDIO_PREFILL }, packet);
-        let mut queue = audio.lock().unwrap();
-        queue.extend(packet.iter().copied());
-        *primed |= queue.len() >= AUDIO_PREFILL;
-    }
+/// Returns the frames queued.
+fn feed_audio(audio: &psx::AudioQueue, samples: &[i16]) -> usize {
+    let mut queue = audio.lock().unwrap();
+    if queue.len() >= 8192 { return 0; }
+    queue.extend(samples.chunks_exact(2).map(|p| (p[0], p[1])));
+    samples.len() / 2
 }
 
 // Let the user's firmware boot the mounted disc while AES plays its
@@ -707,14 +669,11 @@ impl DiscLogo {
 
     fn play(self, s: &Shared, audio: &psx::AudioQueue, display: Option<&DisplayTx>) {
         let mut deadline = Instant::now();
-        let mut packet = Vec::new();
-        let mut primed = false;
         let mut scratch = Vec::new();
         let mut waiting = deadline;
         while !s.stop.load(Relaxed) && s.request.lock().unwrap().is_none() {
             if s.paused.load(Relaxed) {
                 audio.lock().unwrap().clear();
-                primed = false;
                 std::thread::sleep(Duration::from_millis(10));
                 deadline = Instant::now();
                 waiting = deadline;
@@ -728,7 +687,7 @@ impl DiscLogo {
             waiting = Instant::now();
             let (pixels, w, h) = field.picture;
             s.active_scale.store(1, Relaxed);
-            feed_audio(audio, &field.samples, &mut packet, &mut primed);
+            feed_audio(audio, &field.samples);
             if let Some(tx) = display {
                 if tx.send(Some((pixels, w, h))).is_err() { break; }
             } else {
@@ -756,8 +715,6 @@ fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<(wgp
                 });
                 let mut scratch = Vec::new();
                 let mut next = None;
-                let mut packet = Vec::with_capacity(1800);
-                let mut primed = false;
                 while let Ok(job) = rx.recv() {
                     let picture = match job {
                         DisplayJob::Boot(frame, samples, period) => {
@@ -765,7 +722,7 @@ fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<(wgp
                             let at = boot_target(next, Instant::now(), period);
                             std::thread::sleep(at.saturating_duration_since(Instant::now()));
                             next = Some(at + period);
-                            feed_audio(&startup_audio, &samples, &mut packet, &mut primed);
+                            feed_audio(&startup_audio, &samples);
                             frame
                         }
                         DisplayJob::Live(frame) => {
@@ -813,9 +770,7 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
     core.set_renderer_gpu(true);
     let mut previous = std::sync::Weak::<Vec<u32>>::new();
     let mut writer = psx::StateWriter::default();
-    let _stream = psx::start_buffered_audio(audio.clone(), 48000., AUDIO_PREFILL);
-    let mut packet = Vec::with_capacity(1800);
-    let mut primed = false;
+    let _stream = psx::start_grain_audio(audio.clone(), 48000., AUDIO_RESERVE);
     let mut scratch = Vec::new();
     let mut deadline = Instant::now();
     let mut last_flush = deadline;
@@ -855,7 +810,6 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
                             slot.history_break = slot.seq;
                         }
                         audio.lock().unwrap().clear();
-                        primed = false;
                         core.refresh_picture();
                         present(&core, s, &mut scratch, display.as_ref());
                         super::psx::state_loaded(n)
@@ -883,7 +837,6 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
                 startup = false;
             }
             audio.lock().unwrap().clear();
-            primed = false;
             std::thread::sleep(Duration::from_millis(10));
             deadline = Instant::now();
             speed_start = deadline;
@@ -942,12 +895,12 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
             startup = false;
             deadline = Instant::now();
         }
-        feed_audio(&audio, &samples, &mut packet, &mut primed);
+        let _queued = feed_audio(&audio, &samples);
         #[cfg(test)]
         {
             audio_counts.0 += 1;
             audio_counts.1 += samples.len()/2;
-            audio_counts.2 += packet.len();
+            audio_counts.2 += _queued;
         }
         // Avoid converting and uploading a multi-megapixel image twice
         // while the GS is still working on its next field.
@@ -963,7 +916,6 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
         if handoff(&mut core, choice, language, game, &dir)? {
             if let Some(logo) = disc_logo.take() {
                 logo.play(s, &audio, display.as_ref());
-                primed = false;
                 speed_start = Instant::now();
                 emulated = Duration::ZERO;
             }
@@ -1064,61 +1016,6 @@ mod tests {
         let late = at + period * 2;
         assert_eq!(boot_target(Some(at), late, period), late);
     }
-
-    #[test]
-    fn ps2_audio_preserves_pitch_and_steady_packets() {
-        let mut packet = Vec::new();
-        let samples: Vec<i16> = (0..800).flat_map(|i| {
-            let v = ((i % 80) * 400) as i16;
-            [v, -v]
-        }).collect();
-        audio_packet(&samples, 2250, &mut packet);
-        assert!(packet.iter().flat_map(|&(l,r)| [l,r]).eq(samples.iter().copied()));
-        audio_packet(&samples, 1690, &mut packet);
-        assert!(packet.len() > 800);
-        for (i,&(l,r)) in packet.iter().enumerate() {
-            assert_eq!(l, samples[(i%80)*2]);
-            assert_eq!(r, -l);
-        }
-        audio_packet(&[], 0, &mut packet);
-        assert!(packet.is_empty());
-    }
-
-    #[test]
-    fn ps2_audio_handles_sustained_slow_fields_with_continuous_stereo() {
-        let samples: Vec<i16> = (0..800).flat_map(|i| {
-            let v = ((i % 80) * 400) as i16;
-            [v, -v]
-        }).collect();
-        let mut fill = AUDIO_PREFILL;
-        let mut packet = Vec::new();
-        for ms in [28, 33, 40, 43, 36, 39, 32, 27, 38].into_iter().cycle().take(360) {
-            assert!(fill >= ms * 48 + 96);
-            fill -= ms * 48;
-            audio_packet(&samples, fill, &mut packet);
-            assert!(packet.len() >= 800);
-            for (i,&(l,r)) in packet.iter().enumerate() {
-                assert_eq!(l, samples[(i%80)*2]);
-                assert_eq!(r, -l);
-            }
-            fill += packet.len();
-            assert!(fill <= 4096);
-        }
-    }
-
-    #[test]
-    fn ps2_audio_covers_variable_field_times_without_unbounded_latency() {
-        let mut packet = Vec::new();
-        let mut fill = AUDIO_PREFILL;
-        for ms in [17,21,26,23,30,17,18,16,24,20].into_iter().cycle().take(400) {
-            assert!(fill >= ms * 48);
-            fill -= ms * 48;
-            audio_packet(&[0; 1600], fill, &mut packet);
-            fill += packet.len();
-            assert!(fill < 4096);
-        }
-    }
-
 
     #[test]
     #[ignore = "requires a GPU"]
@@ -1241,6 +1138,28 @@ mod tests {
         assert_eq!(a.level, 4);
         assert_eq!(levels[..4], [8, 4, 5, 4], "straight to what fits, and a trial");
         assert!(slow <= 5 * 38, "{slow} slow fields: {levels:?}");
+    }
+
+    #[test]
+    fn ps2_auto_recovers_after_a_heavy_transition_in_a_cpu_bound_scene() {
+        let mut a = AutoScale::default();
+        for _ in 0..110 { a.record(280, 190, 100); }
+        assert_eq!(a.level, 1);
+        // The CPU still takes nearly a field. The GPU is no longer behind.
+        for _ in 0..600 { a.record(98, 0, 100); }
+        assert_eq!(a.level, 4);
+        for _ in 0..720 { a.record(110, 0, 100); }
+        assert_eq!(a.level, 4);
+    }
+
+    #[test]
+    fn ps2_auto_stays_low_under_continuous_gpu_pressure() {
+        let mut a = AutoScale::default();
+        for _ in 0..1800 { a.record(280, 190, 100); }
+        assert_eq!(a.level, 1);
+        a.observe_scale(1);
+        for _ in 0..720 { a.record(100, 8, 100); }
+        assert_eq!(a.level, 1);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Stroke, Vec2}
 pub enum Kind {
     Url,
     Playlist,
-    Channel,
+    Feed,
 }
 
 pub struct UrlPrompt {
@@ -26,7 +26,8 @@ pub struct UrlPrompt {
     /// Set while a playlist expansion is in flight (Lacrima's
     /// IsAddingPlaylist) — blocks re-entry.
     pub playlist_busy: bool,
-    pub after: Option<String>,
+    pub feed_album: Option<String>,
+    feed_title: String,
     /// Pass the prompt last drew in. A second `ui` call in the same
     /// pass is ignored: two copies of the textbox each re-take focus
     /// from the other every frame, so typed text reached neither.
@@ -42,7 +43,8 @@ impl UrlPrompt {
             shown: false,
             want_focus: false,
             playlist_busy: false,
-            after: None,
+            feed_album: None,
+            feed_title: String::new(),
             drawn_pass: None,
         }
     }
@@ -51,7 +53,7 @@ impl UrlPrompt {
         if self.playlist_busy {
             return;
         }
-        self.after = None;
+        self.feed_album = None;
         self.kind = kind;
         self.text.clear();
         self.open = true;
@@ -68,9 +70,17 @@ impl UrlPrompt {
         self.open
     }
 
-    /// Start the dismiss fade (back button) — the pending text is
-    /// still submitted on close, like Enter/Esc.
+    /// Capture the destination when the album menu opens, independent of playback.
+    pub fn feed(&mut self, ctx: &egui::Context, dir: String, link: &str, title: &str) {
+        if self.playlist_busy { return; }
+        self.open(Kind::Feed, ctx);
+        self.feed_album = Some(dir);
+        self.feed_title = title.to_owned();
+        self.text = link.to_owned();
+    }
+
     pub fn dismiss(&mut self) {
+        if self.kind == Kind::Feed { self.text.clear(); }
         self.shown = false;
     }
 
@@ -121,8 +131,8 @@ impl UrlPrompt {
         // Centered column: "Enter Url" + the rounded textbox.
         let (title, hint, icon_list) = match self.kind {
             Kind::Url => ("Enter Url", "Enter Url here", false),
-            Kind::Playlist => ("Enter Url", "Playlist or YouTube channel URL", true),
-            Kind::Channel => ("Add YouTube Channel", "Channel URL or @handle", true),
+            Kind::Playlist => ("Enter Url", "Playlist or channel URL", true),
+            Kind::Feed => ("Album Feed", "Playlist link, channel link or @handle", true),
         };
         // Capped to the content width — the mini shell is narrower
         // than the 450px pill and clipped both ends of it.
@@ -130,7 +140,7 @@ impl UrlPrompt {
         let box_h = 45.0 * s;
         let title_h = 34.0 * s;
         let gap = 16.0 * s;
-        let total_h = title_h + gap + box_h;
+        let total_h = title_h + gap + box_h + if self.kind == Kind::Feed { 90. * s } else { 0. };
         let cy = content.center().y - total_h * 0.5;
 
         painter.text(
@@ -154,6 +164,41 @@ impl UrlPrompt {
             Stroke::new(1.5 * s, border),
             egui::StrokeKind::Inside,
         );
+
+        if self.kind == Kind::Feed {
+            let link = self.text.trim();
+            let valid = crate::youtube::channel_url(link).is_some()
+                || crate::youtube::feed_playlist_id(link).is_some();
+            let name: String = self.feed_title.chars().take(42).collect();
+            let suffix = if name.len() < self.feed_title.len() { "…" } else { "" };
+            painter.text(
+                Pos2::new(box_rect.center().x, box_rect.bottom() + 16. * s),
+                Align2::CENTER_TOP,
+                if !valid && !link.is_empty() {
+                    "Enter a channel link, @handle or playlist URL".into()
+                } else { format!("Update {name}{suffix} in place") },
+                FontId::proportional(14. * s),
+                Color32::from_gray(200).gamma_multiply(fade),
+            );
+            let w = (box_w - 12. * s).min(300. * s) * 0.5;
+            for (save, label) in [(false, "Cancel"), (true, "Save feed")] {
+                let centre = box_rect.center_bottom() + egui::vec2(
+                    (w * 0.5 + 6. * s) * if save { 1. } else { -1. }, 64. * s);
+                let r = Rect::from_center_size(centre, Vec2::new(w, 38. * s));
+                let enabled = self.shown && (!save || valid);
+                let response = ui.interact(r, ui.scope_id().with(label),
+                    if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+                let hot = enabled && response.hovered();
+                if hot { ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
+                crate::home_dock::smoked_button(&painter, r, save && valid, if hot { 1. } else { 0. },
+                    crate::song_tint(&ctx).unwrap_or(crate::carousel::oxide::ICE));
+                painter.text(centre, Align2::CENTER_CENTER, label, FontId::proportional(16. * s),
+                    Color32::WHITE.gamma_multiply(fade * if enabled { 1. } else { 0.4 }));
+                if enabled && response.clicked() {
+                    if save { self.shown = false; } else { self.dismiss(); }
+                }
+            }
+        }
 
         // Left icon — monitor+triangle for urls, list+triangle for
         // playlists (Lacrima's InnerLeftContent glyphs).
@@ -261,10 +306,12 @@ impl UrlPrompt {
         }
         // Only Enter (submit) and Esc (dismiss) close it — Lacrima's
         // popup processes the text on close either way.
-        if self.kind == Kind::Channel && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if self.kind == Kind::Feed && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.text.clear();
         }
-        if ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape)) {
+        let can_submit = self.kind != Kind::Feed || crate::youtube::channel_url(&self.text).is_some()
+            || crate::youtube::feed_playlist_id(&self.text).is_some();
+        if ctx.input(|i| (can_submit && i.key_pressed(Key::Enter)) || i.key_pressed(Key::Escape)) {
             self.shown = false;
         }
         None
@@ -317,6 +364,26 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         vec![egui::Event::PointerMoved(pos), b(true), b(false)]
+    }
+
+    #[test]
+    fn feed_buttons_save_only_valid_links_and_cancel_discards_edits() {
+        let ctx = egui::Context::default();
+        let mut p = UrlPrompt::new();
+        let save = Pos2::new(578., 416.);
+        let cancel = Pos2::new(422., 416.);
+        for (link, button, shown, expected) in [
+            ("invalid", save, true, "invalid"),
+            ("@sample", save, false, "@sample"),
+            ("@changed", cancel, false, ""),
+        ] {
+            p.feed(&ctx, "apl://mine".into(), link, "My album");
+            frame(&ctx, &mut p, vec![]);
+            frame(&ctx, &mut p, click(button));
+            assert_eq!(p.shown, shown);
+            assert_eq!(p.text, expected);
+            assert_eq!(p.feed_album.as_deref(), Some("apl://mine"));
+        }
     }
 
     /// Clicking the textbox (anywhere on the pill) must not close the

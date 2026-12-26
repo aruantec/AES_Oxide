@@ -1,7 +1,4 @@
-//! The AES-mini style 10-band equalizer: a drawer that opens between
-//! the transport band and the waveform bar (the band lifts on the same
-//! CubicEaseInOut the album list uses — Lacrima's MiniEqualizerView in
-//! a MaxHeightToggleBehavior row).
+//! Ten-band EQ shared by the desktop overlay and the mini player's drawer.
 //!
 //! The control mirrors EqualizerCompositionVisualHandler: one knob per
 //! band on a vertical track, the knob positions joined by a polyline
@@ -79,15 +76,48 @@ pub fn panel(
     s: f32,
     tint: Option<Color32>,
 ) -> bool {
+    graph(ui, rect, bands, alpha, interactive, s, tint, false)
+}
+
+pub fn overlay(
+    ui: &mut egui::Ui, area: Rect, bands: &mut [f32; 10], open: &mut bool,
+    alpha: f32, interactive: bool, s: f32,
+) -> bool {
+    use egui::{vec2, UiBuilder};
+    if !area.is_positive() { return false; }
+    let mut child = ui.new_child(UiBuilder::new().id_salt("audio-eq").max_rect(area));
+    child.set_opacity(alpha);
+    if !interactive { child.disable(); }
+    let (r, k, close) = crate::audio_ui::panel(&mut child, area, vec2(1000., 400.), s, "Equalizer");
+    if close { *open = false; }
+    let p = child.painter();
+    crate::transport::icon_eq(p, Rect::from_center_size(r.min + vec2(43., 37.) * k, vec2(36., 36.) * k), false, 1.);
+    let reset = Rect::from_center_size(r.right_top() + vec2(-137., 37.) * k, vec2(106., 42.) * k);
+    let response = child.interact(reset, child.scope_id().with("reset"), Sense::click());
+    let accent = crate::song_tint(ui.ctx());
+    let hot = response.hovered() || response.has_focus();
+    let focus = ui.ctx().animate_bool_with_time(response.id.with("focus"), hot, 0.12);
+    crate::home_dock::smoked_button(p, reset, false, focus, accent.unwrap_or(ACTIVE));
+    p.text(reset.center(), Align2::CENTER_CENTER, "Reset", FontId::proportional(19. * k), Color32::WHITE);
+    let reset = response.clicked();
+    if reset { bands.fill(0.); }
+    let plot = Rect::from_min_max(r.min + vec2(29., 95.) * k, r.max - vec2(14., 18.) * k);
+    graph(&mut child, plot, bands, 1., interactive, k, accent, true) || reset
+}
+
+fn graph(
+    ui: &mut egui::Ui, rect: Rect, bands: &mut [f32; 10], alpha: f32,
+    interactive: bool, s: f32, tint: Option<Color32>, desktop: bool,
+) -> bool {
     let (tint, active, curve) = tint.map(shades).unwrap_or((TINT, ACTIVE, CURVE));
     // Full-size layout rect, bottom-anchored into the animated strip.
-    let full = Rect::from_min_max(
+    let full = if desktop { rect } else { Rect::from_min_max(
         Pos2::new(rect.min.x, rect.max.y - PANEL_H * s),
         rect.max,
-    );
+    ) };
     let painter = ui.painter().with_clip_rect(rect);
     let font = FontId::proportional(15. * s);
-    if tint == TINT {
+    if !desktop && tint == TINT {
         crate::carousel::oxide::sheen(&painter, full, 0.,
             crate::BAND_BG.gamma_multiply(alpha),
             crate::GRID_BG.gamma_multiply(alpha));
@@ -101,7 +131,7 @@ pub fn panel(
     // Left dB label block (right-aligned "10dB/0dB/-10dB") then the
     // slider span — the same paddings as the visual handler scaled in.
     let track_top = full.min.y + 14.0 * s;
-    let track_bottom = full.max.y - (16.0 * s + 8.0 * s);
+    let track_bottom = full.max.y - if desktop { 61. } else { 24. } * s;
     let label_x = full.min.x + 16.0 * s + 40.0 * s;
     for (text, y) in [
         ("10dB", track_top),
@@ -117,7 +147,14 @@ pub fn panel(
         );
     }
     let x0 = label_x + 40.0 * s;
-    let x1 = full.max.x - 24.0 * s;
+    let x1 = full.max.x - if desktop { 46. } else { 24. } * s;
+    if desktop {
+        for n in 0..=4 {
+            let y = egui::lerp(track_top..=track_bottom, n as f32 * 0.25);
+            painter.hline(x0 - 20. * s..=x1 + 20. * s, y,
+                Stroke::new(s, Color32::from_white_alpha(if n == 2 { 55 } else { 22 })));
+        }
+    }
     let step = (x1 - x0).max(1.0) / 9.0;
     let knob_r = (step * 0.18).clamp(5.0 * s, 11.0 * s);
 
@@ -144,7 +181,8 @@ pub fn panel(
     // band under the pointer.
     let mut changed = false;
     let mut active_band: Option<usize> = None;
-    let resp = ui.interact(rect, ui.scope_id().with("eq-drawer"), Sense::click_and_drag());
+    let hit = if desktop { rect.with_max_y(track_bottom + knob_r) } else { rect };
+    let resp = ui.interact(hit, ui.scope_id().with("eq-drawer"), Sense::click_and_drag());
     if interactive {
         let pointer = ui.ctx().input(|i| i.pointer.interact_pos());
         if resp.is_pointer_button_down_on() {
@@ -169,10 +207,35 @@ pub fn panel(
                 }
             }
         }
+        if desktop {
+            if resp.has_focus() {
+                ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter {
+                    horizontal_arrows: true, vertical_arrows: true, ..Default::default()
+                }));
+            }
+            let mut index = ui.data_mut(|d| d.get_temp::<usize>(resp.id)).unwrap_or(0);
+            if let Some(i) = active_band {
+                index = i;
+                resp.request_focus();
+            } else if resp.has_focus() {
+                let key = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+                if key(egui::Key::ArrowLeft) { index = index.saturating_sub(1); }
+                if key(egui::Key::ArrowRight) { index = (index + 1).min(9); }
+                let step = key(egui::Key::ArrowUp) as i32 - key(egui::Key::ArrowDown) as i32;
+                if step != 0 {
+                    bands[index] = (bands[index] + 0.5 * step as f32).clamp(MIN_DB, MAX_DB);
+                    changed = true;
+                }
+                active_band = Some(index);
+            }
+            ui.data_mut(|d| d.insert_temp(resp.id, index));
+        }
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
     }
+
+    if changed { ui.ctx().request_repaint(); }
 
     // --- Paint (visual handler order): curve fill, curve line, then
     // per-band tracks, knobs and labels ------------------------------
@@ -236,12 +299,16 @@ pub fn panel(
         painter.circle_stroke(p, geom.knob_r * 0.78, Stroke::new(2. * s, Color32::WHITE.gamma_multiply(alpha)));
         // Frequency label under the track.
         painter.text(
-            Pos2::new(p.x, geom.track_bottom + 14.0 * s),
+            Pos2::new(p.x, geom.track_bottom + if desktop { 20. } else { 14. } * s),
             Align2::CENTER_CENTER,
             LABELS[i],
             font.clone(),
             TEXT.gamma_multiply(0.7 * alpha),
         );
+        if desktop {
+            painter.text(Pos2::new(p.x, geom.track_bottom + 43. * s), Align2::CENTER_CENTER,
+                format!("{:+.1} dB", bands[i]), FontId::proportional(16. * s), curve);
+        }
     }
     changed
 }

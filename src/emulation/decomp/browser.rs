@@ -44,37 +44,86 @@ impl DecompView {
 
     pub(super) fn rebuild_platforms(&mut self) {
         let mut tiles = vec![("all-projects".to_string(), "All Projects".to_string())];
-        tiles.extend(self.platform_options());
         tiles.push(("installed".into(), "Installed".into()));
+        for (tab, key, label) in [(DecompTab::Updates,"updates","Updates"), (DecompTab::Setup,"setup","Needs setup")] {
+            if self.tab == tab || self.entries.iter().any(|e| if tab == DecompTab::Updates {
+                self.update_available(e)
+            } else { self.missing_data.contains(&e.slug) || self.missing_program(e) }) {
+                tiles.push((key.into(), label.into()));
+            }
+        }
+        tiles.extend(self.platform_options());
         self.platform_tiles = tiles
             .into_iter()
-            .map(|(key, title)| {
-                let entries: Vec<_> = self
-                    .entries
-                    .iter()
-                    .filter(|e| match key.as_str() {
-                        "all-projects" => true,
-                        "installed" => self.installed.get(&e.slug).is_some_and(Option::is_some),
-                        _ => key.eq_ignore_ascii_case(&e.console),
-                    })
-                    .collect();
-                let covers = entries
-                    .iter()
-                    .take(4)
-                    .filter_map(|e| cover_cache(&e.slug).map(CoverSrc::File))
-                    .collect();
-                Album {
-                    dir: key.into(),
-                    title,
-                    covers,
-                    tracks: vec![],
-                    added: vec![],
-                    url_count: entries.len(),
-                }
+            .map(|(key, title)| Album {
+                dir: key.into(), title, covers: vec![], tracks: vec![], added: vec![], url_count: 0,
             })
             .collect();
-        if self.row.selected < 0 && self.tab == DecompTab::All {
-            self.row.selected = 0;
+        self.refresh_album_art();
+        let key = match self.tab {
+            DecompTab::All if self.platforms.is_empty() => "all-projects",
+            DecompTab::All if self.platforms.len() == 1 => self.platforms.iter().next().unwrap(),
+            DecompTab::Installed => "installed",
+            DecompTab::Updates => "updates",
+            DecompTab::Setup => "setup",
+            _ => "",
+        };
+        self.row.selected = self.platform_tiles.iter().position(|a| a.dir == Path::new(key))
+            .map_or(-1, |i| i as i32);
+    }
+
+    /// AlbumRow paints its fan back to front. Keep the earliest available
+    /// project on top and never put a missing file over a decoded cover.
+    /// A result can affect several albums. Update only their contents, so
+    /// a pending single click and the row's scroll position survive.
+    pub(super) fn refresh_album_art(&mut self) {
+        let mut requests = Vec::new();
+        let mut tiles = std::mem::take(&mut self.platform_tiles);
+        for tile in &mut tiles {
+            let key = tile.dir.to_string_lossy();
+            tile.covers.clear();
+            tile.url_count = 0;
+            let mut requested = false;
+            for e in self.entries.iter().filter(|e| match key.as_ref() {
+                "all-projects" => true,
+                "updates" => self.update_available(e),
+                "setup" => self.missing_data.contains(&e.slug) || self.missing_program(e),
+                "installed" => self.installed.get(&e.slug).is_some_and(Option::is_some),
+                _ => key.eq_ignore_ascii_case(&e.console),
+            }) {
+                tile.url_count += 1;
+                if tile.covers.len() == crate::library::MAX_COVERS { continue; }
+                let path = Path::new(&e.slug);
+                if let Some(src @ CoverSrc::File(_)) = self.cards.cover_of(path) {
+                    tile.covers.push(src.clone());
+                } else if tile.covers.is_empty() && !requested && let Some(file) = cover_cache(e) {
+                    // Try one candidate at a time until this album has art.
+                    if self.cover_pending.contains(&file) {
+                        requested = true;
+                    } else if !self.cover_requested.contains(&file) {
+                        requests.push(path.to_owned());
+                        requested = true;
+                    }
+                }
+            }
+            tile.covers.reverse();
+        }
+        self.platform_tiles = tiles;
+        self.album_requests = requests;
+    }
+
+    pub(super) fn heading(&self) -> String {
+        match self.tab {
+            DecompTab::Recent => "Recently played".into(),
+            DecompTab::Favorites => "Favorites".into(),
+            DecompTab::Latest => "Latest".into(),
+            DecompTab::Installed => "Installed".into(),
+            DecompTab::Updates => "Updates".into(),
+            DecompTab::Setup => "Needs setup".into(),
+            DecompTab::Kind(k) => tab_label(k).into(),
+            DecompTab::All if self.platforms.len()==1 => catalog::console_label(self.platforms.iter().next().unwrap()),
+            _ if self.filters_active() => "Filtered".into(),
+            _ => "All Projects".into(),
         }
     }
 
@@ -105,8 +154,8 @@ fn sparkle(p: &egui::Painter, c: Pos2, r: f32, col: Color32) {
 
 /// Keep the tile size fixed as the row slides behind its toolbar.
 pub(super) fn platform_layout(upper: Rect, s: f32, reveal: f32) -> (Rect, Rect, Rect) {
-    let controls = 76. * s.min(upper.width() / 760.);
-    let height = ((342. * s).min(upper.height() * 0.32) - controls).max(0.);
+    let controls = toolbar::BrowserFooter::HEIGHT * toolbar::BrowserFooter::unit(upper.width(), s);
+    let height = (crate::ALBUM_ROW_H * s).min((upper.height() * 0.32 - controls).max(0.));
     let (work, strip) = crate::split_footer(upper, controls + height * reveal);
     let tiles = Rect::from_min_size(strip.min, Vec2::new(strip.width(), height));
     (work, strip, tiles)
@@ -124,45 +173,72 @@ pub(super) fn strip(
     s: f32,
 ) {
     let p = ui.painter().clone();
-    let s = s.min(area.width() / 760.);
-    let (row, footer) = crate::split_footer(area, 76. * s);
+    let tile_scale = s;
+    let s = toolbar::BrowserFooter::unit(area.width(), s);
+    let (row, footer) = crate::split_footer(area, toolbar::BrowserFooter::HEIGHT * s);
     let cy = footer.center().y;
-    let x = area.right() - 47. * s;
-    let step = toolbar::BROWSE_STEP * s;
+    let f = toolbar::BrowserFooter::new(footer, s, true, true);
     let white = Color32::WHITE.gamma_multiply(alpha);
-    p.rect_filled(area, 0., crate::BAND_BG.gamma_multiply(alpha));
-    p.hline(
-        area.x_range(),
-        footer.top(),
-        crate::shelf_separator(s, alpha),
-    );
-    let (button, heading) = crate::transport::shelf_heading(area.left(), cy, s);
+    p.rect_filled(area, 0., Color32::from_gray(7).gamma_multiply(alpha));
+    p.hline(area.x_range(), footer.top(), crate::shelf_separator(s, alpha));
+    let button = f.systems;
     let toggle = ui.interact(button, ui.scope_id().with("projects-toggle"),
         if active { Sense::click() } else { Sense::hover() })
-        .on_hover_text(if view.platforms_open { "Hide Platforms" } else { "Show Platforms" })
+        .on_hover_text(if view.catalog_loading { "Fetching platform albums…".into() }
+            else if !view.cover_pending.is_empty() { format!("Fetching covers · {} remaining", view.cover_pending.len()) }
+            else if view.platforms_open { "Hide Platforms".into() } else { "Show Platforms".into() })
         .on_hover_cursor(CursorIcon::PointingHand);
-    if toggle.clicked() {
+    if active && toggle.clicked() {
         view.platforms_open = !view.platforms_open;
         ui.ctx().request_repaint();
     }
-    crate::transport::icon_album_list(&p, crate::transport::toolbar_glyph(button, s), view.platforms_open, alpha);
-    p.text(
-        heading,
-        Align2::LEFT_CENTER,
-        "Platforms",
-        bold(&p, 34. * s),
-        white,
-    );
-    if let Some(new) = toolbar::layout(ui, x, cy, true, *layout, alpha, active, s) {
+    let tint = highlight(ui.ctx());
+    let hot = active && (toggle.hovered() || toggle.has_focus());
+    let hover = ui.ctx().animate_bool_with_time(toggle.id.with("hover"), hot, 0.14);
+    let lit = ui.ctx().animate_bool_with_time(toggle.id.with("glass"), view.platforms_open || hot, 0.16);
+    if lit > 0.001 {
+        let mut glass = p.clone();
+        glass.multiply_opacity(lit * alpha);
+        crate::home_dock::smoked_button(&glass, button, false, hover, tint);
+    }
+    let loading = view.catalog_loading || !view.cover_pending.is_empty();
+    let label = f.label.then(|| {
+        let text = if view.catalog_loading { "Loading…".into() }
+            else if loading { format!("Covers · {}",view.cover_pending.len()) }
+            else { "Platforms".into() };
+        p.layout_no_wrap(text, FontId::proportional(if loading { 19.*s } else { 23.*s }),white)
+    });
+    let center = label.as_ref().map_or(button.center(), |text| {
+        button.center() - Vec2::X * (text.size().x + 16.*s) * 0.5
+    });
+    let slot = Rect::from_center_size(center, Vec2::splat((40. + 2.5 * hover)*s));
+    if loading {
+        // Keep the open album and result count visible even in narrow windows.
+        let phase = ui.ctx().input(|i| i.time) as f32 * 7.5;
+        crate::carousel::spinner(&p, center, 15.*s, phase, alpha, s);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    } else if let Some(icon) = view.cards.gamepad_icon {
+        p.image(icon, slot, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.,1.)),
+            Color32::WHITE.lerp_to_gamma(tint, hover).gamma_multiply(alpha));
+    }
+    if let Some(text) = label {
+        p.galley(Pos2::new(center.x + 36.*s, cy - text.size().y * 0.5), text, white);
+    }
+    let count = view.cards.visible(&view.search.text).len();
+    let room = 2.*(footer.center().x-f.left_end-18.*s).min(f.shelves[0]-footer.center().x-42.*s);
+    if room > 144.*s {
+        let font = bold(&p, 24.*s);
+        let suffix = format!("   ·   {count} Project{}", if count==1 {""} else {"s"});
+        let width = room-p.layout_no_wrap(suffix.clone(),font.clone(),white).size().x;
+        let label = if width > 50.*s { crate::ellipsize(&p,&view.heading(),&font,width)+&suffix }
+            else { format!("{}  ·  {count}", view.heading()) };
+        p.text(footer.center(), Align2::CENTER_CENTER, crate::ellipsize(&p,&label,&font,room),font,white);
+    }
+    if let Some(new) = toolbar::layout_buttons(ui, Pos2::new(f.layout,cy), f.pitch, *layout, alpha, active, s) {
         *layout = new;
         view.settings_dirty = true;
     }
-    let split = x - step * 2.55;
-    p.vline(
-        split,
-        cy - 15. * s..=cy + 15. * s,
-        Stroke::new(s, white.gamma_multiply(0.35)),
-    );
+    p.vline(f.divider, cy-16.*s..=cy+16.*s, Stroke::new(1.3*s, white.gamma_multiply(0.25)));
     for (i, (tab, hint)) in [
         (DecompTab::Latest, "Latest releases"),
         (DecompTab::Favorites, "Favorites"),
@@ -171,8 +247,8 @@ pub(super) fn strip(
     .into_iter()
     .enumerate()
     {
-        let c = Pos2::new(x - step * (3.1 + i as f32), cy);
-        let hit = Rect::from_center_size(c, Vec2::splat(52. * s));
+        let c = Pos2::new([f.update.unwrap(), f.shelves[1], f.shelves[0]][i], cy);
+        let hit = Rect::from_center_size(c, Vec2::splat(56. * s));
         let resp = ui
             .interact(
                 hit,
@@ -186,13 +262,11 @@ pub(super) fn strip(
             .on_hover_text(hint)
             .on_hover_cursor(CursorIcon::PointingHand);
         let on = view.tab == tab;
-        let col = if on {
-            highlight(ui.ctx()).gamma_multiply(alpha)
-        } else if resp.hovered() {
-            white
-        } else {
-            white.gamma_multiply(0.8)
-        };
+        let col = if on || resp.hovered() {
+            let bounds = Rect::from_center_size(c, Vec2::new(56., 50.) * s);
+            crate::home_dock::icon_button(&p, bounds, tint, on, alpha);
+            tint.gamma_multiply(alpha)
+        } else { white };
         if tab == DecompTab::Latest {
             sparkle(&p, c + Vec2::new(-3., 3.) * s, 13. * s, col);
             sparkle(&p, c + Vec2::new(10., -10.) * s, 6. * s, col);
@@ -215,7 +289,7 @@ pub(super) fn strip(
             view.collection(if on { DecompTab::All } else { tab });
         }
     }
-    let f = Rect::from_center_size(Pos2::new(x - 6.1 * step, cy), Vec2::splat(48. * s));
+    let f = Rect::from_center_size(Pos2::new(f.setup.unwrap(), cy), Vec2::splat(56. * s));
     crate::transport::icon_filter(
         &p,
         f.shrink(8. * s),
@@ -231,12 +305,19 @@ pub(super) fn strip(
         view.filter_open = !view.filter_open;
     }
 
-    if reveal <= 0.001 || tiles.height() < 65. * s {
+    if reveal <= 0.001 || tiles.height() < 65. * tile_scale {
         return;
     }
-    let scale = (tiles.height() / crate::ALBUM_ROW_H).min(s);
+    let scale = (tiles.height() / crate::ALBUM_ROW_H).min(tile_scale);
     let previous = ui.clip_rect();
     ui.set_clip_rect(previous.intersect(row));
+    if view.platform_tiles.is_empty() {
+        p.text(tiles.center(), Align2::CENTER_CENTER,
+            if view.catalog_loading { "Fetching albums…" } else { "No platform albums available" },
+            FontId::proportional(21.*scale),white.gamma_multiply(reveal));
+        ui.set_clip_rect(previous);
+        return;
+    }
     let response = view.row.ui(
         ui,
         tiles,
@@ -249,16 +330,21 @@ pub(super) fn strip(
     );
     ui.set_clip_rect(previous);
     p.hline(area.x_range(), row.top(), crate::shelf_separator(s, alpha * reveal));
-    if let album_row::Action::Selected(key) | album_row::Action::Opened(key) = response {
+    open_album(view, response);
+}
+
+fn open_album(view: &mut DecompView, response: album_row::Action) {
+    if let album_row::Action::Opened(key) = response {
         view.status = None;
         view.platforms.clear();
-        if key != "all-projects" && key != "installed" {
+        if !matches!(key.as_str(), "all-projects" | "installed" | "updates" | "setup") {
             view.platforms.insert(key.clone());
         }
-        view.set_tab(if key == "installed" {
-            DecompTab::Installed
-        } else {
-            DecompTab::All
+        view.set_tab(match key.as_str() {
+            "installed" => DecompTab::Installed,
+            "updates" => DecompTab::Updates,
+            "setup" => DecompTab::Setup,
+            _ => DecompTab::All,
         });
     }
 }
@@ -266,7 +352,7 @@ pub(super) fn strip(
 // Reserve the caption and index below the actions. Keep the artwork and its
 // hit region together, including when a short window scales the stack down.
 pub(super) fn flow_layout(view: Rect, scale: f32) -> (Rect, Rect, f32) {
-    let s = scale.min(view.height() / 900.).max(0.001);
+    let s = scale.min(view.height() / 900.).min(view.width()/960.).max(0.001);
     let (upper, _) = crate::split_footer(view, 226. * s);
     let (art, actions) = crate::split_footer(upper, 100. * s);
     (art, actions, s)
@@ -277,179 +363,30 @@ pub(super) fn panel(
     view: &mut DecompView,
     rect: Rect,
     idx: Option<usize>,
-    side: bool,
-    flow: bool,
     alpha: f32,
     active: bool,
     scale: f32,
 ) {
     let p = ui.painter().with_clip_rect(rect);
-    let s = scale
-        .min(rect.width() / if side { 500. } else { 820. })
-        .min(rect.height() / if side { 470. } else { 94. });
-    let white = Color32::WHITE.gamma_multiply(alpha);
-    let ice = highlight(ui.ctx()).gamma_multiply(alpha);
-    let muted = Color32::from_rgb(178, 199, 218).gamma_multiply(alpha);
+    let s = scale.min(rect.width()/580.).min(rect.height()/94.);
     let Some(i) = idx else { return };
-    // Index rows can cover the project controls. Only the front row owns the click.
     let active = active && !view.cards.over_index_popup(ui);
-    if !side && !flow {
-        p.rect_filled(rect, 0., crate::BAND_BG.gamma_multiply(alpha));
-        let edge = crate::shelf_separator(scale, alpha);
-        p.hline(rect.x_range(), rect.top() + edge.width * 0.5, edge);
-    }
     let e = view.entries[i].clone();
-    let dir = install_dir(&e.slug);
-    let stamp = view.installed.get(&e.slug).and_then(Option::as_deref);
-    let state = card_action(stamp, view.remote.get(&e.slug));
-    let installed = stamp.is_some();
-    let unavailable = view.remote.get(&e.slug).and_then(|r| r.err.as_deref());
+    let dir = view.locations.dir(&e.slug);
     let cx = rect.center().x;
-    let text = |y: f32, label: &str, font: FontId, color| {
-        let short = crate::ellipsize(&p, label, &font, rect.width() - 36. * s);
-        p.text(Pos2::new(cx, y), Align2::CENTER_CENTER, short, font, color);
-    };
-    if side {
-        p.rect(
-            rect.shrink(2. * s),
-            18. * s,
-            crate::BAND_BG.gamma_multiply(0.92 * alpha),
-            Stroke::new(1., ice.gamma_multiply(0.35)),
-            StrokeKind::Inside,
-        );
-        let art = Rect::from_min_max(
-            rect.min + Vec2::splat(18. * s),
-            Pos2::new(rect.right() - 18. * s, rect.bottom() - 258. * s),
-        );
-        if let Some(src) = view.cards.cover_of(Path::new(&e.slug))
-            && let Some(tex) = view.row.cover_tex(ui.ctx(), src)
-        {
-            let r = fit_rect(art, tex.size_vec2().x, tex.size_vec2().y);
-            p.add(egui::Shape::image(
-                tex.id(),
-                r,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
-                white,
-            ));
-        }
-        let y = art.bottom() + 30. * s;
-        text(y, &e.name, bold(&p, 32. * s), white);
-        text(
-            y + 38. * s,
-            &format!(
-                "{}  /  {}  /  {}",
-                catalog::console_label(&e.console),
-                e.kind.label(),
-                e.version
-            ),
-            FontId::proportional(20. * s),
-            muted,
-        );
-        let desc = preparation::profile(&e)
-            .map(|p| format!("Requires {}", p.title))
-            .unwrap_or_else(|| {
-                if !e.requirements.is_empty() {
-                    e.requirements.clone()
-                } else {
-                    e.repo.clone()
-                }
-            });
-        text(y + 73. * s, &desc, FontId::proportional(19. * s), muted);
-    }
-    let cy = rect.bottom() - if side { 92. * s } else { 64. * s };
-    let mut buttons = vec![];
-    if let Some(dl) = view.downloads.get(&e.slug) {
-        let progress = dl.lock().unwrap_or_else(|e| e.into_inner());
-        text(
-            cy,
-            &format!("{}  {:.0}%", progress.stage, progress.frac * 100.),
-            bold(&p, 21. * s),
-            ice,
-        );
-    } else {
-        if installed {
-            buttons.push("Play");
-        }
-        if state == Action::Update {
-            buttons.push("Update");
-        }
-        if !installed && unavailable.is_none() {
-            buttons.push("Install");
-        }
-        if installed && preparation::profile(&e).is_some() {
-            buttons.push("Locate game");
-        }
-        buttons.push("Details");
-        if !e.repo.is_empty() && (side || unavailable.is_some()) && buttons.len() < 3 {
-            buttons.push("Releases");
-        }
-    }
-    let step = (rect.width() / buttons.len().max(1) as f32).min(162. * s);
-    for (j, &label) in buttons.iter().enumerate() {
+    let cy = rect.center().y - 14.*s;
+    let mut buttons = view.primary_ops(&e);
+    buttons.push(("Details",PaneOp::Details));
+    let step = (rect.width() / buttons.len().max(1) as f32).min(182. * s);
+    for (j, &(label,op)) in buttons.iter().enumerate() {
         let center = Pos2::new(cx + (j as f32 - (buttons.len() - 1) as f32 / 2.) * step, cy);
         let b = Rect::from_center_size(center, Vec2::new(step - 12. * s, 47. * s));
-        let resp = ui
-            .interact(
-                b,
-                ui.scope_id().with(("project-op", label)),
-                if active {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                },
-            )
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let primary = matches!(label, "Play" | "Install");
-        let intensity = if resp.hovered() {
-            0.31
-        } else if primary {
-            0.19
-        } else {
-            0.05
-        };
-        p.rect(
-            b,
-            12. * s,
-            ice.gamma_multiply(intensity),
-            Stroke::new(1.3 * s, ice.gamma_multiply(if primary { 1. } else { 0.38 })),
-            StrokeKind::Inside,
-        );
-        p.text(
-            center,
-            Align2::CENTER_CENTER,
-            label,
-            bold(&p, 19. * s),
-            if primary { ice } else { white },
-        );
-        if resp.clicked() {
-            match label {
-                "Play" => run_pane_op(ui.ctx(), view, &e, &dir, PaneOp::Play),
-                "Install" | "Update" => view.download(&e),
-                "Locate game" => view.prepare = Some(preparation::start(&e, vec![], true)),
-                "Releases" => ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
-                    "https://github.com/{}/releases",
-                    e.repo
-                ))),
-                _ => view.details = !view.details,
-            }
+        if pane_button(ui, &p, b, label, label, true, active, alpha, s) {
+            run_pane_op(ui.ctx(),view,&e,&dir,op);
         }
     }
-    let host = match std::env::consts::OS {
-        "windows" => "Windows",
-        "macos" => "macOS",
-        _ => "Linux",
-    };
-    let arch = if cfg!(target_arch = "x86_64") {
-        "x64"
-    } else {
-        std::env::consts::ARCH
-    };
-    let status = view
-        .remote
-        .get(&e.slug)
-        .and_then(|r| r.err.clone())
-        .or_else(|| view.notice.clone())
-        .unwrap_or_else(|| format!("{host} {arch}   /   {}   /   {}", e.version, activity(&e)));
+    let muted = Color32::from_gray(204).gamma_multiply(alpha);
+    let status = view.notice.clone().filter(|_| view.downloads.is_empty()).unwrap_or_else(||view.project_status(&e));
     let line = Pos2::new(cx, cy + 42. * s);
     let font = FontId::proportional(18. * s);
     let short = crate::ellipsize(&p, &status, &font, rect.width() - 24. * s);
@@ -472,6 +409,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn single_press_preserves_the_open_collection_until_activation() {
+        let mut view = DecompView::new();
+        open_album(&mut view, album_row::Action::Selected("xbox".into()));
+        assert!(view.platforms.is_empty());
+        open_album(&mut view, album_row::Action::Opened("xbox".into()));
+        assert!(view.platforms.contains("xbox"));
+        open_album(&mut view, album_row::Action::Selected("installed".into()));
+        assert_eq!(view.tab, DecompTab::All);
+        assert!(view.platforms.contains("xbox"));
+        open_album(&mut view, album_row::Action::Opened("installed".into()));
+        assert_eq!(view.tab, DecompTab::Installed);
+    }
+
+    #[test]
+    fn album_front_uses_available_art_and_updates_without_reselecting() {
+        let mut v = DecompView::new();
+        v.entries.truncate(6);
+        for e in &mut v.entries { e.console = "xbox".into(); }
+        v.sync_items();
+        v.rebuild_platforms();
+        v.row.selected = 1;
+        let front = CoverSrc::File("first.png".into());
+        let other = CoverSrc::File("fifth.png".into());
+        v.cards.set_cover(Path::new(&v.entries[4].slug), other.clone());
+        v.refresh_album_art();
+        let xbox = v.platform_tiles.iter().position(|a| a.dir == Path::new("xbox")).unwrap();
+        assert_eq!(v.platform_tiles[xbox].covers.last(),Some(&other));
+        v.cards.set_cover(Path::new(&v.entries[0].slug), front.clone());
+        v.refresh_album_art();
+        assert_eq!(v.platform_tiles[xbox].covers, vec![other, front.clone()]);
+        assert_eq!(v.platform_tiles[0].covers.last(),Some(&front));
+        assert_eq!(v.platform_tiles[xbox].url_count,6);
+        assert_eq!(v.row.selected, 1);
+    }
+
+    #[test]
     fn project_actions_fit_between_cover_and_caption() {
         for height in [300., 675., 900., 1200.] {
             let view = Rect::from_min_size(Pos2::new(0., 62.), Vec2::new(1280., height));
@@ -488,7 +461,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut view = DecompView::default();
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 900.));
-        let pos = Pos2::new(54., 862.);
+        let pos = Pos2::new(150., 862.);
         let mut layout = 0;
         for expected in [false, true] {
             for pressed in [None, Some(true), Some(false)] {
@@ -512,9 +485,11 @@ mod tests {
 
     #[test]
     fn platform_toolbar_stays_pinned_and_reclaims_tile_space() {
-        for width in [640., 1600.] {
+        for width in [640., 1600., 2400.] {
             let area = Rect::from_min_size(Pos2::new(25., 70.), Vec2::new(width, 900.));
             let (closed, footer, _) = platform_layout(area, 1., 0.);
+            let expected = toolbar::BrowserFooter::HEIGHT * toolbar::BrowserFooter::unit(width, 1.);
+            assert!((footer.height() - expected).abs() < 0.001);
             let (open, _, tiles) = platform_layout(area, 1., 1.);
             assert!((closed.height() - open.height() - tiles.height()).abs() < 0.001);
             for t in [0., 0.5, 1.] {
