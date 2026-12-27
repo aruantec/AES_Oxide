@@ -78,7 +78,7 @@ fn presenter(device: Device, rx: mpsc::Receiver<Message>) {
     }
 }
 
-pub(super) struct Display {
+pub(crate) struct Display {
     device: Device,
     queue: Queue,
     ui: Device,
@@ -475,8 +475,33 @@ impl Display {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn transfer(&mut self, source: &Texture) -> Result<Option<Arc<Texture>>, ()> {
+    // A core that already owns its rendering device can use the same
+    // leased output ring without opening another adapter.
+    pub fn from_renderer(ui:Device, device:Device, queue:Queue) -> Option<Self> {
+        let target=dx(&ui)?;
+        if let Some(writer)=dx(&device) {
+            // SAFETY: the two COM device handles own their references.
+            if unsafe { writer.GetAdapterLuid()!=target.GetAdapterLuid() } { return None; }
+            return Self::start(ui,device,queue);
+        }
+        if !device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32) {
+            return None;
+        }
+        // A shared D3D texture must belong to this exact physical device.
+        // SAFETY: the hal guard holds the live Vulkan device during the query.
+        unsafe {
+            let hal=device.as_hal::<wgpu::hal::api::Vulkan>()?;
+            let mut ids=ash::vk::PhysicalDeviceIDProperties::default();
+            let mut props=ash::vk::PhysicalDeviceProperties2::default().push_next(&mut ids);
+            hal.shared_instance().raw_instance().get_physical_device_properties2(hal.raw_physical_device(),&mut props);
+            let luid=target.GetAdapterLuid();
+            if ids.device_luid_valid==0 || ids.device_luid[..4]!=luid.LowPart.to_le_bytes()
+                || ids.device_luid[4..]!=luid.HighPart.to_le_bytes() { return None; }
+        }
+        Self::start(ui,device,queue)
+    }
+
+    pub fn transfer(&mut self, source: &Texture) -> Result<Option<Arc<Texture>>, ()> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.enqueue(source, None, None, move |texture| {
             let _ = tx.send(texture);

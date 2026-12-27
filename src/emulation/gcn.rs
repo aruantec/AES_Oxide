@@ -20,7 +20,7 @@ mod display;
 #[path = "gcn_replay.rs"]
 mod replay;
 #[cfg(windows)]
-use display::Display;
+pub(super) use display::Display;
 #[cfg(not(windows))]
 struct Display;
 use std::{

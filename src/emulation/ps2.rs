@@ -16,6 +16,8 @@ use std::{
 #[derive(Default)]
 struct Shared {
     frames: Arc<Mutex<wgc::FrameSlot>>,
+    texture: Mutex<Option<Arc<wgpu::Texture>>>,
+    no_sharing: AtomicBool,
     render: Arc<wgc::RenderShared>,
     gpu: Arc<wgc::GpuState>,
     slot: AtomicU32,
@@ -407,7 +409,7 @@ impl Session {
         self.shared.dump.store(true, Relaxed);
     }
 
-    pub fn start(game: &Path, bios: Option<String>, language: u8, display: Option<(wgpu::Device,wgpu::Queue)>) -> Result<Self, String> {
+    pub fn start(game: &Path, bios: Option<String>, language: u8, display: Option<wgpu::Device>) -> Result<Self, String> {
         let shared = Arc::new(Shared::default());
         let state = shared.clone();
         shared.input.store(input(0, [0.; 2], [0.; 2]), Relaxed);
@@ -430,6 +432,9 @@ impl Session {
     }
     pub fn pad(&self, bits: u16, left: [f32; 2], right: [f32; 2]) {
         self.shared.input.store(input(bits, left, right), Relaxed)
+    }
+    pub fn take_texture(&self) -> Option<Arc<wgpu::Texture>> {
+        self.shared.texture.lock().unwrap().take()
     }
     pub fn frames(&self) -> &Arc<Mutex<wgc::FrameSlot>> {
         &self.shared.frames
@@ -501,12 +506,14 @@ impl Drop for Session {
 // The GS and UI can use different backends. Upload packed GS pixels
 // to the UI device and let CaptureShader unpack them. Keep two buffers
 // and never overwrite one the UI still holds.
+#[cfg(test)]
 struct DisplayUpload {
     device: wgpu::Device,
     queue: wgpu::Queue,
     buffers: Vec<Arc<wgpu::Buffer>>,
 }
 
+#[cfg(test)]
 impl DisplayUpload {
     fn publish(&mut self, s:&Shared, fb:&[u32], w:usize, h:usize) -> bool {
         if fb.is_empty() || w.checked_mul(h) != Some(fb.len()) { return false; }
@@ -559,6 +566,8 @@ const BOOT_FIELDS: usize = 6;
 enum DisplayJob {
     Boot(Option<Scanout>, Vec<i16>, Duration),
     Live(Option<Scanout>),
+    #[cfg(windows)]
+    Texture(Arc<wgpu::Texture>,Scanout),
 }
 
 struct DisplayTx {
@@ -699,20 +708,21 @@ impl DiscLogo {
     }
 }
 
-fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<(wgpu::Device,wgpu::Queue)>) -> Result<(), String> {
+fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<wgpu::Device>) -> Result<(), String> {
     // The UI can use a different backend, requiring a full copy per
     // field. Overlap it with the next CPU slice. A rendezvous gives
     // backpressure without a queue of increasingly stale pictures.
     std::thread::scope(|scope| {
         let (jobs, rx) = std::sync::mpsc::sync_channel(BOOT_FIELDS);
+        s.no_sharing.store(!cfg!(windows) || display.is_none()
+            || std::env::var_os("ARUANPS2_HOST_SCANOUT").is_some(),Relaxed);
         let (ack, ready) = std::sync::mpsc::sync_channel(0);
         let audio: psx::AudioQueue = Default::default();
         let startup_audio = audio.clone();
         let worker = std::thread::Builder::new().name("PS2 display".into())
             .spawn_scoped(scope, move || {
-                let mut upload = display.map(|(device, queue)| DisplayUpload {
-                    device, queue, buffers: Vec::new(),
-                });
+                #[cfg(windows)]
+                let mut bridge:Option<super::gcn::Display>=None;
                 let mut scratch = Vec::new();
                 let mut next = None;
                 while let Ok(job) = rx.recv() {
@@ -725,16 +735,47 @@ fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<(wgp
                             feed_audio(&startup_audio, &samples);
                             frame
                         }
+                        #[cfg(windows)]
+                        DisplayJob::Texture(source,preview) => {
+                            next=None;
+                            if ack.send(()).is_err() { break; }
+                            if bridge.is_none() && !s.no_sharing.load(Relaxed)
+                                && let Some(ui)=display.as_ref()
+                                && let Some((device,queue))=aruanps2::gs::gpu::output_device() {
+                                bridge=super::gcn::Display::from_renderer(ui.clone(),device,queue);
+                            }
+                            match bridge.as_mut().ok_or(()).and_then(|b|b.transfer(&source)) {
+                                Ok(Some(tex))=>{
+                                    let mut frame=s.frames.lock().unwrap_or_else(|e|e.into_inner());
+                                    frame.direct=None;
+                                    frame.rgba.clear();
+                                    frame.picture_id=None;
+                                    frame.w=tex.width() as usize;
+                                    frame.h=tex.height() as usize;
+                                    frame.aspect=4./3.;
+                                    *s.texture.lock().unwrap()=Some(tex);
+                                    frame.seq+=1;
+                                    s.hardware.store(true,Relaxed);
+                                    s.loaded.store(true,Relaxed);
+                                    continue;
+                                }
+                                Ok(None)=>continue,
+                                Err(())=>{
+                                    bridge=None;
+                                    s.no_sharing.store(true,Relaxed);
+                                    Some(preview)
+                                }
+                            }
+                        }
                         DisplayJob::Live(frame) => {
                             next = None;
                             if ack.send(()).is_err() { break; }
                             frame
                         }
                     };
+                    *s.texture.lock().unwrap()=None;
                     let Some((frame, w, h)) = picture else { continue; };
-                    if !(w*h >= 1<<20 && upload.as_mut().is_some_and(|u| u.publish(s, &frame, w, h))) {
-                        psx::publish_frame(&s.frames, &s.render, &frame, w, h, &mut scratch, 4. / 3.);
-                    }
+                    psx::publish_frame(&s.frames, &s.render, &frame, w, h, &mut scratch, 4. / 3.);
                     s.hardware.store(true, Relaxed);
                     s.loaded.store(true, Relaxed);
                 }
@@ -849,6 +890,11 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
         use aruanps2::machine::Post;
         let mut options = core.present_opts();
         options.post = if s.aa.load(Relaxed) { Post::Aa } else { Post::None };
+        options.gpu_output = !startup && display.is_some() && !s.no_sharing.load(Relaxed)
+            && s.render.brightness.load(Relaxed)==1f32.to_bits()
+            && s.render.saturation.load(Relaxed)==1f32.to_bits()
+            && s.render.tint.load(Relaxed)==0xffffff
+            && !core.needs_disc_loader() && !core.firmware_logo_active();
         core.set_present_opts(options);
         core.set_smooth_textures(s.smooth_textures.load(Relaxed));
         let selected = s.scale.load(Relaxed).min(MAX_SCALE);
@@ -964,7 +1010,12 @@ fn present(core: &Ps2, s: &Shared, scratch: &mut Vec<u8>, display: Option<&Displ
     }
     if let Some(tx) = display {
         if let Some(picture) = core.framebuffer_shared().filter(|_| core.gpu_active()) {
-            if tx.send(Some(picture)).is_ok() { return; }
+            #[cfg(windows)]
+            if let Some(texture)=core.display_texture() {
+                if tx.jobs.send(DisplayJob::Texture(texture,picture)).is_ok() && tx.ready.recv().is_ok() {return;}
+            } else if tx.send(Some(picture)).is_ok() {return;}
+            #[cfg(not(windows))]
+            if tx.send(Some(picture)).is_ok() {return;}
         } else {
             // Complete the last shared scanout before switching to local pixels.
             let _ = tx.send(None);

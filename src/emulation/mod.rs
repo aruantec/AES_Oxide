@@ -2295,10 +2295,9 @@ impl EmuView {
                 self.embedded_fallback = Some(game.to_path_buf());
             }
             // Keep the resizable surface's submission queue on the UI
-            // thread. PSP and PS2 have independent GPU renderers and
-            // publish through the same frame slot as the other cores.
-            // GameCube imports into the UI device without using its queue.
-            let gcn_device = self.cap_shader.as_ref().filter(|_| gamecube)
+            // thread. PS2 and GCX only need the device for importing
+            // their finished textures. Each renderer submits on its own queue.
+            let display_device = self.cap_shader.as_ref().filter(|_| gamecube || ps2)
                 .map(|cs| cs.wgpu_parts().0.clone());
             let layout_3ds = cfg.three_ds_layout;
             let model2_filter = self.render.model2_filter;
@@ -2344,13 +2343,13 @@ impl EmuView {
                             ArcadeSet::Ssv(roms) => cps::Session::start_ssv(&g, roms).map(Session::Cps),
                         })
                 } else if ps2 {
-                    ps2::Session::start(&g, ps2_bios, ps2_language, None).map(Session::Ps2)
+                    ps2::Session::start(&g, ps2_bios, ps2_language, display_device).map(Session::Ps2)
                 } else if portable {
                     psp::Session::start(&g, None).map(Session::Psp)
                 } else if gamecube && wii_u {
-                    gcn::Session::start_wiiu(&g, gcn_device, wii_key.clone(), &mii_dir).map(Session::Gcn)
+                    gcn::Session::start_wiiu(&g, display_device, wii_key.clone(), &mii_dir).map(Session::Gcn)
                 } else if gamecube {
-                    gcn::Session::start(&g, gcn_device, gc_bios, wii, wii_key.clone()).map(Session::Gcn)
+                    gcn::Session::start(&g, display_device, gc_bios, wii, wii_key.clone()).map(Session::Gcn)
                 } else if sega_saturn {
                     saturn::Session::start_with(&g, sat_bios).map(Session::Sat)
                 } else if dreamcast {
@@ -6496,8 +6495,12 @@ fn draw_session(
             // buffer back so the capture thread's scratch<->slot
             // ping-pong stays allocation-free.
             let mut slot = session.frames().lock().unwrap_or_else(|p| p.into_inner());
-            if slot.seq != emu.slot_seq && let Session::Gcn(gs) = session
-                && let Some(cs) = &mut emu.cap_shader && let Some(texture) = gs.take_texture()
+            if slot.seq != emu.slot_seq && let Some(cs) = &mut emu.cap_shader
+                && let Some(texture) = (match session {
+                    Session::Gcn(gs) => gs.take_texture(),
+                    Session::Ps2(ps) => ps.take_texture(),
+                    _ => None,
+                })
             {
                 let (w, h, seq) = (slot.w, slot.h, slot.seq);
                 emu.frame_aspect = slot.aspect;
