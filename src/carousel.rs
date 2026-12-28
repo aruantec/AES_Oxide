@@ -526,6 +526,8 @@ pub struct Carousel {
     /// ROM mode + shadPS4 handler — shows the "Patches" + "Cheats"
     /// entries (ShadPs4PatchesMenuItem / ShadPs4CheatsMenuItem).
     pub shadps4_menu: bool,
+    /// ROM mode + the built-in PS2 core — shows the "Patches" entry.
+    pub ps2_menu: bool,
     /// ROM mode + cemu handler — shows the "Graphic Packs" entry
     /// (ShowCurrentSectionCemuGraphicPacksMenuItem).
     pub cemu_menu: bool,
@@ -616,6 +618,7 @@ impl Carousel {
             xenia_menu: false,
             rpcs3_menu: false,
             shadps4_menu: false,
+            ps2_menu: false,
             cemu_menu: false,
             decomp_menu: false,
             decomp_installed: BTreeSet::new(),
@@ -3321,7 +3324,7 @@ impl Carousel {
                     // Lacrima's per-game Patches menu item (Xenia adds
                     // Custom Config, shadPS4 adds Cheats).
                     if self.rom_mode
-                        && (self.xenia_menu || self.rpcs3_menu || self.shadps4_menu)
+                        && (self.xenia_menu || self.rpcs3_menu || self.shadps4_menu || self.ps2_menu)
                         && ui.button("Patches").clicked()
                     {
                         action = Action::Patches(p.clone());

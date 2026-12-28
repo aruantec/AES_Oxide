@@ -402,39 +402,6 @@ pub fn overlay(ctx: &Context, scale: f32, cfg: &mut Emulation) -> bool {
         p.rect_filled(output.rect, 16. * s, tint.gamma_multiply(if output.hovered() { 0.3 } else { 0.15 }));
         text(48., 355., &format!("Audio output   ·   {label}   ›"), 15., true, WHITE);
         output.on_hover_text("Switch between phone, both devices and PC speakers");
-        #[cfg(windows)]
-        let mut toggle = |ui: &mut Ui, left: f32, label: &str, tip: &str, value: &mut bool| {
-            let response = ui.interact(
-                rect(left, 338., 250., 34.),
-                ui.scope_id().with(label),
-                Sense::click(),
-            );
-            if response.clicked() {
-                *value = !*value;
-                dirty = true;
-            }
-            response.on_hover_text(tip);
-            let rail = rect(left, 345., 36., 20.);
-            p.rect_filled(
-                rail,
-                10. * s,
-                if *value { tint } else { Color32::from_gray(80) },
-            );
-            p.circle_filled(
-                pos(left + if *value { 26. } else { 10. }, 355.),
-                7. * s,
-                if *value { Color32::BLACK } else { WHITE },
-            );
-            text(left + 48., 355., label, 15., true, WHITE);
-        };
-        #[cfg(windows)]
-        toggle(
-            ui,
-            327.,
-            "Minimize to tray",
-            "Keep AES in the tray between games. Click the tray icon to restore.",
-            &mut cfg.remote_to_tray,
-        );
         text(32., 393., "Accent", 15., true, LIGHT);
         let auto = ui.interact(
             rect(100., 378., 52., 30.),

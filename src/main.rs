@@ -8680,6 +8680,12 @@ fn effects_rows(
         y += 40.0 * s;
         label_row(ui, y, "Custom cursor", &mut settings.ui.custom_cursor, "custom-cursor-toggle");
         icons::set_custom_cursor(ui.ctx(), settings.ui.custom_cursor);
+        #[cfg(windows)]
+        {
+            y += 40.0 * s;
+            // Keep the existing preference so paired and standalone users retain their choice.
+            label_row(ui, y, "Minimize to tray", &mut settings.emulation.remote_to_tray, "minimize-to-tray-toggle");
+        }
         y += 46.0 * s;
 
         // "Albums" section — port-only (Lacrima's UI tab has no album
@@ -10918,15 +10924,27 @@ mod tests {
         let cursor = label("Custom cursor");
         assert!(title.bottom() < tint.top() && tint.bottom() < cursor.top());
         assert!((title.left() - tint.left()).abs() < 2.);
-        let pos = cursor.right_center() + Vec2::X * 30.;
-        let _ = frame(&mut settings, vec![egui::Event::PointerMoved(pos)]);
-        for pressed in [true, false] {
-            let _ = frame(&mut settings, vec![egui::Event::PointerButton {
-                pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-            }]);
-        }
+        let click_toggle = |settings: &mut settings::Settings, row: Rect| {
+            let pos = row.right_center() + Vec2::X * 30.;
+            let _ = frame(settings, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let _ = frame(settings, vec![egui::Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        click_toggle(&mut settings, cursor);
         assert!(!settings.ui.custom_cursor);
         assert!(settings.effects.song_tint);
+        #[cfg(windows)]
+        {
+            let tray = label("Minimize to tray");
+            assert!(cursor.bottom() < tray.top() && tray.bottom() < label("Albums").top());
+            let before = settings.emulation.remote_to_tray;
+            click_toggle(&mut settings, tray);
+            assert_eq!(settings.emulation.remote_to_tray, !before);
+            assert!(!settings.ui.custom_cursor);
+        }
     }
 
     #[test]

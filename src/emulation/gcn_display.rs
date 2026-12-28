@@ -501,6 +501,7 @@ impl Display {
         Self::start(ui,device,queue)
     }
 
+    #[cfg(test)]
     pub fn transfer(&mut self, source: &Texture) -> Result<Option<Arc<Texture>>, ()> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.enqueue(source, None, None, move |texture| {

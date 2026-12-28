@@ -1745,7 +1745,7 @@ fn stage_asset(
     result
 }
 
-fn open_in_file_manager(dir: &Path) {
+pub(super) fn open_in_file_manager(dir: &Path) {
     let _ = if cfg!(windows) {
         std::process::Command::new("explorer").arg(dir).spawn()
     } else if cfg!(target_os = "macos") {
@@ -3020,7 +3020,7 @@ fn draw_capture(
     if let Some(msg) = msg {
         if !view.stop_pending && matches!(status, xenia::Status::Resolving | xenia::Status::Capturing) {
             let label = if matches!(status, xenia::Status::Resolving) { "Starting game…" } else { "Waiting for the first frame…" };
-            super::draw_launch_screen(painter, rect, &game_name, label, None, alpha, s);
+            super::draw_launch_screen(painter, rect, &game_name, label, super::LaunchBar::Moving, alpha, s);
             return;
         }
         painter.text(

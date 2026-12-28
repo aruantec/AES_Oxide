@@ -300,9 +300,14 @@ pub(crate) fn audio_rail_bounds(area: Rect, s: f32) -> Rect {
     rail(audio_rail_area(area), s, Mode::Carousel, usize::MAX)
 }
 
-/// Short lists stay centered. Dense lists still use the full available rail.
+const MAX_TICKS: usize = 18;
+
+/// Short lists stay centered at a 19-point pitch. Spread them out gradually
+/// as they fill the rail, keeping the full span for dense collections.
 pub(super) fn rail(rect: Rect, s: f32, mode: Mode, n: usize) -> Rect {
-    let span = 38. * s * n.saturating_sub(1).max(1) as f32;
+    let intervals = n.saturating_sub(1).max(1) as f32;
+    let fill = (intervals / (MAX_TICKS - 1) as f32).clamp(0.5, 1.);
+    let span = 38. * s * intervals * fill;
     if vertical(mode) {
         return Rect::from_center_size(
             Pos2::new(rect.right() - 48. * s, rect.center().y),
@@ -315,8 +320,8 @@ pub(super) fn rail(rect: Rect, s: f32, mode: Mode, n: usize) -> Rect {
     )
 }
 
-// Dense collections use a ruler with five intervals per section. The
-// visual density never limits the precision of pointer input or the popup.
+// The active and fading rails share the same density. Pointer input and
+// the popup still address every item, even when several share one mark.
 #[derive(Clone, Copy)]
 struct IndexScale {
     items: usize,
@@ -325,14 +330,8 @@ struct IndexScale {
 
 impl IndexScale {
     fn new(items: usize, length: f32, s: f32) -> Self {
-        let intervals = ((length / (22. * s).max(10.)) as usize).clamp(1, 50);
-        let ticks = if items <= intervals + 1 {
-            items
-        } else if intervals >= 5 {
-            intervals / 5 * 5 + 1
-        } else {
-            intervals + 1
-        };
+        let intervals = ((length / (11. * s).max(5.)) as usize).clamp(1, MAX_TICKS - 1);
+        let ticks = items.min(intervals + 1);
         Self { items, ticks }
     }
 
@@ -363,10 +362,10 @@ pub(crate) fn selected_row(p: &egui::Painter, row: Rect, s: f32, alpha: f32) {
 fn draw_ticks(p: &egui::Painter, track: Rect, upright: bool, scale: IndexScale,
     current: usize, pivot: Option<f32>, s: f32, alpha: f32, accent: Option<Color32>) {
     let ticks = scale.ticks;
-    
+
     let selected_at = scale.position(current);
     let step = track.width() / (ticks - 1) as f32;
-    let width = (step * 0.61).min(60. * s);
+    let width = (step * 0.65).min(30. * s);
     for j in 0..ticks {
         let selected = j == selected_at.round() as usize;
         let at = j as f32;
@@ -378,13 +377,13 @@ fn draw_ticks(p: &egui::Painter, track: Rect, upright: bool, scale: IndexScale,
             Color32::from_gray(egui::lerp(116.0..=220., wave) as u8)
         };
         let center = Pos2::new(track.left() + step * at, track.center().y);
-        let mark = Rect::from_center_size(center, Vec2::new(width, ((7. + wave * 2.) * s).max(2.)));
+        let mark = Rect::from_center_size(center, Vec2::new(width, ((3.5 + wave) * s).max(1.)));
         let mark = if upright { transpose(mark) } else { mark };
         if wave > 0.03 || selected {
-            let glow = mark.expand2(Vec2::new(7., 8.) * s);
+            let glow = mark.expand2(Vec2::new(3.5, 4.) * s);
             crate::home_dock::selection(p, glow, col, alpha * if selected { 0.86 } else { wave * 0.45 });
         }
-        p.rect_filled(mark, 5. * s, col.gamma_multiply(alpha));
+        p.rect_filled(mark, 2.5 * s, col.gamma_multiply(alpha));
     }
 }
 
@@ -395,8 +394,7 @@ pub(super) fn fading_index(ui: &egui::Ui, area: Rect, mode: Mode, n: usize, cur:
     if n < 2 || area.width() < 140. * s || !area.contains_rect(hit) { return; }
     let upright = vertical(mode);
     let track = if upright { transpose(hit) } else { hit };
-    let mut scale = IndexScale::new(n, track.width(), s);
-    scale.ticks = scale.ticks.min(9);
+    let scale = IndexScale::new(n, track.width(), s);
     draw_ticks(&ui.painter().with_clip_rect(area), track, upright, scale, cur, None, s, alpha, accent);
 }
 
@@ -469,8 +467,7 @@ impl Carousel {
             visible.iter().position(|&i| i == self.sel).unwrap_or(0)
         };
         // Group dense collections visually, but scrub the full item range.
-        let mut scale = IndexScale::new(n, track.width(), s);
-        scale.ticks = scale.ticks.min(9);
+        let scale = IndexScale::new(n, track.width(), s);
         // Follow every input frame. Only the row index is discrete.
         let pivot = focus.map(|_| state.fraction * (scale.ticks - 1) as f32);
         let accent = crate::song_tint(&ctx);
@@ -671,11 +668,10 @@ mod tests {
     }
     #[test]
     fn large_indexes_group_marks_without_quantizing_selection() {
-        for length in [180., 480., 1250.] {
+        for (length, ticks) in [(180., 17), (480., 18), (1250., 18)] {
             let scale = IndexScale::new(100_000, length, 1.);
-            assert!(scale.ticks <= 51);
-            assert_eq!((scale.ticks - 1) % 5, 0);
-            assert!(length / (scale.ticks - 1) as f32 >= 22.);
+            assert_eq!(scale.ticks, ticks);
+            assert!(length / (scale.ticks - 1) as f32 >= 11.);
             assert_eq!(scale.position(0), 0.);
             assert_eq!(scale.position(99_999), (scale.ticks - 1) as f32);
             assert!(scale.position(50_001) > scale.position(50_000));
@@ -691,13 +687,14 @@ mod tests {
                 let r = rail(area, 1., mode, n);
                 if vertical(mode) { transpose(r) } else { r }
             };
-            let short = axis(10);
+            let short = axis(8);
             assert_eq!(short.center().x, if vertical(mode) { area.center().y } else { area.center().x });
-            assert_eq!(short.width(), 9. * 38.);
-            for i in 0..10 {
-                assert_eq!(index(short.left() + i as f32 * 38., short, 10), i);
+            assert_eq!(short.width(), 7. * 19.);
+            for i in 0..8 {
+                assert_eq!(index(short.left() + i as f32 * 19., short, 8), i);
             }
-            assert_eq!(axis(2).width(), 38.);
+            assert_eq!(axis(2).width(), 19.);
+            assert_eq!(IndexScale::new(18, axis(18).width(), 1.).ticks, 18);
             assert!(!vertical(mode));
             assert_eq!(axis(1000).width(), 800.);
         }

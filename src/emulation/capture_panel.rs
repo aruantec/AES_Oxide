@@ -287,6 +287,18 @@ fn system(ui: &mut egui::Ui, k: f32, r: &mut settings::RenderOpts, rows: PanelRo
                 render_toggle(ui, "Smooth textures", &mut r.ps2_smooth_textures, k);
                 render_toggle(ui, "Anti-aliasing", &mut r.ps2_aa, k);
             });
+            let live = rows.patches.and_then(|p| Some((p, p.get(super::ps2_patches::SIXTY)?)));
+            let mut sixty = live.is_some_and(|(_, on)| on);
+            ui.add_enabled_ui(live.is_some(), |ui| render_toggle(ui, "60 FPS", &mut sixty, k));
+            if let Some((patches, on)) = live && on != sixty {
+                patches.enable(super::ps2_patches::SIXTY, sixty);
+            }
+            let note = if live.is_some() {
+                "Draws 60 pictures per second instead of 30, at the normal game speed."
+            } else {
+                "60 FPS is not available for this game."
+            };
+            ui.label(RichText::new(note).size(15. * k).color(SUB));
         } else if rows.gcn {
             render_toggle(ui, "Smoothing", &mut r.gcn_smooth, k);
             render_toggle(ui, "Anti-aliasing", &mut r.gcn_aa, k);

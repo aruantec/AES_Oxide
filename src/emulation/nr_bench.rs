@@ -146,7 +146,7 @@ fn bench_frames(
 
 /// Copy the `Rgba8Unorm` target back as opaque RGBA8 (no swizzle, no
 /// gamma conversion — the PNG holds exactly what the shader wrote).
-fn readback_rgba(
+pub(crate) fn readback_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     target: &wgpu::Texture,
@@ -959,7 +959,7 @@ fn preview_panel(rs: &egui_wgpu::RenderState, cs: &CaptureShader, out: &std::pat
                 |ui| {
                     if round == 1 {
                         crate::emulation::draw_launch_screen(ui.painter(), area, "Final Fantasy VII (USA) (Disc 1)", "Extracting disc…",
-                            Some((318<<20, 712<<20)), 1., 1.);
+                            crate::emulation::LaunchBar::Bytes(318<<20, 712<<20), 1., 1.);
                         return;
                     }
                     let mut open = true;

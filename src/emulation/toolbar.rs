@@ -8,19 +8,6 @@ use std::time::{Duration, Instant, SystemTime};
 /// Center spacing for the right-aligned browser controls, including app icons.
 pub(super) const BROWSE_STEP: f32 = 64.;
 
-pub(crate) fn layout(
-    ui: &mut Ui,
-    x: f32,
-    cy: f32,
-    wide: bool,
-    current: u8,
-    alpha: f32,
-    active: bool,
-    s: f32,
-) -> Option<u8> {
-    layout_buttons(ui, Pos2::new(x, cy), wide.then_some(BROWSE_STEP * s), current, alpha, active, s)
-}
-
 /// Reference dimensions are in the 1650-wide library artwork's coordinate space.
 /// The two action groups collapse independently, leaving the centre for the album.
 pub(crate) struct BrowserFooter {

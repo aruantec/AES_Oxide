@@ -705,7 +705,7 @@ dependencies = [
 [[package]]
 name = "aruanps2"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#f22989ef43d8ac37b0ce55c656624ace71a26500"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#a2fc3ad1d654de141b25629b1023403efeff7490"
 dependencies = [
  "aruan-snap",
  "aruanps2-ee",
@@ -720,7 +720,7 @@ dependencies = [
 [[package]]
 name = "aruanps2-ee"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#f22989ef43d8ac37b0ce55c656624ace71a26500"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#a2fc3ad1d654de141b25629b1023403efeff7490"
 dependencies = [
  "aruan-snap",
  "aruanps2-vu",
@@ -729,7 +729,7 @@ dependencies = [
 [[package]]
 name = "aruanps2-iop"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#f22989ef43d8ac37b0ce55c656624ace71a26500"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#a2fc3ad1d654de141b25629b1023403efeff7490"
 dependencies = [
  "aruan-snap",
 ]
@@ -737,7 +737,7 @@ dependencies = [
 [[package]]
 name = "aruanps2-vu"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#f22989ef43d8ac37b0ce55c656624ace71a26500"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#a2fc3ad1d654de141b25629b1023403efeff7490"
 dependencies = [
  "aruan-snap",
 ]

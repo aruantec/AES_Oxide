@@ -16,7 +16,7 @@ use std::{
 #[derive(Default)]
 struct Shared {
     frames: Arc<Mutex<wgc::FrameSlot>>,
-    texture: Mutex<Option<Arc<wgpu::Texture>>>,
+    texture: Arc<Mutex<Option<Arc<wgpu::Texture>>>>,
     no_sharing: AtomicBool,
     render: Arc<wgc::RenderShared>,
     gpu: Arc<wgc::GpuState>,
@@ -30,11 +30,15 @@ struct Shared {
     speed_percent: AtomicU32,
     smooth_textures: AtomicBool,
     aa: AtomicBool,
+    patches: super::ps2_patches::Live,
     input: AtomicU64,
     paused: AtomicBool,
     stop: AtomicBool,
     loaded: AtomicBool,
     error: Mutex<Option<String>>,
+    /// When each picture reached the window, and what it shows.
+    #[cfg(test)]
+    deliveries: Arc<Mutex<Vec<(Instant, u64)>>>,
 }
 
 const MAX_SCALE: u32 = 8;
@@ -166,7 +170,7 @@ pub struct Session {
     worker: std::thread::JoinHandle<()>,
 }
 
-fn root() -> Option<PathBuf> {
+pub(super) fn root() -> Option<PathBuf> {
     if cfg!(test) {
         return Some(std::env::temp_dir().join(format!("aes-ps2-test-{}", std::process::id())));
     }
@@ -460,6 +464,10 @@ impl Session {
         self.shared.smooth_textures.store(textures, Relaxed);
         self.shared.aa.store(aa, Relaxed);
     }
+    /// The patches of the running game.
+    pub fn patches(&self) -> &super::ps2_patches::Live {
+        &self.shared.patches
+    }
     pub fn gpu_active(&self) -> bool {
         self.shared.hardware.load(Relaxed)
     }
@@ -562,12 +570,74 @@ pub(super) fn prepare_renderer() -> Option<&'static std::thread::JoinHandle<Resu
 const AUDIO_RESERVE: usize = 3200;
 
 type Scanout = (Arc<Vec<u32>>, usize, usize);
+
+/// How long after its field a picture is shown. The renderer finishes the
+/// pictures of a game with long and short fields at uneven times. The wait
+/// follows the latest of them, so all are shown at the rate of their fields.
+#[cfg(windows)]
+#[derive(Default)]
+struct Rhythm {
+    wait: Duration,
+}
+
+#[cfg(windows)]
+impl Rhythm {
+    /// Beyond this a late picture counts as a missed one.
+    const MOST: Duration = Duration::from_millis(50);
+    const MARGIN: Duration = Duration::from_millis(1);
+
+    /// When to show the picture of the field that began at `field` and is
+    /// `ready` now.
+    fn due(&mut self, field: Instant, ready: Instant) -> Instant {
+        let need = (ready.saturating_duration_since(field) + Self::MARGIN).min(Self::MOST);
+        // Back by 6 ms per second: too slow to be seen.
+        self.wait = need.max(self.wait.saturating_sub(Duration::from_micros(100)));
+        (field + self.wait).max(ready)
+    }
+}
+
+/// Tells a new picture from a repeat. A game at 30 pictures per second shows
+/// each of them for two fields.
+#[derive(Default)]
+struct Repeats {
+    last: Option<Arc<Vec<u32>>>,
+    id: u64,
+}
+
+impl Repeats {
+    fn number(&mut self, preview: &Arc<Vec<u32>>) -> u64 {
+        // A full picture at 8x is 70 MB. Its number is only counted, so every
+        // so many pixels will do.
+        let look = match preview.len() {
+            0..0x10_0000 => preview.clone(),
+            n => Arc::new(preview.iter().step_by(n / 0x1_0000 | 1).copied().collect()),
+        };
+        if self.last.as_ref() != Some(&look) { self.id += 1; }
+        self.last = Some(look);
+        self.id
+    }
+    /// The next picture is a new one, whatever it shows.
+    fn cut(&mut self) {
+        self.last = None;
+    }
+}
+
+/// A picture on the graphics card, on its way to the window.
+#[cfg(windows)]
+struct Shown {
+    texture: Arc<wgpu::Texture>,
+    preview: Scanout,
+    /// The same number for the repeats of one picture.
+    id: u64,
+    field: Instant,
+}
 const BOOT_FIELDS: usize = 6;
 enum DisplayJob {
     Boot(Option<Scanout>, Vec<i16>, Duration),
-    Live(Option<Scanout>),
+    /// With its number (`Repeats`), if somebody has counted it.
+    Live(Option<Scanout>, Option<u64>),
     #[cfg(windows)]
-    Texture(Arc<wgpu::Texture>,Scanout),
+    Texture(Shown),
 }
 
 struct DisplayTx {
@@ -578,8 +648,8 @@ struct DisplayTx {
 impl DisplayTx {
     // Live fields rendezvous with the worker before returning. An empty
     // live job is also a barrier for load, pause and firmware handoff.
-    fn send(&self, frame: Option<Scanout>) -> Result<(), ()> {
-        self.jobs.send(DisplayJob::Live(frame)).map_err(|_| ())?;
+    fn send(&self, frame: Option<Scanout>, id: Option<u64>) -> Result<(), ()> {
+        self.jobs.send(DisplayJob::Live(frame, id)).map_err(|_| ())?;
         self.ready.recv().map_err(|_| ())
     }
 }
@@ -698,7 +768,7 @@ impl DiscLogo {
             s.active_scale.store(1, Relaxed);
             feed_audio(audio, &field.samples);
             if let Some(tx) = display {
-                if tx.send(Some((pixels, w, h))).is_err() { break; }
+                if tx.send(Some((pixels, w, h)), None).is_err() { break; }
             } else {
                 psx::publish_frame(&s.frames, &s.render, &pixels, w, h, &mut scratch, 4. / 3.);
             }
@@ -723,20 +793,22 @@ fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<wgpu
             .spawn_scoped(scope, move || {
                 #[cfg(windows)]
                 let mut bridge:Option<super::gcn::Display>=None;
+                #[cfg(windows)]
+                let rhythm = Arc::new(Mutex::new(Rhythm::default()));
                 let mut scratch = Vec::new();
                 let mut next = None;
                 while let Ok(job) = rx.recv() {
-                    let picture = match job {
+                    let (picture, id) = match job {
                         DisplayJob::Boot(frame, samples, period) => {
                             if s.stop.load(Relaxed) { break; }
                             let at = boot_target(next, Instant::now(), period);
                             std::thread::sleep(at.saturating_duration_since(Instant::now()));
                             next = Some(at + period);
                             feed_audio(&startup_audio, &samples);
-                            frame
+                            (frame, None)
                         }
                         #[cfg(windows)]
-                        DisplayJob::Texture(source,preview) => {
+                        DisplayJob::Texture(Shown { texture: source, preview, id, field }) => {
                             next=None;
                             if ack.send(()).is_err() { break; }
                             if bridge.is_none() && !s.no_sharing.load(Relaxed)
@@ -744,37 +816,53 @@ fn run(game: &Path, s: &Shared, choice: &str, language: u8, display: Option<wgpu
                                 && let Some((device,queue))=aruanps2::gs::gpu::output_device() {
                                 bridge=super::gcn::Display::from_renderer(ui.clone(),device,queue);
                             }
-                            match bridge.as_mut().ok_or(()).and_then(|b|b.transfer(&source)) {
-                                Ok(Some(tex))=>{
-                                    let mut frame=s.frames.lock().unwrap_or_else(|e|e.into_inner());
-                                    frame.direct=None;
-                                    frame.rgba.clear();
-                                    frame.picture_id=None;
-                                    frame.w=tex.width() as usize;
-                                    frame.h=tex.height() as usize;
-                                    frame.aspect=4./3.;
-                                    *s.texture.lock().unwrap()=Some(tex);
-                                    frame.seq+=1;
-                                    s.hardware.store(true,Relaxed);
-                                    s.loaded.store(true,Relaxed);
+                            let frames = s.frames.clone();
+                            let lease = Arc::downgrade(&s.texture);
+                            let rhythm = rhythm.clone();
+                            #[cfg(test)]
+                            let (deliveries, shows) = (s.deliveries.clone(), tests::digest(&preview.0));
+                            let sent = bridge.as_mut().ok_or(()).and_then(|b| b.enqueue(&source, Some(id), Some(field), move |texture| {
+                                let due = rhythm.lock().unwrap().due(field, Instant::now());
+                                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                                let Some(lease) = lease.upgrade() else { return };
+                                let mut frame = frames.lock().unwrap_or_else(|e| e.into_inner());
+                                frame.direct = None;
+                                frame.rgba.clear();
+                                frame.picture_id = Some(id);
+                                frame.w = texture.width() as usize;
+                                frame.h = texture.height() as usize;
+                                frame.aspect = 4. / 3.;
+                                *lease.lock().unwrap() = Some(texture);
+                                frame.seq += 1;
+                                #[cfg(test)]
+                                deliveries.lock().unwrap().push((Instant::now(), shows));
+                            }));
+                            // The first loaded signal means that a picture is there.
+                            match sent {
+                                Ok(_) if s.loaded.load(Relaxed) || bridge.as_mut().is_some_and(|b| b.drain().is_ok()) => {
+                                    s.hardware.store(true, Relaxed);
+                                    s.loaded.store(true, Relaxed);
                                     continue;
                                 }
-                                Ok(None)=>continue,
-                                Err(())=>{
-                                    bridge=None;
-                                    s.no_sharing.store(true,Relaxed);
-                                    Some(preview)
+                                _ => {
+                                    bridge = None;
+                                    s.no_sharing.store(true, Relaxed);
+                                    (Some(preview), Some(id))
                                 }
                             }
                         }
-                        DisplayJob::Live(frame) => {
+                        DisplayJob::Live(frame, id) => {
                             next = None;
+                            // Pictures on their way come first.
+                            #[cfg(windows)]
+                            if bridge.as_mut().is_some_and(|b| b.drain().is_err()) { bridge = None; }
                             if ack.send(()).is_err() { break; }
-                            frame
+                            (frame, id)
                         }
                     };
                     *s.texture.lock().unwrap()=None;
                     let Some((frame, w, h)) = picture else { continue; };
+                    s.frames.lock().unwrap_or_else(|e| e.into_inner()).picture_id = id;
                     psx::publish_frame(&s.frames, &s.render, &frame, w, h, &mut scratch, 4. / 3.);
                     s.hardware.store(true, Relaxed);
                     s.loaded.store(true, Relaxed);
@@ -807,13 +895,19 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
     // VU1 programs run on their own thread with the single-thread results;
     // a game that races the VIF sends VU1 back to this thread by itself.
     core.set_vu1_thread(true);
+    // While the GPU shows the picture, VU1 and all drawing go on beside the
+    // machine instead, which needs lazy presentation.
+    core.set_vu1_pipe(true);
     let mut auto = AutoScale::default();
     core.set_renderer_gpu(true);
     let mut previous = std::sync::Weak::<Vec<u32>>::new();
     let mut writer = psx::StateWriter::default();
+    let mut patches = super::ps2_patches::Follower::default();
     let _stream = psx::start_grain_audio(audio.clone(), 48000., AUDIO_RESERVE);
     let mut scratch = Vec::new();
     let mut deadline = Instant::now();
+    let epoch = deadline;
+    let mut repeats = Repeats::default();
     let mut last_flush = deadline;
     // Buffer only the noninteractive start of Auto. Never queue game
     // inputs or the firmware's disc logo behind the animation.
@@ -826,7 +920,7 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
     while !s.stop.load(Relaxed) {
         if let Some(req) = writer.take(&s.request, &s.notice) {
             if startup {
-                let _ = display.as_ref().unwrap().send(None);
+                let _ = display.as_ref().unwrap().send(None, None);
                 startup = false;
             }
             let msg = match req {
@@ -845,14 +939,15 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
                         if !core.real_bios() { disc_logo = None; }
                         // The live worker acknowledges receipt before publishing.
                         // Drain the pending picture before marking the history cut.
-                        if let Some(tx) = &display { let _ = tx.send(None); }
+                        if let Some(tx) = &display { let _ = tx.send(None, None); }
                         {
                             let mut slot = s.frames.lock().unwrap();
                             slot.history_break = slot.seq;
                         }
                         audio.lock().unwrap().clear();
                         core.refresh_picture();
-                        present(&core, s, &mut scratch, display.as_ref());
+                        repeats.cut();
+                        present(&core, s, &mut scratch, display.as_ref(), &mut repeats, epoch);
                         super::psx::state_loaded(n)
                     }
                     Err(e) => format!("Load state failed: {e}"),
@@ -874,7 +969,7 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
         }
         if s.paused.load(Relaxed) {
             if startup {
-                let _ = display.as_ref().unwrap().send(None);
+                let _ = display.as_ref().unwrap().send(None, None);
                 startup = false;
             }
             audio.lock().unwrap().clear();
@@ -895,8 +990,13 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
             && s.render.saturation.load(Relaxed)==1f32.to_bits()
             && s.render.tint.load(Relaxed)==0xffffff
             && !core.needs_disc_loader() && !core.firmware_logo_active();
+        // The picture brings the start of its field along.
+        options.tag = deadline.saturating_duration_since(epoch).as_nanos() as u64;
         core.set_present_opts(options);
         core.set_smooth_textures(s.smooth_textures.load(Relaxed));
+        if let Some(wrong) = patches.follow(&mut core, &s.patches) {
+            *s.notice.lock().unwrap() = Some(wrong);
+        }
         let selected = s.scale.load(Relaxed).min(MAX_SCALE);
         // Keep the startup pass at a stable GPU resolution. The game
         // resumes the user's scale and starts with a fresh timing window.
@@ -919,8 +1019,8 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
             auto.record(profile.total, profile.gpu_wait, (1e9 / core.refresh_rate()) as u64);
         }
         let samples = core.take_audio();
-        core.refresh_picture();
         if startup {
+            core.refresh_picture();
             let tx = display.as_ref().unwrap();
             if core.gpu_active() && !core.firmware_logo_active() && !core.needs_disc_loader()
                 && startup_fields < 360
@@ -937,7 +1037,7 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
                     .map_err(|_| "PS2 display stopped during startup".to_owned())?;
                 continue;
             }
-            tx.send(None).map_err(|_| "PS2 display stopped during handoff".to_owned())?;
+            tx.send(None, None).map_err(|_| "PS2 display stopped during handoff".to_owned())?;
             startup = false;
             deadline = Instant::now();
         }
@@ -950,14 +1050,9 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
         }
         // Avoid converting and uploading a multi-megapixel image twice
         // while the GS is still working on its next field.
-        if let Some((frame, _, _)) = core.framebuffer_shared() {
-            let current = Arc::downgrade(&frame);
-            if !previous.ptr_eq(&current) {
-                present(&core, s, &mut scratch, display.as_ref());
-                previous = current;
-            }
-        } else {
-            present(&core, s, &mut scratch, display.as_ref());
+        show_new(&mut core, s, &mut scratch, display.as_ref(), &mut previous, &mut repeats, epoch);
+        if core.framebuffer_shared().is_none() {
+            present(&core, s, &mut scratch, display.as_ref(), &mut repeats, epoch);
         }
         if handoff(&mut core, choice, language, game, &dir)? {
             if let Some(logo) = disc_logo.take() {
@@ -990,39 +1085,68 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
             emulated = Duration::ZERO;
         }
         deadline = field_deadline(deadline, interval, now);
-        if deadline > now {
-            std::thread::sleep(deadline - now);
+        // The graphics card finishes pictures in its own time. Pass each on as
+        // soon as it is done, or its copy queues up behind the next field.
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { break; }
+            std::thread::sleep(left.min(Duration::from_millis(2)));
+            if display.is_some() && core.display_texture().is_some() {
+                show_new(&mut core, s, &mut scratch, display.as_ref(), &mut previous, &mut repeats, epoch);
+            }
         }
     }
     let _ = writer.finish();
     flush(&mut core, &saves)
 }
 
-fn present(core: &Ps2, s: &Shared, scratch: &mut Vec<u8>, display: Option<&DisplayTx>) {
+/// Presents all pictures that have come in, in the order of their fields.
+fn show_new(core: &mut Ps2, s: &Shared, scratch: &mut Vec<u8>, display: Option<&DisplayTx>,
+            previous: &mut std::sync::Weak<Vec<u32>>, repeats: &mut Repeats, epoch: Instant) {
+    loop {
+        let more = core.next_picture();
+        if let Some((frame, _, _)) = core.framebuffer_shared() {
+            let current = Arc::downgrade(&frame);
+            if !previous.ptr_eq(&current) {
+                present(core, s, scratch, display, repeats, epoch);
+                *previous = current;
+            }
+        }
+        if !more { break; }
+    }
+}
+
+/// `epoch` is what the tags of the pictures count from.
+fn present(core: &Ps2, s: &Shared, scratch: &mut Vec<u8>, display: Option<&DisplayTx>, repeats: &mut Repeats, epoch: Instant) {
     // During disc startup the firmware switches FFMD while DISPLAY still
     // addresses the full-height logo. Reinterpreting it as a half-height
     // field clips the lower half and stretches the rest until game boot.
     if core.needs_disc_loader() || (core.firmware_logo_active() && core.bus.gs.smode2 & 3 == 3) {
-        if let Some(tx) = display { let _ = tx.send(None); }
+        if let Some(tx) = display { let _ = tx.send(None, None); }
         static BLANK: [u32; 640 * 448] = [0xff000000; 640 * 448];
         psx::publish_frame(&s.frames, &s.render, &BLANK, 640, 448, scratch, 4. / 3.);
         return;
     }
     if let Some(tx) = display {
         if let Some(picture) = core.framebuffer_shared().filter(|_| core.gpu_active()) {
+            let id = repeats.number(&picture.0);
             #[cfg(windows)]
             if let Some(texture)=core.display_texture() {
-                if tx.jobs.send(DisplayJob::Texture(texture,picture)).is_ok() && tx.ready.recv().is_ok() {return;}
-            } else if tx.send(Some(picture)).is_ok() {return;}
+                let field = epoch + Duration::from_nanos(core.picture_tag().unwrap_or(0));
+                let job = DisplayJob::Texture(Shown { texture, preview: picture, id, field });
+                if tx.jobs.send(job).is_ok() && tx.ready.recv().is_ok() {return;}
+            } else if tx.send(Some(picture), Some(id)).is_ok() {return;}
             #[cfg(not(windows))]
-            if tx.send(Some(picture)).is_ok() {return;}
+            if tx.send(Some(picture), Some(id)).is_ok() {return;}
         } else {
             // Complete the last shared scanout before switching to local pixels.
-            let _ = tx.send(None);
+            let _ = tx.send(None, None);
         }
     }
     let (frame, w, h) = core.framebuffer();
     if w > 0 && h > 0 {
+        let id = repeats.number(&Arc::new(frame[..w * h].to_vec()));
+        s.frames.lock().unwrap_or_else(|e| e.into_inner()).picture_id = Some(id);
         psx::publish_frame(&s.frames, &s.render, frame, w, h, scratch, 4. / 3.);
         s.hardware.store(core.gpu_active(), Relaxed);
         s.loaded.store(true, Relaxed);
@@ -1030,8 +1154,19 @@ fn present(core: &Ps2, s: &Shared, scratch: &mut Vec<u8>, display: Option<&Displ
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::emulation) fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+                return result;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn ps2_card_flush_retries_failed_writes_and_preserves_media_on_state_load() {
@@ -1057,6 +1192,50 @@ mod tests {
         std::fs::remove_dir(saves).unwrap();
     }
 
+    /// Pictures of long and short fields in turn, ready 30 and 12 ms after
+    /// the start of their field, are shown 16.7 ms apart.
+    #[cfg(windows)]
+    #[test]
+    fn ps2_pictures_keep_the_rhythm_of_their_fields() {
+        let start = Instant::now();
+        let ms = |n: f64| Duration::from_secs_f64(n / 1e3);
+        let mut rhythm = Rhythm::default();
+        let mut last = None;
+        for n in 0..600 {
+            let field = start + ms(1001. / 60. * n as f64);
+            let ready = field + ms(if n % 2 == 0 { 30. } else { 12. });
+            let due = rhythm.due(field, ready);
+            assert!(due >= ready && due <= field + ms(31.1));
+            if let Some(last) = last.replace(due) {
+                let gap = (due - last).as_secs_f64() * 1e3;
+                assert!((gap - 16.68).abs() < 0.2, "field {n}: {gap}");
+            }
+        }
+        // One late picture does not hold back the following ones for ever.
+        let late = start + ms(20_000.);
+        assert_eq!(rhythm.due(late, late + ms(200.)), late + ms(200.));
+        let wait = |rhythm: &mut Rhythm| rhythm.due(late, late + ms(12.)) - late;
+        assert!(wait(&mut rhythm) < ms(50.1));
+        for _ in 0..600 { wait(&mut rhythm); }
+        assert_eq!(wait(&mut rhythm), ms(13.));
+    }
+
+    #[test]
+    fn ps2_repeated_pictures_keep_their_number() {
+        let mut repeats = Repeats::default();
+        let picture = |v: u32| Arc::new(vec![v; 8]);
+        let ids: Vec<u64> = [1, 1, 2, 2, 2, 1].map(|v| repeats.number(&picture(v))).to_vec();
+        assert_eq!(ids, [1, 1, 2, 2, 2, 3]);
+        repeats.cut();
+        assert_eq!(repeats.number(&picture(1)), 4);
+        // Large ones by a part of their pixels.
+        let mut large = vec![7; 0x20_0000];
+        assert_eq!(repeats.number(&Arc::new(large.clone())), 5);
+        assert_eq!(repeats.number(&Arc::new(large.clone())), 5);
+        large.fill(8);
+        assert_eq!(repeats.number(&Arc::new(large)), 6);
+    }
+
     #[test]
     fn ps2_startup_handles_short_bursts_without_catchup_frames() {
         let start = Instant::now();
@@ -1071,16 +1250,6 @@ mod tests {
     #[test]
     #[ignore = "requires a GPU"]
     fn ps2_display_upload_keeps_presented_frames_alive() {
-        fn block_on<F: std::future::Future>(future: F) -> F::Output {
-            let mut future = std::pin::pin!(future);
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            loop {
-                if let std::task::Poll::Ready(result) = future.as_mut().poll(&mut cx) {
-                    return result;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
         let _guard = wgc::GPU_TEST_LOCK.lock().unwrap();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
@@ -1285,6 +1454,7 @@ mod tests {
         while !init.is_finished() { std::thread::sleep(Duration::from_millis(5)); }
         core.set_lazy_present(true);
         core.set_vu1_thread(true);
+        core.set_vu1_pipe(true);
         core.set_renderer_gpu(true);
         core.set_scale(2);
         std::thread::scope(|scope| {
@@ -1371,6 +1541,97 @@ mod tests {
         panic!("no changing game picture after handoff: {}", core.debug_report());
     }
 
+    pub(super) fn digest(pixels: &[u32]) -> u64 {
+        pixels.iter().fold(0xcbf2_9ce4_8422_2325, |h, &p| (h ^ p as u64).wrapping_mul(0x100_0000_01b3))
+    }
+
+    /// Runs a savestate in a whole session with a window at 120 Hz and looks
+    /// at when new pictures reach it. A game with a steady rate has to arrive
+    /// at that rate, however long the fields in between take.
+    #[test]
+    #[ignore = "requires PS2_GAME, PS2_STATE and a GPU with DX12 and Vulkan"]
+    fn ps2_pictures_arrive_evenly() {
+        let number = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let _guard = wgc::GPU_TEST_LOCK.lock().unwrap();
+        let game = PathBuf::from(std::env::var_os("PS2_GAME").unwrap());
+        let slot = slot_path(&game, 1).unwrap();
+        std::fs::create_dir_all(slot.parent().unwrap()).unwrap();
+        std::fs::copy(std::env::var_os("PS2_STATE").unwrap(), &slot).unwrap();
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(desc);
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default()
+        })).unwrap();
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(), ..Default::default()
+        })).unwrap();
+        let session = Session::start(&game, Some(BUILTIN.into()), 0, Some(device.clone())).unwrap();
+        let s = session.shared.clone();
+        s.scale.store(number("PS2_SCALE", 0), Relaxed);
+        s.smooth_textures.store(true, Relaxed);
+        s.aa.store(true, Relaxed);
+        s.input.store(input(0, [0., number("PS2_RUN", 0) as f32], [0.; 2]), Relaxed);
+        let mut screen: Option<wgpu::Texture> = None;
+        let mut window = |time: Duration| {
+            let start = Instant::now();
+            let mut ticks = 0;
+            while start.elapsed() < time {
+                assert!(s.error.lock().unwrap().is_none(), "{:?}", s.error.lock().unwrap());
+                if let Some(picture) = session.take_texture() {
+                    if screen.as_ref().is_none_or(|t| t.size() != picture.size()) {
+                        screen = Some(device.create_texture(&wgpu::TextureDescriptor {
+                            label: None, size: picture.size(), mip_level_count: 1, sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2, format: picture.format(),
+                            usage: wgpu::TextureUsages::COPY_DST, view_formats: &[],
+                        }));
+                    }
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    enc.copy_texture_to_texture(picture.as_image_copy(),
+                        screen.as_ref().unwrap().as_image_copy(), picture.size());
+                    queue.submit([enc.finish()]);
+                    queue.on_submitted_work_done(move || drop(picture));
+                }
+                let _ = device.poll(wgpu::PollType::Poll);
+                ticks += 1;
+                std::thread::sleep((Duration::from_secs_f64(1. / 120.) * ticks).saturating_sub(start.elapsed()));
+            }
+        };
+        let start = Instant::now();
+        while !s.loaded.load(Relaxed) {
+            assert!(start.elapsed() < Duration::from_secs(120));
+            window(Duration::from_millis(50));
+        }
+        if let Some(on) = std::env::var_os("PS2_60") {
+            session.patches().enable(super::super::ps2_patches::SIXTY, on == "1");
+        }
+        session.request_state(psx::StateReq::Load(1));
+        window(Duration::from_secs(number("PS2_WARM", 4) as u64));
+        println!("60 FPS: {:?}", session.patches().get(super::super::ps2_patches::SIXTY));
+        println!("{:?}", session.take_state_msg());
+        s.deliveries.lock().unwrap().clear();
+        window(Duration::from_secs(number("PS2_SECONDS", 8) as u64));
+        let seen = std::mem::take(&mut *s.deliveries.lock().unwrap());
+        s.stop.store(true, Relaxed);
+        let mut new = seen.clone();
+        new.dedup_by_key(|d| d.1);
+        let gaps: Vec<f64> = new.windows(2).map(|w| (w[1].0 - w[0].0).as_secs_f64() * 1e3).collect();
+        let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+        let off = gaps.iter().map(|g| (g - mean).abs()).collect::<Vec<_>>();
+        println!("{}x: {} pictures, {} of them new, {mean:.2} ms apart, off by {:.2} ms on average and {:.2} at most",
+            s.active_scale.load(Relaxed), seen.len(), new.len(), off.iter().sum::<f64>() / off.len() as f64,
+            off.iter().fold(0f64, |a, &b| a.max(b)));
+        println!("{}", gaps.iter().map(|g| format!("{g:.0}")).collect::<Vec<_>>().join(" "));
+        while !session.finished() { std::thread::sleep(Duration::from_millis(5)); }
+        std::fs::remove_dir_all(root().unwrap()).unwrap();
+        // Half a refresh of a 120 Hz display: more is seen as a stutter.
+        let even = off.iter().filter(|o| **o < 4.2).count();
+        assert!(even * 100 >= off.len() * 98, "{even} of {} pictures in time", off.len());
+        // Every field brings a picture, new or not.
+        let fields = number("PS2_SECONDS", 8) as f64 * 59.94;
+        assert!((seen.len() as f64 - fields).abs() < fields * 0.02, "{} pictures in {fields:.0} fields", seen.len());
+    }
+
     #[test]
     fn ps2_explicit_bios_stays_in_its_own_folder() {
         for name in ["../other.bin", "/tmp/bios.bin", "missing.bin"] {
@@ -1420,7 +1681,7 @@ mod tests {
                     assert!(core.gpu_active(), "first field used software: {}",core.gpu_note());
                 }
                 core.refresh_picture();
-                present(&core, &shared, &mut pixels, None);
+                present(&core, &shared, &mut pixels, None, &mut Repeats::default(), Instant::now());
                 let audio = core.take_audio();
                 assert_eq!(audio.len() % 2, 0);
                 peak = peak.max(audio.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0));

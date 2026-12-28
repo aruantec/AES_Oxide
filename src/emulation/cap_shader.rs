@@ -2585,4 +2585,4 @@ mod display_bench;
 
 #[cfg(test)]
 #[path = "nr_bench.rs"]
-mod nr_bench;
+pub(super) mod nr_bench;

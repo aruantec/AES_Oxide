@@ -1,0 +1,47 @@
+# How to write patches for AruanPS2
+#
+# A patch changes something in a running game: a cheat, or more pictures
+# per second. Create a text file in this folder. Its name does not matter.
+# This is what goes into it:
+#
+#    game = SLUS-20138
+#
+#    [Example cheat]
+#    about = Text that is shown below the name.
+#    3A1234: 05
+#
+#    [Example change]
+#    enabled = yes
+#    1011FC: 24030001 -> 24030000
+#
+# game      The product number on the disc and its case. Several are
+#           separated by commas. Each region has a number of its own, and
+#           its addresses are different.
+# [name]    Starts a patch. A file can hold as many as you like.
+# about     A description. Optional.
+# enabled   "yes" if the patch is on until you switch it off. Optional,
+#           patches are off otherwise.
+#
+# address: value
+#           Writes the value 60 times per second (50 on PAL) while the patch
+#           is on, for cheats like endless lives. When you switch it off,
+#           the game goes on from the value it has.
+#
+# address: old -> new
+#           Replaces a value once and puts the old one back when you switch
+#           the patch off, for changes to the game's code. Nothing happens
+#           unless the old value is there. If a patch has several of these
+#           lines, all of them have to fit.
+#
+# Addresses and values are hexadecimal, as a memory viewer shows them. Two
+# digits change one byte, four digits two bytes, eight digits four bytes.
+# A number with a decimal point, like 1.5, is written as a float.
+#
+# Text after a # is a comment, so this file does nothing itself.
+#
+# Switch patches on and off in the game's menu under "Patches", or in the
+# library: right-click a PS2 game, then "Patches". After changing a file
+# choose "Reload Patches". No restart is needed.
+#
+# AES writes this file again when it is changed. Make a new one for your
+# patches.

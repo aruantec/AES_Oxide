@@ -35,6 +35,7 @@ pub(crate) fn prepare_ps2(cfg: &crate::settings::Emulation) {
         && cfg.default_handlers.get(PS2_SECTION).is_none_or(|id| id == ARUANPS2_HANDLER)
     {
         ps2::prepare_renderer();
+        ps2_patches::prepare();
     }
 }
 mod psp;
@@ -50,6 +51,7 @@ mod psx_textures;
 pub mod retro_layout;
 pub mod rom_editor;
 mod patch_ui;
+mod ps2_patches;
 pub mod rpcs3_overlay;
 pub mod rpcs3_patch;
 pub mod saturn;
@@ -1282,6 +1284,8 @@ pub struct EmuView {
     pub rpcs3_patches: rpcs3_overlay::Rpcs3PatchesOverlay,
     /// shadPS4 per-game Patches overlay (ShadPs4PatchesOverlay).
     pub shad_patches: shadps4_overlay::ShadPs4PatchesOverlay,
+    /// Patches of a PS2 game for the built-in core.
+    ps2_patches: ps2_patches::Overlay,
     /// shadPS4 per-game Cheats overlay (ShadPs4CheatsOverlay).
     pub shad_cheats: shadps4_overlay::ShadPs4CheatsOverlay,
     /// Cemu per-game Graphic Packs overlay (CemuGraphicPacksOverlay).
@@ -1570,6 +1574,7 @@ impl EmuView {
             cfg_ov: xenia_overlay::ConfigOverlay::new(),
             rpcs3_patches: rpcs3_overlay::Rpcs3PatchesOverlay::new(),
             shad_patches: shadps4_overlay::ShadPs4PatchesOverlay::new(),
+            ps2_patches: Default::default(),
             shad_cheats: shadps4_overlay::ShadPs4CheatsOverlay::new(),
             cemu_packs: cemu_overlay::CemuGraphicPacksOverlay::new(),
             prof_prompt: xenia_overlay::ProfilePrompt::new(),
@@ -1805,7 +1810,7 @@ impl EmuView {
     /// band button and Ctrl+S.
     pub(crate) fn game_editor_open(&self) -> bool {
         self.patches.is_open() || self.cfg_ov.is_open()
-            || self.rpcs3_patches.is_open() || self.shad_patches.is_open()
+            || self.rpcs3_patches.is_open() || self.shad_patches.is_open() || self.ps2_patches.is_open()
     }
 
     pub(crate) fn dismiss_game_editor(&mut self) {
@@ -1813,6 +1818,7 @@ impl EmuView {
         self.cfg_ov.dismiss();
         self.rpcs3_patches.dismiss();
         self.shad_patches.dismiss();
+        self.ps2_patches.dismiss();
     }
 
     pub fn toggle_viewport(&mut self) {
@@ -2746,6 +2752,7 @@ pub fn view(
         && !emu.cfg_ov.is_open()
         && !emu.rpcs3_patches.is_open()
         && !emu.shad_patches.is_open()
+        && !emu.ps2_patches.is_open()
         && !emu.shad_cheats.is_open()
         && !emu.cemu_packs.is_open()
         && !emu.prof_prompt.is_open()
@@ -2827,7 +2834,8 @@ pub fn view(
             Some(_) => "Extracting disc…",
             None => emu.notice.as_deref().unwrap_or("Starting game…"),
         };
-        draw_launch_screen(&painter, above_footer, &emu.launch_title, stage, bytes, alpha, s);
+        let bar = bytes.map_or(LaunchBar::Moving, |(n, size)| LaunchBar::Bytes(n, size));
+        draw_launch_screen(&painter, above_footer, &emu.launch_title, stage, bar, alpha, s);
         emu.cap_t = 1.;
         return;
     }
@@ -3041,7 +3049,7 @@ pub fn view(
     }
     if emu.launch_rx.is_some() {
         // A click in draw_items may have launched after the poll above.
-        draw_launch_screen(&painter, above_footer, &emu.launch_title, "Starting game…", None, alpha, s);
+        draw_launch_screen(&painter, above_footer, &emu.launch_title, "Starting game…", LaunchBar::Moving, alpha, s);
         emu.cap_t = 1.;
         return;
     }
@@ -3238,6 +3246,16 @@ pub fn view(
                         emu.render_dirty = true;
                     }
                 });
+                let live = ps.patches().get(ps2_patches::SIXTY);
+                let mut sixty = live == Some(true);
+                if ui.add_enabled(live.is_some(), egui::Checkbox::new(&mut sixty, "60 FPS"))
+                    .on_hover_text("Draws 60 pictures per second instead of 30, at the normal game speed.")
+                    .on_disabled_hover_text("Not available for this game.")
+                    .changed()
+                {
+                    ps.patches().enable(ps2_patches::SIXTY, sixty);
+                }
+                ps2_patches::menu(ui, ps.patches());
                 ui.menu_button("Internal Resolution", |ui| {
                     let auto = format!("Auto (now {}x)", ps.active_upscale());
                     for (scale, label) in upscale_choices_to_eight(&auto) {
@@ -4238,6 +4256,10 @@ pub fn view(
                     Some(Session::Gcn(gc)) => gc.gpu_active(),
                     _ => false,
                 },
+                patches: match &emu.session {
+                    Some(Session::Ps2(ps)) => Some(ps.patches()),
+                    _ => None,
+                },
                 active_scale: match &emu.session {
                     Some(Session::Psx(_)) => emu.psx_frame.as_ref().map_or(0, |f| f.scale),
                     Some(Session::Ps2(ps)) => ps.active_upscale(),
@@ -4352,6 +4374,9 @@ pub fn view(
     }
     if emu.shad_patches.is_open() {
         emu.shad_patches.ui(ui, content, s);
+    }
+    if emu.ps2_patches.is_open() {
+        emu.ps2_patches.ui(ui, content, s);
     }
     if emu.shad_cheats.is_open() {
         emu.shad_cheats.ui(ui, content, s);
@@ -6064,6 +6089,37 @@ fn frame_arrivals(last: &mut u64, slot_seq: Option<u64>, counter: &std::sync::at
     delta
 }
 
+/// The PS2 shows 60 (or 50) fields per second, but many games draw a new
+/// picture for every second one only. The overlay counts the pictures, by
+/// their number `id`. A still screen has none and keeps the last reading.
+fn picture_stats(fx: &mut CapFx, id: u64, now: std::time::Instant) {
+    const STILL: std::time::Duration = std::time::Duration::from_millis(250);
+    if id == fx.stats_seq {
+        if fx.stats_instant.is_some_and(|last| now.duration_since(last) > STILL) { fx.stats_instant = None; }
+        return;
+    }
+    let arrived = id.saturating_sub(std::mem::replace(&mut fx.stats_seq, id)).clamp(1, 64);
+    fx_stats_tick_at(fx, arrived, now);
+}
+
+/// Rayman 2 shows each picture for two fields, God of War II for one.
+#[test]
+fn ps2_overlay_counts_new_pictures_only() {
+    let field = std::time::Duration::from_secs_f64(1001. / 60_000.);
+    for (shown, fps) in [(1, 59.94), (2, 29.97)] {
+        let (mut fx, start) = (CapFx::default(), std::time::Instant::now());
+        for n in 0..240 { picture_stats(&mut fx, 1 + n / shown, start + field * n as u32); }
+        assert!((fx.stats_fps - fps).abs() < 0.1, "{}", fx.stats_fps);
+        assert!((fx.stats_ft_ms - 1000. / fps).abs() < 0.1 && fx.frametimes.iter().all(|t| (t - 1000. / fps).abs() < 0.1));
+        // Ten seconds of a still menu, then the game goes on.
+        let last = fx.stats_seq;
+        for n in 240..840 { picture_stats(&mut fx, last, start + field * n); }
+        assert!((fx.stats_fps - fps).abs() < 0.1);
+        for n in 0..20 { picture_stats(&mut fx, last + 1 + n / shown, start + field * (840 + n as u32)); }
+        assert!((fx.stats_fps - fps).abs() < 0.1, "after a still screen: {}", fx.stats_fps);
+    }
+}
+
 #[test]
 fn psp_overlay_counts_coalesced_publications() {
     let counter = std::sync::atomic::AtomicU64::new(0);
@@ -6477,6 +6533,7 @@ fn draw_session(
     if alpha > 0.02 {
         let gpu_live = emu.gpu_cap.is_some();
         let mut new_seq: Option<u64> = None;
+        let mut picture_id = None;
         // Embedded-PSX host-GPU path — the worker publishes an op
         // stream instead of CPU pixels while `hw_render` is engaged;
         // the latest merged batch moves to the view and the
@@ -6495,6 +6552,7 @@ fn draw_session(
             // buffer back so the capture thread's scratch<->slot
             // ping-pong stays allocation-free.
             let mut slot = session.frames().lock().unwrap_or_else(|p| p.into_inner());
+            picture_id = slot.picture_id;
             if slot.seq != emu.slot_seq && let Some(cs) = &mut emu.cap_shader
                 && let Some(texture) = (match session {
                     Session::Gcn(gs) => gs.take_texture(),
@@ -6625,10 +6683,11 @@ fn draw_session(
             // PSP publishes once per completed frame into a latest-frame
             // slot. Its sequence includes frames coalesced between UI draws.
             emu.frame_seq = seq;
-            match session {
+            match (session, picture_id) {
                 // Consume each actual publication, including frames that
                 // landed together between UI refreshes.
-                Session::Ps4(ps4) => ps4.frame_stats(seq, &mut emu.fx),
+                (Session::Ps4(ps4), _) => ps4.frame_stats(seq, &mut emu.fx),
+                (Session::Ps2(_), Some(id)) => picture_stats(&mut emu.fx, id, std::time::Instant::now()),
                 _ => {
                     let arrived = frame_arrivals(
                         &mut emu.fx.stats_seq,
@@ -6970,7 +7029,7 @@ fn draw_session(
     // game screen instead of the generic launch text.
     if let Session::Ps4(ps) = session && matches!(status, xenia::Status::Resolving) {
         let stage = format!("AruanPS4  ·  {:.1} million guest steps", ps.steps() as f64 / 1e6);
-        draw_launch_screen(painter, rect, &game_name, &stage, None, alpha, s);
+        draw_launch_screen(painter, rect, &game_name, &stage, LaunchBar::Moving, alpha, s);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         return;
     }
@@ -6987,7 +7046,7 @@ fn draw_session(
             && aruanps2::gs::gpu::warming() =>
         {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-            Some(format!("Preparing PS2 graphics for {game_name}..."))
+            Some(format!("Compiling shaders for {game_name}…"))
         }
         xenia::Status::Resolving => Some(format!("Launching {game_name}…")),
         xenia::Status::Failed(e) => Some(format!("Capture failed: {e}")),
@@ -7006,12 +7065,12 @@ fn draw_session(
     if let Some(msg) = msg {
         if matches!(status, xenia::Status::Resolving)
             || (matches!(status, xenia::Status::Capturing) && (cfg!(windows) || session.embedded())) {
-            let stage = if matches!(session, Session::Ps2(_)) && aruanps2::gs::gpu::warming() {
-                "Preparing PS2 graphics…"
+            let (stage, bar) = if matches!(session, Session::Ps2(_)) && aruanps2::gs::gpu::warming() {
+                ("Compiling shaders", aruanps2::gs::gpu::warm_up_progress().map_or(LaunchBar::Moving, LaunchBar::Part))
             } else if matches!(status, xenia::Status::Resolving) {
-                "Starting game…"
-            } else { "Waiting for the first frame…" };
-            draw_launch_screen(painter, rect, &game_name, stage, None, alpha, s);
+                ("Starting game…", LaunchBar::Moving)
+            } else { ("Waiting for the first frame…", LaunchBar::Moving) };
+            draw_launch_screen(painter, rect, &game_name, stage, bar, alpha, s);
             return;
         }
         painter.text(
@@ -7133,9 +7192,39 @@ fn preparing_card_rects(rect: Rect, s: f32) -> (Rect, Rect) {
     (card, track)
 }
 
-/// Launch viewport. Use a moving segment until a decoder reports a known size.
+/// What the bar of the launch screen shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LaunchBar {
+    /// Nothing to count: a segment moves to and fro.
+    Moving,
+    /// A file: so many bytes of so many. A size of 0 is not known yet.
+    Bytes(u64, u64),
+    /// The part that is done, 0 to 1.
+    Part(f32),
+}
+
+impl LaunchBar {
+    /// The line above the bar, and how far the bar is if that is known.
+    fn describe(self, stage: &str) -> (String, Option<f32>) {
+        // Never 100% while there is something left to do.
+        let percent = |part: f32| (part * 100.).floor();
+        match self {
+            Self::Bytes(n, size) if size > 0 => {
+                let part = (n as f64 / size as f64).clamp(0., 1.) as f32;
+                (format!("{stage}  ·  {:.0}%  ·  {} / {} MiB", percent(part), n >> 20, size >> 20), Some(part))
+            }
+            Self::Part(part) => {
+                let part = part.clamp(0., 1.);
+                (format!("{stage}  ·  {:.0}%", percent(part)), Some(part))
+            }
+            _ => (stage.to_owned(), None),
+        }
+    }
+}
+
+/// Launch viewport. Use a moving segment until the bar has something to count.
 fn draw_launch_screen(painter: &egui::Painter, rect: Rect, game: &str, stage: &str,
-                      bytes: Option<(u64, u64)>, alpha: f32, scale: f32) {
+                      bar: LaunchBar, alpha: f32, scale: f32) {
     let a = |c: Color32| c.gamma_multiply(alpha);
     let p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
     p.rect_filled(rect, 0., a(Color32::BLACK));
@@ -7150,13 +7239,11 @@ fn draw_launch_screen(painter: &egui::Painter, rect: Rect, game: &str, stage: &s
     p.galley(center - Vec2::new(title.size().x * 0.5, 65.*s), title, a(Color32::WHITE));
     let track = Rect::from_center_size(center + Vec2::new(0., 34.*s), Vec2::new(360., 5.)*s);
     p.rect_filled(track, 3.*s, a(Color32::from_rgb(28, 35, 44)));
-    let (label, fraction, start) = if let Some((n, size)) = bytes.filter(|&(_,size)| size > 0) {
-        let f = (n as f64 / size as f64).clamp(0.,1.) as f32;
-        (format!("{stage}  ·  {:.0}%  ·  {} / {} MiB", (f*100.).floor(), n>>20, size>>20), f, 0.)
-    } else {
+    let (label, part) = bar.describe(stage);
+    let (fraction, start) = part.map_or_else(|| {
         let phase = p.ctx().input(|i| (i.time * 3.2).sin() as f32);
-        (stage.to_owned(), 0.24, 0.38 * (1. + phase))
-    };
+        (0.24, 0.38 * (1. + phase))
+    }, |part| (part, 0.));
     p.text(center, Align2::CENTER_CENTER, label, FontId::proportional(17.*s), a(Color32::from_gray(195)));
     let fill = Rect::from_min_size(track.min + Vec2::new(track.width()*start,0.),
         Vec2::new(track.width()*fraction,track.height()));
@@ -7406,6 +7493,8 @@ fn draw_items(
         key == PS3_SECTION && emu.active_handler(cfg).as_deref() == Some(RPCS3_HANDLER);
     emu.cards.shadps4_menu =
         key == PS4_SECTION && emu.active_handler(cfg).as_deref() == Some(SHADPS4_HANDLER);
+    emu.cards.ps2_menu =
+        key == PS2_SECTION && emu.active_handler(cfg).as_deref() == Some(ARUANPS2_HANDLER);
     emu.cards.cemu_menu =
         key == WIIU_SECTION && emu.active_handler(cfg).as_deref() == Some(CEMU_HANDLER);
     let mode = match cover_layout {
@@ -7522,6 +7611,8 @@ fn draw_items(
             } else if key == PS4_SECTION && handler.as_deref() == Some(SHADPS4_HANDLER) {
                 emu.shad_patches
                     .open(&p, &rom_title(&p), shadps4_storage(cfg));
+            } else if key == PS2_SECTION {
+                emu.ps2_patches.open(&p, &rom_title(&p));
             } else {
                 emu.patches.open(&p, &rom_title(&p), xenia_storage(cfg));
             }
@@ -8876,6 +8967,8 @@ pub(crate) struct PanelRows<'a> {
     pub psx: bool,
     pub textures: Option<&'a psx_textures::Game>,
     pub hardware_scaling: bool,
+    /// PS2: the running game's patches.
+    pub patches: Option<&'a ps2_patches::Live>,
     pub active_scale: u32,
     pub paused: bool,
     pub frame: Option<(usize, usize)>,
@@ -10424,6 +10517,20 @@ mod tests {
         assert_eq!(session.preparing(), None);
         session.set_preparing(Some(0.4));
         assert_eq!(Session::Cps(session).cps().and_then(|c| c.preparing()), Some(0.4));
+    }
+
+    /// The launch screen says how far a file or the shaders are, and says
+    /// nothing about a size nobody knows yet.
+    #[test]
+    fn launch_bar_counts_bytes_and_shader_progress() {
+        let shaders = "Compiling shaders";
+        assert_eq!(LaunchBar::Part(0.436).describe(shaders), ("Compiling shaders  ·  43%".into(), Some(0.436)));
+        assert_eq!(LaunchBar::Part(0.999).describe(shaders), ("Compiling shaders  ·  99%".into(), Some(0.999)));
+        assert_eq!(LaunchBar::Part(1.5).describe(shaders), ("Compiling shaders  ·  100%".into(), Some(1.)));
+        assert_eq!(LaunchBar::Moving.describe(shaders), (shaders.into(), None));
+        assert_eq!(LaunchBar::Bytes(178 << 20, 712 << 20).describe("Extracting disc…"),
+            ("Extracting disc…  ·  25%  ·  178 / 712 MiB".into(), Some(0.25)));
+        assert_eq!(LaunchBar::Bytes(5, 0).describe("Extracting disc…"), ("Extracting disc…".into(), None));
     }
 
     /// Embedded cores never auto-crop (their frames have no bars;
