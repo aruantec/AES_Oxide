@@ -177,10 +177,13 @@ dependencies = [
  "openh264",
  "opus",
  "qrcodegen",
+ "rcgen",
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "time",
  "tokio",
+ "tokio-rustls",
  "webrtc",
  "wgpu",
  "windows",
@@ -210,6 +213,7 @@ dependencies = [
  "aruanbox",
  "aruanbx",
  "aruancpsx",
+ "aruandos",
  "aruangcx",
  "aruangen",
  "aruangi",
@@ -497,12 +501,18 @@ dependencies = [
 [[package]]
 name = "aruanbox"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_DOS?branch=main#22465d92155eb94667da6e2a43f2a13b51217a28"
 dependencies = [
  "bincode",
- "crc32fast",
+ "bytemuck",
+ "getrandom 0.3.4",
+ "hmac",
+ "iced-x86",
+ "libloading",
+ "pollster 0.4.0",
  "serde",
- "zip",
+ "sha1 0.10.7",
+ "wgpu",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -525,14 +535,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aruandos"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "crc32fast",
+ "serde",
+ "zip",
+]
+
+[[package]]
 name = "aruangcx"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_GCX?branch=main#90be5b8c85d976db334d0725b655ac2600bea8a8"
+source = "git+https://github.com/aruantec/AES_GCX?branch=main#4b5a0ec1659a60d90cccba094ba7ac536b6c2071"
 dependencies = [
  "bincode",
  "bytemuck",
  "crc32fast",
- "dynasmrt",
  "flate2",
  "libloading",
  "png 0.18.1",
@@ -705,7 +724,7 @@ dependencies = [
 [[package]]
 name = "aruanps2"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#a2fc3ad1d654de141b25629b1023403efeff7490"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#24b2b4aa6da8317acbc58b5b5f9fa0c43de46565"
 dependencies = [
  "aruan-snap",
  "aruanps2-ee",
@@ -720,7 +739,7 @@ dependencies = [
 [[package]]
 name = "aruanps2-ee"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#a2fc3ad1d654de141b25629b1023403efeff7490"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#24b2b4aa6da8317acbc58b5b5f9fa0c43de46565"
 dependencies = [
  "aruan-snap",
  "aruanps2-vu",
@@ -729,7 +748,7 @@ dependencies = [
 [[package]]
 name = "aruanps2-iop"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#a2fc3ad1d654de141b25629b1023403efeff7490"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#24b2b4aa6da8317acbc58b5b5f9fa0c43de46565"
 dependencies = [
  "aruan-snap",
 ]
@@ -737,7 +756,7 @@ dependencies = [
 [[package]]
 name = "aruanps2-vu"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_PS2?branch=main#a2fc3ad1d654de141b25629b1023403efeff7490"
+source = "git+https://github.com/aruantec/AES_PS2?branch=main#24b2b4aa6da8317acbc58b5b5f9fa0c43de46565"
 dependencies = [
  "aruan-snap",
 ]
@@ -746,18 +765,31 @@ dependencies = [
 name = "aruanps4"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph_rasterizer",
+ "aruanps4-native",
  "aruanps4-system-avc",
  "atrac9",
  "base64 0.22.1",
  "bincode",
  "bytemuck",
  "iced-x86",
+ "miniz_oxide 0.8.9",
  "mp4",
  "png 0.18.1",
  "pollster 0.4.0",
  "serde",
  "sha1 0.11.0",
+ "ttf-parser",
  "wgpu",
+ "wgpu-types",
+ "zlib-rs",
+]
+
+[[package]]
+name = "aruanps4-native"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
 ]
 
 [[package]]
@@ -1204,6 +1236,9 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "bitreader"
@@ -3680,6 +3715,8 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -4310,6 +4347,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
  "rustc-hash 1.1.0",
+ "serde",
  "thiserror 2.0.21",
 ]
 
@@ -8545,6 +8583,7 @@ dependencies = [
  "log",
  "naga-types",
  "raw-window-handle",
+ "serde",
  "static_assertions",
  "web-sys",
 ]

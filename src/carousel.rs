@@ -184,15 +184,11 @@ pub enum Action {
     AddRoms,
     /// ROM mode: "Scan Folder" context menu — recursive scan.
     ScanFolder,
-    /// X360 ROM menu: "Patches" — the XeniaPatchesOverlay (PS3/PS4
-    /// sections reuse it for their RPCS3/shadPS4 patch overlays).
+    /// X360 ROM menu: "Patches" — the XeniaPatchesOverlay (PS3/PS2
+    /// sections reuse it for their own patch overlays).
     Patches(PathBuf),
     /// X360 ROM menu: "Custom Config" — the XeniaCustomConfigOverlay.
     CustomConfig(PathBuf),
-    /// PS4 ROM menu: "Cheats" — the ShadPs4CheatsOverlay.
-    Cheats(PathBuf),
-    /// WIIU ROM menu: "Graphic Packs" — the CemuGraphicPacksOverlay.
-    GraphicPacks(PathBuf),
     /// Re/Decomp menu: "Install / Update" — the caller resolves the
     /// entry's state (fresh install vs update vs reinstall).
     Download(PathBuf),
@@ -523,14 +519,9 @@ pub struct Carousel {
     /// ROM mode + RPCS3 handler — shows the Lacrima "Patches" item
     /// entry (Rpcs3PatchesMenuItem).
     pub rpcs3_menu: bool,
-    /// ROM mode + shadPS4 handler — shows the "Patches" + "Cheats"
-    /// entries (ShadPs4PatchesMenuItem / ShadPs4CheatsMenuItem).
-    pub shadps4_menu: bool,
-    /// ROM mode + the built-in PS2 core — shows the "Patches" entry.
-    pub ps2_menu: bool,
-    /// ROM mode + cemu handler — shows the "Graphic Packs" entry
-    /// (ShowCurrentSectionCemuGraphicPacksMenuItem).
-    pub cemu_menu: bool,
+    /// ROM mode + a built-in core with patch files (PS2, PS4) — shows the
+    /// "Patches" entry.
+    pub patch_menu: bool,
     /// Re/Decomp catalog mode: same widget, catalog menu vocabulary
     /// (Refresh catalog / Install·Update / Play / Open install
     /// folder) and no "add games" empty-state hint.
@@ -617,9 +608,7 @@ impl Carousel {
             audio_view: false,
             xenia_menu: false,
             rpcs3_menu: false,
-            shadps4_menu: false,
-            ps2_menu: false,
-            cemu_menu: false,
+            patch_menu: false,
             decomp_menu: false,
             decomp_installed: BTreeSet::new(),
             decomp_available: BTreeSet::new(),
@@ -3320,31 +3309,18 @@ impl Carousel {
                         self.menu_item = None;
                         ui.close();
                     }
-                    // X360 + Xenia / PS3 + RPCS3 / PS4 + shadPS4 —
-                    // Lacrima's per-game Patches menu item (Xenia adds
-                    // Custom Config, shadPS4 adds Cheats).
+                    // X360 + Xenia / PS3 + RPCS3 / PS2 / PS4 — the per-game
+                    // Patches menu item (Xenia adds Custom Config).
                     if self.rom_mode
-                        && (self.xenia_menu || self.rpcs3_menu || self.shadps4_menu || self.ps2_menu)
+                        && (self.xenia_menu || self.rpcs3_menu || self.patch_menu)
                         && ui.button("Patches").clicked()
                     {
                         action = Action::Patches(p.clone());
                         self.menu_item = None;
                         ui.close();
                     }
-                    if self.rom_mode && self.shadps4_menu && ui.button("Cheats").clicked() {
-                        action = Action::Cheats(p.clone());
-                        self.menu_item = None;
-                        ui.close();
-                    }
                     if self.rom_mode && self.xenia_menu && ui.button("Custom Config").clicked() {
                         action = Action::CustomConfig(p.clone());
-                        self.menu_item = None;
-                        ui.close();
-                    }
-                    // WIIU + cemu — Lacrima's "Graphic Packs" menu
-                    // item (sits after Patches/Custom Config).
-                    if self.rom_mode && self.cemu_menu && ui.button("Graphic Packs").clicked() {
-                        action = Action::GraphicPacks(p.clone());
                         self.menu_item = None;
                         ui.close();
                     }

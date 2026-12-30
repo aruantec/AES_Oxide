@@ -1,0 +1,65 @@
+# How to write patches for AruanPS4
+#
+# A patch changes something in a running game: a cheat, or more pictures
+# per second. Create a text file in this folder. Its name does not matter.
+# This is what goes into it:
+#
+#    game = CUSA03173 01.09
+#
+#    [Example cheat]
+#    about = Text that is shown below the name.
+#    3A1234: 05
+#
+#    [Example change]
+#    enabled = yes
+#    4011FC: 74 05 -> EB 05
+#
+# game      The title id and the version of the game. Several are separated
+#           by commas. Without a version the file is for all versions, but
+#           each version has addresses of its own.
+# [name]    Starts a patch. A file can hold as many as you like.
+# about     A description. Optional.
+# enabled   "yes" if the patch is on until you switch it off. Optional,
+#           patches are off otherwise.
+#
+# address: value
+#           Writes the value for every picture while the patch is on, for
+#           cheats like endless lives. When you switch it off, the game goes
+#           on from the value it has.
+#
+# address: value, then back
+#           The same, but the game gets the value from before back when you
+#           switch the patch off, also in a later session. With "same" as the
+#           value the game goes on changing it, and what became more in the
+#           meantime is taken back in the end.
+#
+# address: old -> new
+#           Replaces a value once and puts the old one back when you switch
+#           the patch off, for changes to the game's code. Nothing happens
+#           unless the old value is there. If a patch has several of these
+#           lines, all of them have to fit.
+#
+# Addresses and values are hexadecimal. The program of a game starts at
+# address 400000. Two digits change one byte, four digits two bytes, eight
+# digits four bytes and sixteen digits eight bytes. Several pairs of digits
+# with spaces between them are bytes in the order of the memory. A number
+# with a decimal point, like 1.5, is written as a float.
+#
+# Many things are at another address each time. "593B130, 8, 94" goes there:
+# it takes the address that is at 593B130, adds 8, takes the address that is
+# there, and adds 94. "10, 20 find 05 step 8 times 40 then 4" searches a
+# list: it looks at 40 places, each 8 behind the last one, takes the first
+# with the value 05 and adds 4.
+#
+# while = address
+#           The patch waits as long as there is a zero at that address, for
+#           cheats that need a loaded game.
+#
+# Text after a # is a comment, so this file does nothing itself.
+#
+# Switch patches on and off in the game's menu under "Patches", or in the
+# library: right-click a PS4 game, then "Patches". After changing a file
+# choose "Reload Patches". No restart is needed.
+#
+# AES writes this file again when it is changed. Make a new one for your
+# patches.

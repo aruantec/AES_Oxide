@@ -5,7 +5,9 @@ import re
 import subprocess
 
 PROJECTS = (
-    ('AES_PS4', 'AruanPS4', ('aruanps4', 'aruanps4-system-avc')),
+    ('AES_DOS', 'AruanDOS', ('aruandos',)),
+    ('AES_XBOX', 'AruanBox', ('aruanbox',)),
+    ('AES_PS4', 'AruanPS4', ('aruanps4', 'aruanps4-native', 'aruanps4-system-avc')),
     ('AES_Companion', 'AESCompanion', ('aes-companion',)),
 )
 
@@ -14,10 +16,11 @@ def pin(toml, packages, project, folder, crates, revision):
     if not re.fullmatch('[0-9a-f]{40}', revision):
         raise SystemExit(f'No main revision available at aruantec/{project}')
     repo = f'https://github.com/aruantec/{project}'
-    local = f'{crates[0]} = {{ path = "../{folder}" }}'
+    # Features stay as they are.
+    local = f'{crates[0]} = {{ path = "../{folder}"'
     if toml.count(local) != 1:
         raise SystemExit(f'Expected one local {folder} dependency in Cargo.toml')
-    git_dep = f'{crates[0]} = {{ git = "{repo}", branch = "main" }}'
+    git_dep = f'{crates[0]} = {{ git = "{repo}", branch = "main"'
     source = f'source = "git+{repo}?branch=main#{revision}"'
     for name in crates:
         pattern = rf'(?m)^name = "{re.escape(name)}"\nversion = "[^"\n]+"\n(?=dependencies = \[)'
@@ -29,7 +32,7 @@ def pin(toml, packages, project, folder, crates, revision):
 
 def main():
     if os.environ.get('GITHUB_ACTIONS') != 'true':
-        raise SystemExit('Local builds use ../AruanPS4 and ../AESCompanion directly')
+        raise SystemExit('Local builds use the sibling checkout paths directly')
     manifest, lock = Path('Cargo.toml'), Path('Cargo.lock')
     toml = manifest.read_text(encoding='utf-8')
     packages = lock.read_text(encoding='utf-8')
@@ -39,7 +42,7 @@ def main():
         revision = ref.partition('\t')[0]
         toml, packages = pin(toml, packages, project, folder, crates, revision)
         print(f'{project} {revision}')
-    # Keep --locked. Only the source fields of the three local crates change.
+    # Keep --locked. Only the source fields of the local crates change.
     manifest.write_text(toml, encoding='utf-8')
     lock.write_text(packages, encoding='utf-8')
 

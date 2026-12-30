@@ -1,7 +1,7 @@
 # How to write patches for AruanPS2
 #
-# A patch changes something in a running game: a cheat, or more pictures
-# per second. Create a text file in this folder. Its name does not matter.
+# A patch changes something in a running game: a cheat, or a higher frame
+# rate. Create a text file in this folder. Its name does not matter.
 # This is what goes into it:
 #
 #    game = SLUS-20138
@@ -21,6 +21,13 @@
 # about     A description. Optional.
 # enabled   "yes" if the patch is on until you switch it off. Optional,
 #           patches are off otherwise.
+#
+# console = 4
+#           Lets the emulated console compute up to this many times faster
+#           than a real one (2 to 8), for games that drop below 60 fps on
+#           their own. Needs no address. AES uses as much of it as the game
+#           needs and the PC can do. Every game has a patch "Faster console"
+#           that does this, switched off.
 #
 # address: value
 #           Writes the value 60 times per second (50 on PAL) while the patch

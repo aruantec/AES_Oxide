@@ -177,6 +177,18 @@ pub fn overlay(ctx: &Context, scale: f32, cfg: &mut Emulation) -> bool {
             .map(Status::Error)
             .or_else(link::status)
             .unwrap_or_else(|| Status::Error("Code expired. Generate a new code.".into()));
+        if matches!(&status, Status::Pairing { .. } | Status::Saved | Status::Error(_)) {
+            let app = matches!(&status, Status::Pairing { app: Some(_), .. });
+            let mode = ui.interact(rect(410., 16., 140., 36.), ui.scope_id().with("install-app"), Sense::click());
+            crate::home_dock::smoked_button(&p, mode.rect, true, if mode.hovered() { 1. } else { 0. }, tint);
+            p.text(mode.rect.center(), Align2::CENTER_CENTER,
+                if app { "Browser QR" } else { "Install app" }, bold(&p, 14. * s), WHITE);
+            if mode.on_hover_text(if app { "Return to browser pairing" } else {
+                "Set up a home-screen app on this network. Requires trusting this PC’s local certificate on your phone."
+            }).clicked() {
+                if app { invite(ctx); } else { report(ctx, link::invite_app()); }
+            }
+        }
         let forget = |ui: &mut Ui, id: String| {
             let confirm = Id::unique("confirm-forget");
             let armed = ctx
@@ -289,7 +301,7 @@ pub fn overlay(ctx: &Context, scale: f32, cfg: &mut Emulation) -> bool {
                         false,
                         LIGHT,
                     );
-                    if let Some(url) = link::url() {
+                    if let Some(url) = link::url(id) {
                         let copy = ui.interact(
                             rect(269., 206., 320., 32.),
                             ui.scope_id().with("local-url"),
@@ -314,6 +326,25 @@ pub fn overlay(ctx: &Context, scale: f32, cfg: &mut Emulation) -> bool {
                     }
                     forget(ui, id.clone());
                 }
+            }
+            Status::Pairing { expires, app: Some(app), .. } => {
+                text(269., 103., "Install AES Companion", 23., true, WHITE);
+                text(269., 142., "1. Transfer AES-Companion.crt to your phone\n    and trust it as a CA certificate.", 14.5, false, LIGHT);
+                text(269., 184., "2. Scan the QR and install the app.\n3. Open it and enter this pairing code.", 14.5, false, LIGHT);
+                let left = expires.saturating_duration_since(std::time::Instant::now()).as_secs();
+                text(269., 228., &format!("{}  {}", &app.pin[..4], &app.pin[4..]), 24., true, tint);
+                text(465., 228., &format!("{}:{:02} left", left / 60, left % 60), 14., true, LIGHT);
+                let info = ui.interact(rect(32., 301., 206., 23.), ui.scope_id().with("app-address"), Sense::click());
+                p.text(info.rect.center(), Align2::CENTER_CENTER, &app.address, FontId::proportional(12. * s),
+                    if info.hovered() { tint } else { LIGHT });
+                if info.on_hover_text("Copy secure address").clicked() { ctx.copy_text(app.address); }
+                if action(ui, 269., "Certificate") {
+                    crate::emulation::decomp::open_in_file_manager(&app.folder);
+                }
+                if action(ui, 415., "New code") {
+                    report(ctx, link::invite_app());
+                }
+                text(269., 312., &format!("SHA-256 starts with {}", app.fingerprint), 12., false, LIGHT);
             }
             Status::Pairing { expires, .. } => {
                 text(269., 116., "Pair your phone", 25., true, WHITE);

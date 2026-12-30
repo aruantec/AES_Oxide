@@ -136,7 +136,8 @@ fn background_mesh(rect: Rect, id: egui::TextureId, size: [usize; 2], alpha: f32
 
 fn load(rom: &Path) -> Option<egui::ColorImage> {
     let doc = emu_meta::load_meta(rom)?;
-    for kind in ["Banner", "Gameplay"] {
+    // A picture of the running game says more than its artwork.
+    for kind in ["Gameplay", "Banner"] {
         for (i, entry) in doc.images.iter().enumerate() {
             if !entry.kind.eq_ignore_ascii_case(kind) {
                 continue;
@@ -203,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn banner_first_then_gameplay_then_plain_glow() {
+    fn gameplay_first_then_banner_then_plain_glow() {
         let rom = Path::new("aes-test-backdrop-selection.gcm");
         let mut doc = emu_meta::RomMetaDoc::default();
         for (i, kind) in ["Gameplay", "Banner"].into_iter().enumerate() {
@@ -224,10 +225,10 @@ mod tests {
         }
         emu_meta::save_meta(rom, &doc).unwrap();
         let img = load(rom).unwrap();
-        assert_eq!(img[(0, 45)], Color32::RED);
-        assert_eq!(img[(159, 89)], Color32::RED);
-        std::fs::write(emu_meta::meta_image_path(rom, 1), b"bad image").unwrap();
-        assert!(load(rom).unwrap()[(80, 45)].g() > 0);
+        assert_eq!(img[(0, 45)], Color32::GREEN);
+        assert_eq!(img[(159, 89)], Color32::GREEN);
+        std::fs::write(emu_meta::meta_image_path(rom, 0), b"bad image").unwrap();
+        assert_eq!(load(rom).unwrap()[(80, 45)], Color32::RED);
         for i in 0..2 {
             std::fs::remove_file(emu_meta::meta_image_path(rom, i)).unwrap();
         }

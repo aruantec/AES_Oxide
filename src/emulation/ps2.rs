@@ -140,7 +140,7 @@ impl AutoScale {
                     // A chain of drops during one transition is one failure.
                     if self.hold == 0 || self.ceiling >= Self::BASE {
                         self.hold = self.recovery_backoff;
-                        self.recovery_backoff = (2 * self.recovery_backoff).min(Self::HOLD);
+                        self.recovery_backoff = (2 * self.recovery_backoff).min(Self::HOLD / 3);
                     }
                 } else {
                     self.hold = self.backoff;
@@ -160,6 +160,153 @@ impl AutoScale {
             (self.calm, self.busy) = (0, 0);
             if spare && self.level < self.limit.min(self.ceiling) { self.change(self.level + 1); }
         }
+    }
+}
+
+/// How much faster than a real one the console computes, for patches that ask
+/// for it. It goes up while the game leaves out pictures and the PC has time.
+/// Where the PC cannot keep up it goes down: the game then leaves out pictures,
+/// as on a real console, instead of running slowly. Hiccups change nothing.
+struct ConsoleLimit {
+    most: u32,
+    /// Fields to ignore after a change.
+    settle: u32,
+    /// The next second is the first one after a step down.
+    first: bool,
+    /// This second: its fields, their waits, the time of each group of them,
+    /// all in field periods, and the number of the last picture before it.
+    fields: u32,
+    wait: f64,
+    groups: [f64; 5],
+    seen: u64,
+    /// Seconds in a row that were too slow, and that were good.
+    slow: u32,
+    good: u32,
+    /// The speed that was too much and what a field took there, what one may
+    /// take now for another trial, the fields until there is one anyway, and
+    /// how many it will be after the next failure.
+    failed: u32,
+    cost: f64,
+    room: f64,
+    hold: u32,
+    backoff: u32,
+}
+
+impl Default for ConsoleLimit {
+    /// Ignores two seconds: a game that just started is still being translated.
+    fn default() -> Self {
+        Self { most: 4, settle: 120, first: false, fields: 0, wait: 0., groups: [0.; 5], seen: 0,
+            slow: 0, good: 0, failed: Self::NONE, cost: 1., room: 0., hold: 0, backoff: Self::HOLD }
+    }
+}
+
+impl ConsoleLimit {
+    const WINDOW: u32 = 60;
+    const NONE: u32 = 99;
+    /// Three seconds without another trial, at first; twenty at most.
+    const HOLD: u32 = 180;
+    const LONGEST: u32 = 1200;
+
+    fn change(&mut self, most: u32) {
+        self.most = most;
+        self.settle = 8;
+    }
+
+    /// One field: the time it took, the part of it that a lower resolution
+    /// would still take away, the time there is, the number of the last
+    /// picture, and the speed asked for.
+    fn record(&mut self, elapsed: u64, wait: u64, budget: u64, picture: u64, wanted: u32) {
+        self.hold = self.hold.saturating_sub(1);
+        if self.settle > 0 {
+            self.settle -= 1;
+            self.seen = picture;
+            return;
+        }
+        let budget = budget.max(1) as f64;
+        // A group evens out games that draw every second, third or fourth field.
+        let each = Self::WINDOW / self.groups.len() as u32;
+        self.groups[(self.fields / each) as usize] += elapsed as f64 / budget / f64::from(each);
+        self.wait += (wait as f64 / budget).min(3.);
+        self.fields += 1;
+        if self.fields < Self::WINDOW { return; }
+        self.fields = 0;
+        let wait = std::mem::take(&mut self.wait) / f64::from(Self::WINDOW);
+        let pictures = picture.saturating_sub(std::mem::replace(&mut self.seen, picture));
+        let mut groups = std::mem::take(&mut self.groups);
+        groups.sort_by(f64::total_cmp);
+        let time = groups[groups.len() / 2];
+        let now = self.most.min(wanted);
+        // The first second at a lower speed tells what the higher one costs.
+        if std::mem::take(&mut self.first) { self.room = 0.95 * time / self.cost; }
+        self.slow = if time > 1.03 { self.slow + 1 } else { 0 };
+        // Nearly the whole second, or most of two in a row. Long fields while
+        // something loads or new code is translated are no trend.
+        if groups[1] > 1.03 || self.slow > 1 {
+            // The resolution goes first.
+            if wait > 0.1 || now == 1 { return; }
+            (self.failed, self.cost, self.hold, self.good) = (now, time, self.backoff, 0);
+            self.backoff = (2 * self.backoff).min(Self::LONGEST);
+            self.first = true;
+            self.change(((f64::from(now) * 0.9 / time) as u32).clamp((now / 2).max(1), now - 1));
+            return;
+        }
+        if self.slow > 0 { return; }
+        if now >= self.failed { self.failed = Self::NONE; }
+        self.good += 1;
+        if self.good == 10 && self.failed == Self::NONE { self.backoff = Self::HOLD; }
+        // A picture that stands still says nothing.
+        let missing = (5..u64::from(Self::WINDOW) - 3).contains(&pictures);
+        let top = if self.hold == 0 || time < self.room { wanted } else { wanted.min(self.failed - 1) };
+        if missing && now < top && time < 0.93 {
+            self.change(((f64::from(now) * 0.93 / time) as u32).clamp(now + 1, top));
+        }
+    }
+}
+
+/// What the session log says about the speed: a line for every ten seconds,
+/// and one whenever the resolution or the console's speed changes.
+struct SpeedLog {
+    since: Instant,
+    fields: u32,
+    late: u32,
+    total: u64,
+    beside: u64,
+    vector: u64,
+    gpu: u64,
+    longest: u64,
+    seen: u64,
+    set: (u32, u32),
+}
+
+impl SpeedLog {
+    fn new(picture: u64) -> Self {
+        Self { since: Instant::now(), fields: 0, late: 0, total: 0, beside: 0, vector: 0, gpu: 0, longest: 0, seen: picture, set: (0, 0) }
+    }
+
+    /// `set` is the resolution and the console's speed.
+    fn field(&mut self, p: &aruanps2::Profile, beside: u64, budget: u64, picture: u64, set: (u32, u32), wanted: u32) {
+        if self.set.0 == 0 { self.set = set; }
+        self.fields += 1;
+        let total = p.total + beside;
+        self.late += u32::from(total > budget);
+        self.total += total;
+        self.beside += beside;
+        self.vector += p.vu1;
+        self.gpu += p.gpu_wait;
+        self.longest = self.longest.max(total);
+        if self.fields < 600 && set == self.set { return; }
+        let seconds = self.since.elapsed().as_secs_f64().max(0.001);
+        let fields = f64::from(self.fields);
+        let each = |ns: u64| ns as f64 / fields / 1e6;
+        let mut line = format!(
+            "PS2 {seconds:.1} s: {:.1} new fps, speed {:.0} %, field {:.1} ms (vector units {:.1}, GPU {:.1}, beside {:.1}, longest {:.0}), {} of {} late, {}x, console x{} of {wanted}",
+            picture.saturating_sub(self.seen) as f64 / seconds, fields * budget as f64 / seconds / 1e7,
+            each(self.total), each(self.vector), each(self.gpu), each(self.beside), self.longest as f64 / 1e6,
+            self.late, self.fields, self.set.0, self.set.1);
+        if set != self.set { line += &format!(" -> {}x, console x{}", set.0, set.1); }
+        // The disk does not hold up the game.
+        std::thread::spawn(move || super::xenia::session_log(&line));
+        *self = Self { set, ..Self::new(picture) };
     }
 }
 
@@ -422,6 +569,8 @@ impl Session {
             .name("aes-ps2".into())
             .stack_size(16 << 20)
             .spawn(move || {
+                // On a core of its own beside the threads of AruanPS2.
+                aruanps2::cores::busy_thread();
                 if let Err(e) = run(&path, &state, bios.as_deref().unwrap_or_default(), language, display) {
                     *state.error.lock().unwrap() = Some(format!("AruanPS2: {e}"))
                 }
@@ -898,12 +1047,18 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
     // While the GPU shows the picture, VU1 and all drawing go on beside the
     // machine instead, which needs lazy presentation.
     core.set_vu1_pipe(true);
-    let mut auto = AutoScale::default();
+    let mut auto = AutoScale { settle: 120, ..Default::default() };
+    let mut console = ConsoleLimit::default();
+    let mut log = SpeedLog::new(0);
+    // What a field takes outside the console: its picture and its sound.
+    let mut beside = 0;
     core.set_renderer_gpu(true);
     let mut previous = std::sync::Weak::<Vec<u32>>::new();
     let mut writer = psx::StateWriter::default();
     let mut patches = super::ps2_patches::Follower::default();
     let _stream = psx::start_grain_audio(audio.clone(), 48000., AUDIO_RESERVE);
+    // Loud games go far past 16 bits. A real console cuts that off.
+    let mut limiter = super::clean_sound::Limiter::default();
     let mut scratch = Vec::new();
     let mut deadline = Instant::now();
     let epoch = deadline;
@@ -932,10 +1087,12 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
                 psx::StateReq::Load(n) if psx::quick_missing(&states, n) => {
                     Some(psx::state_empty(n))
                 }
-                psx::StateReq::Load(n) => Some(match std::fs::read(psx::state_path(&states, n))
+                psx::StateReq::Load(n) => Some(match super::state_load::read(psx::state_path(&states, n))
                     .map_err(|e| e.to_string())
                     .and_then(|b| restore(&mut core, choice, language, game, &dir, psx::unpack_state(&b).1)) {
                     Ok(()) => {
+                        // The code of the scene is translated anew.
+                        (auto.settle, console.settle) = (120, 120);
                         if !core.real_bios() { disc_logo = None; }
                         // The live worker acknowledges receipt before publishing.
                         // Drain the pending picture before marking the history cut.
@@ -956,6 +1113,7 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
             if msg.is_some() {
                 *s.notice.lock().unwrap() = msg;
             }
+            log = SpeedLog::new(repeats.id);
             deadline = Instant::now();
             speed_start = deadline;
             emulated = Duration::ZERO;
@@ -973,6 +1131,7 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
                 startup = false;
             }
             audio.lock().unwrap().clear();
+            log = SpeedLog::new(repeats.id);
             std::thread::sleep(Duration::from_millis(10));
             deadline = Instant::now();
             speed_start = deadline;
@@ -980,6 +1139,7 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
             s.speed_percent.store(0, Relaxed);
             continue;
         }
+        let begun = Instant::now();
         let [lo, hi, lx, ly, rx, ry, _, _] = s.input.load(Relaxed).to_le_bytes();
         core.set_pad(0, u16::from_le_bytes([lo, hi]), lx, ly, rx, ry);
         use aruanps2::machine::Post;
@@ -1018,7 +1178,18 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
             auto.observe_scale(actual);
             auto.record(profile.total, profile.gpu_wait, (1e9 / core.refresh_rate()) as u64);
         }
-        let samples = core.take_audio();
+        if !intro && !core.firmware_logo_active() {
+            let budget = (1e9 / core.refresh_rate()) as u64;
+            let wanted = core.wanted_console_speed();
+            if wanted > 1 {
+                let wait = if selected == 0 && auto.level > 1 { profile.gpu_wait } else { 0 };
+                console.record(profile.total + beside, wait, budget, repeats.id, wanted);
+                core.limit_console_speed(console.most);
+            }
+            log.field(&profile, beside, budget, repeats.id, (actual, console.most.min(wanted)), wanted);
+        }
+        let samples: Vec<i16> = core.take_open_audio().chunks_exact(2)
+            .flat_map(|p| <[i16; 2]>::from(limiter.next((p[0], p[1])))).collect();
         if startup {
             core.refresh_picture();
             let tx = display.as_ref().unwrap();
@@ -1069,6 +1240,7 @@ fn run_session<'scope>(scope: &'scope std::thread::Scope<'scope, '_>, game: &Pat
         }
         let interval = Duration::from_secs_f64(1. / core.refresh_rate());
         let now = Instant::now();
+        beside = (now.duration_since(begun).as_nanos() as u64).saturating_sub(profile.total);
         emulated += interval;
         let elapsed = now.duration_since(speed_start);
         if elapsed >= Duration::from_secs(1) {
@@ -1247,14 +1419,69 @@ pub(super) mod tests {
         assert_eq!(boot_target(Some(at), late, period), late);
     }
 
+    fn test_display() -> eframe::egui_wgpu::RenderState {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
+        let target_format = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let renderer = eframe::egui_wgpu::Renderer::new(&device, target_format, Default::default());
+        eframe::egui_wgpu::RenderState {
+            adapter: adapter.clone(), available_adapters: vec![adapter], instance,
+            device, queue, target_format,
+            renderer: Arc::new(eframe::epaint::mutex::RwLock::new(renderer)),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn minimized_host_follows_texture_buffer_and_rgba_frames() {
+        use crate::emulation::{self, cap_shader, host, EmuView};
+        let _guard = wgc::GPU_TEST_LOCK.lock().unwrap();
+        let rs = test_display();
+        let s = Arc::new(Shared::default());
+        let mut view = EmuView::with_sections(Vec::new(), None);
+        view.cap_shader = Some(cap_shader::CaptureShader::new(&rs));
+        view.session = Some(emulation::Session::Ps2(Session {
+            game: PathBuf::from("display.iso"), gamepad: psx::Gamepad::new(),
+            shared: s.clone(), worker: std::thread::spawn(|| {}),
+        }));
+        let mut sent = Instant::now();
+        let mut check = |seq, pixel: [u8; 4]| {
+            host::deliver(&mut view, &mut sent);
+            assert_eq!(view.slot_seq, seq);
+            assert_eq!(view.direct_size, Some((1, 1)));
+            let frame = view.cap_shader.as_ref().unwrap().test_display_texture();
+            assert_eq!(cap_shader::nr_bench::readback_rgba(&rs.device, &rs.queue, frame, 1, 1), pixel);
+        };
+        // Two successive PS2 scanouts have no CPU mirror or packed buffer.
+        for seq in 1..=2 {
+            let pixel = [seq as u8, 24, 48, 255];
+            let texture = rs.device.create_texture(&wgpu::TextureDescriptor {
+                label: None, size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm, view_formats: &[],
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            });
+            rs.queue.write_texture(texture.as_image_copy(), &pixel, Default::default(), texture.size());
+            let mut slot = s.frames.lock().unwrap();
+            (slot.w, slot.h, slot.seq) = (1, 1, seq);
+            *s.texture.lock().unwrap() = Some(Arc::new(texture));
+            drop(slot);
+            check(seq, pixel);
+        }
+        let mut upload = DisplayUpload { device: rs.device.clone(), queue: rs.queue.clone(), buffers: Vec::new() };
+        assert!(upload.publish(&s, &[0x00112233], 1, 1));
+        check(3, [0x11, 0x22, 0x33, 255]);
+        psx::publish_rgba(&s.frames, 1, 1, &mut vec![4, 5, 6, 255], 1.);
+        check(4, [4, 5, 6, 255]);
+    }
+
     #[test]
     #[ignore = "requires a GPU"]
     fn ps2_display_upload_keeps_presented_frames_alive() {
         let _guard = wgc::GPU_TEST_LOCK.lock().unwrap();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
-        let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
-        let mut upload = DisplayUpload { device, queue, buffers: Vec::new() };
+        let rs = test_display();
+        let mut upload = DisplayUpload { device: rs.device.clone(), queue: rs.queue.clone(), buffers: Vec::new() };
         let s = Shared::default();
         let pixels = [0x00112233, 0xffabcdef];
         let current = || s.frames.lock().unwrap().direct.clone().unwrap();
@@ -1277,13 +1504,6 @@ pub(super) mod tests {
 
         // Submit the retained buffer after a resize. Check channel order
         // and opaque alpha against the CPU presentation path.
-        let format = wgpu::TextureFormat::Bgra8UnormSrgb;
-        let renderer = eframe::egui_wgpu::Renderer::new(&upload.device, format, Default::default());
-        let rs = eframe::egui_wgpu::RenderState {
-            adapter: adapter.clone(), available_adapters: vec![adapter], instance,
-            device: upload.device, queue: upload.queue, target_format: format,
-            renderer: Arc::new(eframe::epaint::mutex::RwLock::new(renderer)),
-        };
         let mut cs = crate::emulation::cap_shader::CaptureShader::new(&rs);
         cs.display_buffer(&first, 2, 1);
         let texture = cs.test_display_texture();
@@ -1313,6 +1533,44 @@ pub(super) mod tests {
         assert_eq!(field_deadline(late, dt, t + dt * 3), t + dt * 2);
         let resumed = t + Duration::from_secs(2);
         assert_eq!(field_deadline(late, dt, resumed), resumed);
+    }
+
+    /// The console goes faster while the game leaves out pictures and there is
+    /// time for it, and slower when the PC cannot keep up.
+    #[test]
+    fn the_console_is_as_fast_as_the_game_needs_and_the_pc_can_follow() {
+        let mut pictures = 0.;
+        let mut run = |c: &mut ConsoleLimit, seconds: u32, time: u64, wait: u64, fps: f64| {
+            for _ in 0..60 * seconds {
+                pictures += fps / 60.;
+                c.record(time, wait, 100, pictures as u64, 6);
+            }
+            c.most.min(6)
+        };
+        let mut c = ConsoleLimit::default();
+        assert_eq!(run(&mut c, 2, 300, 0, 10.), 4, "the start does not count");
+        assert_eq!(run(&mut c, 20, 80, 0, 60.), 4, "nothing is missing");
+        assert_eq!(run(&mut c, 20, 50, 0, 0.), 4, "a picture that stands still");
+        assert_eq!(run(&mut c, 20, 95, 0, 40.), 4, "no time for more");
+        assert_eq!(run(&mut c, 3, 80, 0, 50.), 6, "time for more");
+        assert_eq!(run(&mut c, 3, 130, 30, 50.), 6, "a lower resolution helps first");
+        // Hiccups: ten long fields in a row, every second.
+        for _ in 0..20 {
+            for i in 0..60 { c.record(if i < 10 { 300 } else { 70 }, 0, 100, 0, 6); }
+        }
+        assert_eq!(c.most, 6);
+        // Too slow for good: what fits, and a short trial ever more rarely.
+        let (mut slow, mut low) = (0, 6);
+        for i in 0..3600 {
+            let time = 40 + 17 * u64::from(c.most);
+            slow += u32::from(time > 100);
+            c.record(time, 0, 100, i * 2 / 3, 6);
+            low = low.min(c.most);
+        }
+        assert!(low == 3 && slow < 450, "{slow} slow fields, down to {low}");
+        // Something else kept the PC busy. A few seconds later all is well.
+        assert_eq!(run(&mut c, 10, 400, 0, 20.), 1);
+        assert_eq!(run(&mut c, 10, 60, 0, 30.), 6);
     }
 
     #[test]
@@ -1602,6 +1860,7 @@ pub(super) mod tests {
             assert!(start.elapsed() < Duration::from_secs(120));
             window(Duration::from_millis(50));
         }
+        use super::super::patch_ui::Switches as _;
         if let Some(on) = std::env::var_os("PS2_60") {
             session.patches().enable(super::super::ps2_patches::SIXTY, on == "1");
         }

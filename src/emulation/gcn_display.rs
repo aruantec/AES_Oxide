@@ -3,12 +3,20 @@
 //! external emulators. DX12 is also the fallback of a driver without the sharing.
 //! A writer publishes after its COPY completes. The UI holds its lease
 //! through retirement of the read on the other queue.
-use std::sync::{Arc, mpsc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering::Relaxed},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 use wgpu::{Device, Queue, Texture, TextureUses};
+use windows::Wdk::Graphics::Direct3D::{
+    D3DKMT_CLOSEADAPTER, D3DKMT_NODE_PERFDATA, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO, D3DKMTCloseAdapter,
+    D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, KMTQAITYPE_NODEPERFDATA,
+};
 use windows::Win32::{
     Foundation::CloseHandle,
-    Graphics::{Direct3D12::*, Dxgi::Common::*},
+    Graphics::{Direct3D12::*, Dxgi::Common::*, Dxgi::*},
 };
 
 struct Slot {
@@ -78,7 +86,39 @@ fn presenter(device: Device, rx: mpsc::Receiver<Message>) {
     }
 }
 
+/// Adds up how long the graphics chip still works on each picture after the processor is
+/// done with it. A picture that has to wait for the one before counts from there.
+struct Watch {
+    tx: mpsc::Sender<(wgpu::SubmissionIndex, Instant)>,
+    total: Arc<AtomicU64>,
+}
+impl Watch {
+    fn start(device: Device) -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<(wgpu::SubmissionIndex, Instant)>();
+        let total = Arc::<AtomicU64>::default();
+        let sum = total.clone();
+        std::thread::Builder::new().name("gcn-gpu-time".into()).spawn(move || {
+            let mut last = None;
+            while let Ok((id, sent)) = rx.recv() {
+                let wait = wgpu::PollType::Wait {
+                    submission_index: Some(id),
+                    timeout: Some(Duration::from_secs(5)),
+                };
+                if device.poll(wait).is_err() {
+                    return;
+                }
+                let done = Instant::now();
+                let from = last.map_or(sent, |l: Instant| l.max(sent));
+                sum.fetch_add(done.saturating_duration_since(from).as_nanos() as u64, Relaxed);
+                last = Some(done);
+            }
+        }).ok()?;
+        Some(Self { tx, total })
+    }
+}
+
 pub(crate) struct Display {
+    watch: Option<Watch>,
     device: Device,
     queue: Queue,
     ui: Device,
@@ -103,6 +143,92 @@ pub(super) fn block_on<F: std::future::Future>(f: F) -> F::Output {
             std::task::Poll::Ready(result) => return result,
             std::task::Poll::Pending => std::thread::park(),
         }
+    }
+}
+
+/// Tells how full the video memory is.
+pub struct VideoMemory(IDXGIAdapter3);
+impl VideoMemory {
+    /// Whether this program has nearly all that the system leaves to it. Beyond that
+    /// textures move to the main memory and every picture takes many times as long.
+    pub fn full(&self) -> bool {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: fills a local structure.
+        let known = unsafe { self.0.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) };
+        known.is_ok() && info.Budget > 0 && info.CurrentUsage as f64 > info.Budget as f64 * 0.95
+    }
+}
+
+/// The clock of the graphics chip that shows the pictures.
+pub struct ChipClock(u32);
+impl ChipClock {
+    fn open(ui: &Device) -> Option<Self> {
+        // SAFETY: fills a local structure. The handle is closed once, see `drop`.
+        unsafe {
+            let luid = dx(ui)?.GetAdapterLuid();
+            let mut info = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: luid, ..Default::default() };
+            D3DKMTOpenAdapterFromLuid(&mut info).is_ok().then_some(Self(info.hAdapter))
+        }
+    }
+    /// Which share of its highest clock the chip runs at now. It lowers the clock when it has
+    /// little to do, and needs longer for the same work then.
+    pub fn share(&self) -> Option<f64> {
+        let mut data = D3DKMT_NODE_PERFDATA::default();
+        let mut query = D3DKMT_QUERYADAPTERINFO {
+            hAdapter: self.0,
+            Type: KMTQAITYPE_NODEPERFDATA,
+            pPrivateDriverData: (&raw mut data).cast(),
+            PrivateDriverDataSize: size_of_val(&data) as u32,
+        };
+        // SAFETY: the structure belongs to this kind of question and outlives the call.
+        let known = unsafe { D3DKMTQueryAdapterInfo(&mut query) }.is_ok();
+        (known && data.Frequency > 0 && data.MaxFrequency > 0).then(|| data.Frequency as f64 / data.MaxFrequency as f64)
+    }
+}
+impl Drop for ChipClock {
+    fn drop(&mut self) {
+        // SAFETY: the handle is this one's own.
+        let _ = unsafe { D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: self.0 }) };
+    }
+}
+
+/// What the driver has made of pipelines, in a file from one session to the next.
+pub struct PipelineFile {
+    cache: wgpu::PipelineCache,
+    path: std::path::PathBuf,
+    size: usize,
+}
+impl PipelineFile {
+    /// Files of another graphics chip or driver start again.
+    pub fn open(device: &Device, path: std::path::PathBuf) -> Option<Self> {
+        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            return None;
+        }
+        let data = std::fs::read(&path).ok();
+        // SAFETY: the data comes from `save`. wgpu checks its head against the driver.
+        let cache = unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("pipelines"),
+                data: data.as_deref(),
+                fallback: true,
+            })
+        };
+        Some(Self { cache, path, size: data.map_or(0, |data| data.len()) })
+    }
+    pub fn cache(&self) -> wgpu::PipelineCache {
+        self.cache.clone()
+    }
+    /// Writes the file if there is something new.
+    pub fn save(&mut self) -> std::io::Result<()> {
+        let Some(data) = self.cache.get_data().filter(|data| data.len() != self.size) else { return Ok(()) };
+        if let Some(folder) = self.path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let new = self.path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&new, &data)?;
+        std::fs::rename(&new, &self.path)?;
+        self.size = data.len();
+        Ok(())
     }
 }
 
@@ -253,6 +379,50 @@ impl Display {
             ..Default::default()
         })
     }
+    /// The renderer of the original Xbox draws on this device.
+    pub fn open_xbox(ui: Device) -> Option<Self> {
+        Self::open_with(ui, |adapter| wgpu::DeviceDescriptor {
+            label: Some("Xbox"),
+            required_features: aruanbox::nv::render::features(adapter),
+            required_limits: aruanbox::nv::render::limits(adapter),
+            ..Default::default()
+        })
+    }
+    /// The renderer of the PS4 draws on this device and needs its adapter, too. It only
+    /// knows Vulkan, and checks the arguments of indirect draws on its own.
+    pub fn open_ps4(ui: Device) -> Option<(Self, wgpu::Adapter)> {
+        let mut inst = wgpu::InstanceDescriptor::new_without_display_handle();
+        inst.flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+        Self::on_vulkan(ui, inst, &|adapter| wgpu::DeviceDescriptor {
+            label: Some("PS4"),
+            required_features: aruanps4::gpu_features(adapter),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        })
+    }
+    /// Nanoseconds that the graphics chip needed so far behind the last draw of a picture.
+    /// Counting begins with the first call.
+    pub fn gpu_ns(&mut self) -> u64 {
+        if self.watch.is_none() {
+            self.watch = Watch::start(self.device.clone());
+        }
+        self.watch.as_ref().map_or(0, |w| w.total.load(Relaxed))
+    }
+    /// The video memory of the graphics chip that shows the pictures.
+    pub fn memory(&self) -> Option<VideoMemory> {
+        // SAFETY: asks the system for objects of its own.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+            Some(VideoMemory(factory.EnumAdapterByLuid(dx(&self.ui)?.GetAdapterLuid()).ok()?))
+        }
+    }
+    /// The clock of the graphics chip that shows the pictures.
+    pub fn clock(&self) -> Option<ChipClock> {
+        ChipClock::open(&self.ui)
+    }
+    pub fn renderer(&self) -> (Device, Queue) {
+        (self.device.clone(), self.queue.clone())
+    }
     fn open_with(
         ui: Device,
         desc: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
@@ -263,7 +433,14 @@ impl Display {
         ui: Device,
         desc: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
     ) -> Option<Self> {
-        let mut inst = wgpu::InstanceDescriptor::new_without_display_handle();
+        let inst = wgpu::InstanceDescriptor::new_without_display_handle();
+        Self::on_vulkan(ui, inst, &desc).map(|(display, _)| display)
+    }
+    fn on_vulkan(
+        ui: Device,
+        mut inst: wgpu::InstanceDescriptor,
+        desc: &dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
+    ) -> Option<(Self, wgpu::Adapter)> {
         inst.backends = wgpu::Backends::VULKAN;
         let adapter = vulkan_adapter(&wgpu::Instance::new(inst), &dx(&ui)?)?;
         let mut desc = desc(&adapter);
@@ -272,7 +449,7 @@ impl Display {
         let display = Self::start(ui, device, queue)?;
         // Some drivers offer the extension but refuse a texture of DX12.
         display.slot(wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 })?;
-        Some(display)
+        Some((display, adapter))
     }
     fn open_dx12(
         ui: Device,
@@ -300,6 +477,7 @@ impl Display {
         std::thread::Builder::new().name("gcn-present".into())
             .spawn(move || presenter(worker, rx)).ok()?;
         Some(Self {
+            watch: None,
             device,
             queue,
             ui,
@@ -457,6 +635,9 @@ impl Display {
             );
             let reader = slot.reader.clone();
             let id = self.queue.submit([enc.finish()]);
+            if let Some(watch) = &self.watch {
+                let _ = watch.tx.send((id.clone(), Instant::now()));
+            }
             self.last = picture.map(|n| (n, reader.clone()));
             (reader, Some(id))
         };
@@ -514,7 +695,7 @@ impl Display {
 
 /// The pixels of a texture on the UI device, four bytes each.
 #[cfg(test)]
-pub(super) fn read(device: &Device, queue: &Queue, tex: &Texture) -> Vec<u8> {
+pub(in crate::emulation) fn read(device: &Device, queue: &Queue, tex: &Texture) -> Vec<u8> {
     let (row, rows) = (4 * tex.width(), tex.height());
     let pitch = row.next_multiple_of(256);
     let out = device.create_buffer(&wgpu::BufferDescriptor {

@@ -9,8 +9,7 @@
 //! DiscJuggler `.cdi` images and needs no BIOS; the console's own BIOS
 //! is an optional choice (`resolve_bios`, `Session::start_with`). Anything else the section
 //! lists (`.chd`, `.cue`, `.iso`) is refused before the worker starts,
-//! and a disc the core can't boot ends the session with `load_error`:
-//! with no pinned DC default, both relaunch the game through Flycast.
+//! and a disc the core can't boot ends the session with `load_error`.
 //!
 //! Drawing happens on the host GPU (AruanGEN's `dc::pvr::gpu`) unless
 //! `AES_DC_RENDERER=software` or no usable adapter; internal resolution
@@ -48,7 +47,7 @@ const NTSC_HZ: f64 = 59.94;
 const OURS: &[&str] = &["gdi", "cdi", "zip"];
 
 /// Refuse what the core can't open by its name alone — `.chd`, `.cue`,
-/// `.iso` go to Flycast without a worker ever starting.
+/// `.iso` — without a worker ever starting.
 pub fn check_file(game: &Path) -> Result<(), String> {
     let ext = game
         .extension()
@@ -951,7 +950,7 @@ fn handle_state(emu: &mut Dreamcast, game: &Path, req: StateReq, saves: &mut psx
                 (px, w, h, state.finish())
             }).err()
         }
-        StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
+        StateReq::Load(n) => Some(match super::state_load::read(psx::state_path(game, n)) {
             Err(_) => super::psx::state_empty(n),
             Ok(bytes) => match emu.load_state(psx::unpack_state(&bytes).1) {
                 Ok(()) => super::psx::state_loaded(n),
@@ -1694,8 +1693,7 @@ mod tests {
     }
 
     /// The loader opens .gdi sheets, .cdi images and cartridge ZIPs; what else the
-    /// section lists (.chd / .cue / .iso) is refused by name — the refusal
-    /// that routes an unpinned launch to Flycast.
+    /// section lists (.chd / .cue / .iso) is refused by name.
     #[test]
     fn load_refuses_what_it_cant_run() {
         let dir = std::env::temp_dir().join(format!("aes_dc_load_test_{}", std::process::id()));

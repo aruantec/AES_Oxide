@@ -191,6 +191,22 @@ fn psx_reconstruction(
     ui.label(RichText::new(msg).size(15. * k).color(color));
 }
 
+/// The 60 FPS patch of a PS2 or PS4 game.
+fn sixty_patch(ui: &mut egui::Ui, rows: PanelRows, k: f32) {
+    let live = rows.patches.and_then(|p| Some((p, p.get(super::ps2_patches::SIXTY)?)));
+    let mut sixty = live.is_some_and(|(_, on)| on);
+    ui.add_enabled_ui(live.is_some(), |ui| render_toggle(ui, "60 FPS", &mut sixty, k));
+    if let Some((patches, on)) = live && on != sixty {
+        patches.enable(super::ps2_patches::SIXTY, sixty);
+    }
+    let note = if live.is_some() {
+        "Draws 60 pictures per second instead of 30, at the normal game speed."
+    } else {
+        "60 FPS is not available for this game."
+    };
+    ui.label(RichText::new(note).size(15. * k).color(SUB));
+}
+
 fn system(ui: &mut egui::Ui, k: f32, r: &mut settings::RenderOpts, rows: PanelRows) {
     let title = if rows.psx {
         "PlayStation"
@@ -268,12 +284,11 @@ fn system(ui: &mut egui::Ui, k: f32, r: &mut settings::RenderOpts, rows: PanelRo
             return;
         }
         if rows.ps2 || rows.gcn {
-            let ps2 = upscale_choices_to_eight(&auto);
-            let gc = dc_upscale_choices(&auto);
+            let all = upscale_choices_to_eight(&auto);
             let (scale, options) = if rows.ps2 {
-                (&mut r.ps2_upscale, ps2.as_slice())
+                (&mut r.ps2_upscale, all.as_slice())
             } else {
-                (&mut r.gcn_upscale, gc.as_slice())
+                (&mut r.gcn_upscale, gcn::scale_choices(&all, rows.highest_scale))
             };
             available_choice(ui, k, "Internal Resolution", scale, options,
                 |level| level <= 1 || rows.hardware_scaling);
@@ -287,18 +302,7 @@ fn system(ui: &mut egui::Ui, k: f32, r: &mut settings::RenderOpts, rows: PanelRo
                 render_toggle(ui, "Smooth textures", &mut r.ps2_smooth_textures, k);
                 render_toggle(ui, "Anti-aliasing", &mut r.ps2_aa, k);
             });
-            let live = rows.patches.and_then(|p| Some((p, p.get(super::ps2_patches::SIXTY)?)));
-            let mut sixty = live.is_some_and(|(_, on)| on);
-            ui.add_enabled_ui(live.is_some(), |ui| render_toggle(ui, "60 FPS", &mut sixty, k));
-            if let Some((patches, on)) = live && on != sixty {
-                patches.enable(super::ps2_patches::SIXTY, sixty);
-            }
-            let note = if live.is_some() {
-                "Draws 60 pictures per second instead of 30, at the normal game speed."
-            } else {
-                "60 FPS is not available for this game."
-            };
-            ui.label(RichText::new(note).size(15. * k).color(SUB));
+            sixty_patch(ui, rows, k);
         } else if rows.gcn {
             render_toggle(ui, "Smoothing", &mut r.gcn_smooth, k);
             render_toggle(ui, "Anti-aliasing", &mut r.gcn_aa, k);
@@ -331,6 +335,27 @@ fn system(ui: &mut egui::Ui, k: f32, r: &mut settings::RenderOpts, rows: PanelRo
                 &mut r.psp_upscale,
                 &dc_upscale_choices(&auto),
             );
+        } else if rows.ps4 {
+            let sizes = rows.sizes.cloned().unwrap_or_default();
+            let list = sizes.choices();
+            let list: Vec<(u8, &str)> = list.iter().map(|(n, name)| (*n, name.as_str())).collect();
+            let shown = sizes.shown(r.ps4_upscale);
+            let mut size = shown;
+            available_choice(ui, k, "Internal Resolution", &mut size, &list, |n| n <= 1 || rows.hardware_scaling);
+            if size != shown { r.ps4_upscale = size; }
+            available_choice(ui, k, "2D Filter", &mut r.ps4_filter, ARTWORK_FILTERS, |v| v == 0 || rows.hardware_scaling);
+            sixty_patch(ui, rows, k);
+        } else if rows.xbox {
+            available_choice(ui, k, "Internal Resolution", &mut r.xbox_upscale, &upscale_choices_to_eight(&auto),
+                |level| level <= 1 || rows.hardware_scaling);
+            available_choice(ui, k, "2D Filter", &mut r.xbox_filter, ARTWORK_FILTERS, |v| v == 0 || rows.hardware_scaling);
+            if rows.sixty {
+                render_toggle(ui, "60 FPS", &mut r.xbox_sixty, k);
+            }
+            if !rows.hardware_scaling {
+                ui.label(RichText::new("Higher resolutions require discs that start from the Xbox firmware.")
+                    .size(15. * k).color(SUB));
+            }
         } else {
             legacy_system_controls(ui, r, rows, k);
         }
@@ -509,7 +534,7 @@ pub(crate) fn render_panel(
     );
     inner.set_clip_rect(ui.clip_rect().intersect(body));
     inner.spacing_mut().item_spacing = Vec2::new(16., 3.) * k;
-    let enhanced = rows.gcn || rows.ps2 || rows.psx;
+    let enhanced = rows.gcn || rows.ps2 || rows.psx || rows.xbox || rows.ps4;
     let special = enhanced || rows.sat || rows.dc || rows.n64 || rows.psp;
     egui::ScrollArea::vertical()
         .auto_shrink([false; 2])

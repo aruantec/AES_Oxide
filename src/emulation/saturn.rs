@@ -644,7 +644,7 @@ fn handle_state(emu: &mut Saturn, game: &Path, req: StateReq, saves: &mut psx::S
                 (px, w, h, state)
             }).err()
         }
-        StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
+        StateReq::Load(n) => Some(match super::state_load::read(psx::state_path(game, n)) {
             Err(_) => super::psx::state_empty(n),
             Ok(bytes) => {
                 let backup = emu.save_state();

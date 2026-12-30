@@ -8,8 +8,7 @@ const RATE: f64 = 60000. / 1001.;
 /// Cycles between looks at the stop flag and the controls, 1.6 ms of the console.
 const SLICE: u32 = 2_000_000;
 /// Largest internal resolution of the core.
-#[cfg(windows)]
-const MAX_SCALE: u32 = 6;
+pub(super) const MAX_SCALE: u32 = 6;
 /// The largest scale for a TV picture of this width that the window can still show. Some
 /// titles draw 1080p, which is more than most devices take at the highest scale.
 #[cfg(windows)]
@@ -27,10 +26,6 @@ fn wiiu_pictures_never_exceed_the_window() {
     assert_eq!(max_scale(16000, 8192), 1);
 }
 
-/// Pictures after the start that do not count for Auto. A title loads then and builds its
-/// pipelines, which takes the same time at every scale.
-#[cfg(windows)]
-const START: u64 = 600;
 /// A title that shows nothing for a minute of its own time hangs.
 const PATIENCE: u64 = 60 * 1_243_125_000;
 
@@ -221,7 +216,7 @@ impl States {
     }
     fn read(&mut self, n: u8, path: PathBuf) {
         self.last = None;
-        self.reading = Some((n, std::thread::spawn(move || std::fs::read(path))));
+        self.reading = Some((n, std::thread::spawn(move || crate::emulation::state_load::read(path))));
     }
     /// A state that has been read since `read`.
     fn arrived(&mut self) -> Option<(u8, Result<(), String>)> {
@@ -277,12 +272,11 @@ fn play(
             (d, scan, composer)
         });
     #[cfg(windows)]
-    let mut scale = auto_scale(2);
+    let mut scale = GpuScale::new(2);
+    // What the core and the display have reported so far.
     #[cfg(windows)]
-    let mut shown = 0;
+    let mut seen = (0, 0);
     let mut pacer = psx::Pacer::new();
-    #[cfg(windows)]
-    let mut start = Instant::now();
     let mut frame_start = app.cycles();
     let mut redraw = false;
     // A new object may appear a few pictures late. Waiting for its pipeline is a stutter.
@@ -357,9 +351,7 @@ fn play(
             }
             pacer.restart();
             #[cfg(windows)]
-            {
-                start = Instant::now();
-            }
+            scale.restart();
         }
         if s.dump.swap(false, Relaxed) {
             *s.notice.lock().unwrap() = Some(format!(
@@ -378,14 +370,22 @@ fn play(
         let paused = s.paused.load(Relaxed);
         // A running title shows the new layout with its next picture.
         redraw |= rearranged && paused && s.loaded.load(Relaxed) && !app.frame().0.is_empty();
+        // The core renders at this scale from its next draw on, so a paused title shows it
+        // when it goes on.
+        #[cfg(windows)]
+        if let Some((out, ..)) = &display {
+            let width = app.picture_size().map_or(1280, |size| size[0].max(size[1] * 16 / 9));
+            let (k, text) = scale.pick(s.options.lock().unwrap().0, max_scale(width, out.limit()));
+            app.set_scale(k);
+            s.active.store(k, Relaxed);
+            gpu_scale::tell(&s.notice, text.map(|t| if paused { t + " when the game goes on" } else { t }));
+        }
         if paused && !redraw {
             audio.lock().unwrap().clear();
             std::thread::sleep(Duration::from_millis(8));
             pacer.restart();
             #[cfg(windows)]
-            {
-                start = Instant::now();
-            }
+            scale.restart();
             continue;
         }
         if !redraw {
@@ -432,11 +432,6 @@ fn play(
         let present = Instant::now();
         #[cfg(windows)]
         if let Some((out, scan, composer)) = &mut display {
-            // The core renders at this scale from its next draw on.
-            let width = app.picture_size().map_or(1280, |size| size[0].max(size[1] * 16 / 9));
-            scale.set_max(max_scale(width, out.limit()));
-            let k = scale.pick(u32::from(s.options.lock().unwrap().0), true);
-            app.set_scale(k);
             let mut accepted = false;
             // Without a draw of the graphics chip the title wrote the picture itself.
             let picture = app.texture().is_some().then(|| app.frame_count());
@@ -486,7 +481,6 @@ fn play(
                 }
             }
             if accepted {
-                s.active.store(k, Relaxed);
                 s.hardware.store(true, Relaxed)
             } else {
                 let _ = out.drain();
@@ -524,21 +518,12 @@ fn play(
         }
         if !turbo && !paused {
             #[cfg(windows)]
-            if shown > START {
-                scale.frame_paced(
-                    start.elapsed(),
-                    Duration::from_secs_f64(1. / RATE),
-                    !pace.show,
-                    pace.lag,
-                );
-            } else {
-                shown += 1;
+            if let Some((out, ..)) = &mut display {
+                let read = aruangcx::wiiu::graphics_times().iter().find(|t| t.0 == "read").map_or(0., |t| t.1);
+                let busy = gpu_scale::newer((read * 1e9) as u64, &mut seen.0) + gpu_scale::newer(out.gpu_ns(), &mut seen.1);
+                scale.field(busy, Duration::from_secs_f64(1. / RATE), !pace.show || pace.lag.as_secs_f64() > 1. / RATE);
             }
             std::thread::sleep(pace.wait.saturating_sub(present.elapsed()));
-        }
-        #[cfg(windows)]
-        {
-            start = Instant::now();
         }
     }
     #[cfg(windows)]
@@ -548,8 +533,9 @@ fn play(
     Ok(())
 }
 
+/// A device like the one of the window.
 #[cfg(all(test, windows))]
-fn ui_device() -> (wgpu::Device, wgpu::Queue) {
+pub(in crate::emulation) fn ui_device() -> (wgpu::Device, wgpu::Queue) {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::DX12;
     let instance = wgpu::Instance::new(desc);
@@ -784,7 +770,7 @@ fn wiiu_title_reaches_the_ui_device_at_full_speed() {
     };
     // Loading does not lower the scale of Auto.
     wait(9., 0);
-    assert_eq!(session.active_upscale(), 2);
+    assert!(session.active_upscale() >= 2);
     // The first scenes.
     wait(16., 1);
     let (native, small) = wait(8., 1);
@@ -806,4 +792,73 @@ fn wiiu_title_reaches_the_ui_device_at_full_speed() {
     }
     assert_eq!(session.load_error(), None);
     println!("message: {:?}", session.take_state_msg());
+}
+
+/// Changes the scale while a real title plays, as a list of times. Set AES_WIIU_GAME and
+/// AES_GCN_TEST_ROOT, and AES_WIIU_STATE to a slot next to the game to begin there.
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires AES_WIIU_GAME and DX12"]
+fn wiiu_scale_follows_every_choice() {
+    let _guard = crate::emulation::wgc::GPU_TEST_LOCK.lock().unwrap();
+    let path = PathBuf::from(std::env::var_os("AES_WIIU_GAME").unwrap());
+    let root = PathBuf::from(std::env::var_os("AES_GCN_TEST_ROOT").unwrap());
+    let (device, queue) = ui_device();
+    let session = Session::start_wiiu(&path, Some(device.clone()), Vec::new(), "").unwrap();
+    let start = Instant::now();
+    let choose = |scale: u8| {
+        println!("{:6.2} s: choice {scale}", start.elapsed().as_secs_f64());
+        session.configure(&RenderOpts { gcn_upscale: scale, ..Default::default() });
+        Instant::now()
+    };
+    // Runs until the picture has this scale, or for some time.
+    let run = |seconds: f64, wanted: Option<u32>| {
+        let begin = Instant::now();
+        let (mut last, mut pictures, mut native) = ((0, 0), 0, 0);
+        while begin.elapsed().as_secs_f64() < seconds {
+            assert!(!session.finished(), "{:?}", session.load_error());
+            if let Some(tex) = session.take_texture() {
+                pictures += 1;
+                let now = (session.active_upscale(), tex.width());
+                if now != last {
+                    println!("{:6.2} s: {}x, {} pixels wide", start.elapsed().as_secs_f64(), now.0, now.1);
+                    last = now;
+                }
+                native = now.1 / now.0;
+                if wanted.is_some_and(|k| now.0 == k && now.1 == native * k && now.1 >= 1280 * k) {
+                    return begin.elapsed().as_secs_f64();
+                }
+            }
+            if let Some(text) = session.take_state_msg() {
+                println!("{:6.2} s: {text}", start.elapsed().as_secs_f64());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        println!("{:.1} fps, {native} pixels wide at 1x", pictures as f64 / begin.elapsed().as_secs_f64());
+        assert!(wanted.is_none(), "the picture never had {wanted:?}");
+        seconds
+    };
+    choose(0);
+    run(4., None);
+    if let Some(slot) = std::env::var("AES_WIIU_STATE").ok().map(|v| v.parse().unwrap()) {
+        session.request_state(psx::StateReq::Load(slot));
+    }
+    run(40., None);
+    for scale in [1, 4, 2, 6, 3] {
+        choose(scale);
+        let time = run(3., Some(scale.into()));
+        println!("{scale}x after {time:.2} s");
+        run(1.5, None);
+        if let Some(tex) = (0..500).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            session.take_texture()
+        }) {
+            let pixels = display::read(&device, &queue, &tex);
+            image::save_buffer(root.join(format!("scale{scale}.png")), &pixels, tex.width(), tex.height(),
+                image::ColorType::Rgba8).unwrap();
+        }
+    }
+    choose(8);
+    run(3., Some(MAX_SCALE));
+    session.stop();
 }

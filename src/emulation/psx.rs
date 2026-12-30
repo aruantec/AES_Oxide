@@ -21,7 +21,7 @@ use aruanpsx::gpu::HwOp;
 use aruanpsx::{Emulator, PadInput};
 
 use crate::emulation::psx_gpu::{self, HwFrame};
-use crate::emulation::{emu_dl, wgc, xenia};
+use crate::emulation::{wgc, xenia};
 use crate::settings;
 
 /// The embedded handler's data dir â€” `<data>/Emulators/PSX/AruanPSX`,
@@ -95,8 +95,11 @@ pub(super) fn valid_bios(path: &Path) -> bool {
     read_psx_bios(path).is_some()
 }
 
+/// The core's own folder and the one an earlier AES version filled for
+/// the external emulator it offered then (dumps may still lie there).
 fn bios_folders() -> impl Iterator<Item = PathBuf> {
-    [bios_dir(), emu_dl::duckstation_dir().map(|d| d.join("bios"))].into_iter().flatten()
+    let before = settings::data_root().map(|d| d.join("Emulators").join("PSX").join("DuckStation").join("bios"));
+    [bios_dir(), before].into_iter().flatten()
 }
 
 fn list_bios(dir: &Path) -> impl Iterator<Item = (PathBuf, Vec<u8>)> + use<> {
@@ -354,7 +357,7 @@ impl Session {
 
     pub(super) fn start_with_progress(bios: &Bios, game: &Path, progress: &super::disc_stream::Progress) -> Result<Self, String> {
         // AruanPSX loads .cue/.bin, CloneCD .img/.ccd and PS1
-        // EBOOT.PBP packages â€” chd/ecm are DuckStation territory; say so
+        // EBOOT.PBP packages; say so for anything else
         // instead of dying on a cue parse of an unrelated binary.
         let ext = game
             .extension()
@@ -1007,7 +1010,7 @@ fn run(
                     let state = emu.save_state();
                     saves.save(&game, n, move || (px, w, h, state)).err()
                 }
-                StateReq::Load(n) => Some(match std::fs::read(state_path(&game, n)) {
+                StateReq::Load(n) => Some(match super::state_load::read(state_path(&game, n)) {
                     Err(_) => state_empty(n),
                     Ok(bytes) => match restore_session(&mut emu, custom_disc.as_deref(), unpack_state(&bytes).1, &launch_bios) {
                         Err(e) => format!("Load state failed: {e}"),
@@ -1648,8 +1651,10 @@ fn open_audio(queue: AudioQueue, src_rate: f64, prefill: usize, mut grains: Opti
     // (timing / underrun measurements without sound).
     let gain = if std::env::var_os("AES_MUTE_AUDIO").is_some() { 0.0 } else { 1.0 };
     let mut pos = 0.0f64;
-    let mut cur = (0i16, 0i16);
-    let mut next = (0i16, 0i16);
+    let mut between = super::clean_sound::Between::new();
+    // The queue grows by a whole picture's sound at a time. Its mean decides
+    // about the speed, or the pitch would follow every step.
+    let mut fill = target;
     let mut priming = prefill != 0 && grains.is_none();
     let mut ramp = 0usize;
     let mut pull = move |q: &mut VecDeque<(i16, i16)>, step: f64| -> (f32, f32) {
@@ -1659,22 +1664,21 @@ fn open_audio(queue: AudioQueue, src_rate: f64, prefill: usize, mut grains: Opti
             }
             priming = false;
             pos = 0.;
-            cur = (0, 0);
-            next = (0, 0);
+            between = super::clean_sound::Between::new();
             ramp = 0;
         }
         pos += step;
         while pos >= 1.0 {
             pos -= 1.0;
-            cur = next;
             if let Some(g) = &mut grains {
-                next = g.next(q);
+                between.push(g.next(q));
                 continue;
             }
             match q.pop_front() {
-                Some(s) => next = s,
+                Some(s) => between.push(s),
                 None => {
                     AUDIO_UNDERRUNS.fetch_add(1, Ordering::Relaxed);
+                    between.hold();
                     if prefill != 0 {
                         priming = true;
                         return (0., 0.);
@@ -1682,15 +1686,14 @@ fn open_audio(queue: AudioQueue, src_rate: f64, prefill: usize, mut grains: Opti
                 }
             }
         }
-        let t = pos as f32;
-        let l = cur.0 as f32 + (next.0 as f32 - cur.0 as f32) * t;
-        let r = cur.1 as f32 + (next.1 as f32 - cur.1 as f32) * t;
+        let (l, r) = between.read(pos as f32);
         // Taper only the last ~2 ms of a starving queue and the restart.
         let gain = if prefill == 0 || grains.is_some() { gain } else {
             ramp = (ramp + 1).min(96);
             gain * ramp.min(q.len()) as f32 / 96.
         };
-        (gain * l / 32768.0, gain * r / 32768.0)
+        // Between two samples at the limit the wave goes past it.
+        ((gain * l / 32768.0).clamp(-1., 1.), (gain * r / 32768.0).clamp(-1., 1.))
     };
     let err = |e| xenia::session_log(&format!("psx audio error: {e}"));
     let mut tap = aes_companion::SoundTap::default();
@@ -1700,7 +1703,8 @@ fn open_audio(queue: AudioQueue, src_rate: f64, prefill: usize, mut grains: Opti
                 config.clone(),
                 move |out: &mut [f32], _| {
                     let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
-                    let step = base * rate_trim(q.len(), target);
+                    fill += (q.len() as f64 - fill) * 0.02;
+                    let step = base * rate_trim(fill as usize, target);
                     for frame in out.chunks_mut(channels) {
                         let (l, r) = pull(&mut q, step);
                         frame[0] = l;
@@ -1723,7 +1727,8 @@ fn open_audio(queue: AudioQueue, src_rate: f64, prefill: usize, mut grains: Opti
                 config,
                 move |out: &mut [i16], _| {
                     let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
-                    let step = base * rate_trim(q.len(), target);
+                    fill += (q.len() as f64 - fill) * 0.02;
+                    let step = base * rate_trim(fill as usize, target);
                     for frame in out.chunks_mut(channels) {
                         let (l, r) = pull(&mut q, step);
                         frame[0] = (l * 32767.0) as i16;
@@ -2255,8 +2260,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Parasite Eve ships as CloneCD â€” .img (or its .ccd) must reach
-    /// the core instead of the "use DuckStation" notice.
     /// After dropped frames (24bpp FMV, state load) the re-seed must
     /// redraw the scaled target too, not just the VRAM texture.
     #[test]

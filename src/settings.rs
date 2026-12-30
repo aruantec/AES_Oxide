@@ -530,6 +530,8 @@ pub struct Emulation {
     /// `EmulationSectionConfiguration.DefaultHandlerId`) — which
     /// configured handler launches games for that console.
     pub default_handlers: std::collections::BTreeMap<String, String>,
+    pub xbox_files: [String; 4],
+    pub xbox_system_boot: Option<bool>,
     /// Shared 3DS layout index, with bit 7 set for swapped screens.
     pub three_ds_layout: u8,
     pub three_ds_overlay: ThreeDsOverlay,
@@ -841,6 +843,18 @@ pub struct RenderOpts {
     /// fixed (the Rendering panel and the DC "Internal Resolution"
     /// context menu).
     pub dc_upscale: u8,
+    /// Xbox internal resolution (embedded AruanBox): 0 = Auto, 1..=8 fixed.
+    pub xbox_upscale: u8,
+    /// Xbox filter for sprites, menus and lettering: 0 Off, 1 Clean,
+    /// 2 JINC2, 3 Contours (the default), 4 Curves.
+    pub xbox_filter: u8,
+    /// Xbox: 60 fps in games made for 30, where the game keeps its speed.
+    pub xbox_sixty: bool,
+    /// PS4 internal resolution (embedded AruanPS4): 0 = Auto, 1 the size of the game,
+    /// then by name: 2 = 4K, 3 = 6K, 4 = 8K, 5 = 1080p, 6 = 1440p, 7 = 1800p.
+    pub ps4_upscale: u8,
+    /// PS4 filter for sprites, menus and lettering, like `xbox_filter`.
+    pub ps4_filter: u8,
     /// Edge-aware presentation filter for embedded Dreamcast games.
     pub dc_smooth: bool,
     /// Edge-aware presentation filter in the Arcade section.
@@ -924,6 +938,11 @@ impl Default for RenderOpts {
             n64_upscale: 0,
             n3ds_upscale: 0,
             dc_upscale: 0,
+            xbox_upscale: 0,
+            xbox_filter: 3,
+            xbox_sixty: false,
+            ps4_upscale: 0,
+            ps4_filter: 3,
             dc_smooth: false,
             arcade_smooth: false,
             model2_filter: 2,
@@ -981,6 +1000,8 @@ impl Default for Emulation {
             arcade_system: String::new(),
             section_order: Default::default(),
             default_handlers: Default::default(),
+            xbox_files: Default::default(),
+            xbox_system_boot: None,
             three_ds_layout: 0,
             three_ds_overlay: ThreeDsOverlay::default(),
             sega32x_real_bios: false,
@@ -1176,9 +1197,22 @@ pub fn load() -> Settings {
     };
     unset_shadertoy_to_default(&mut settings.effects);
     // Drop retired handler overrides so old libraries use their built-in defaults.
-    settings.emulation.emulators.remove("retroarch");
-    settings.emulation.default_handlers.retain(|_, h| !h.eq_ignore_ascii_case("retroarch"));
+    retire_handlers(&mut settings.emulation);
+    if let Some(handler) = settings.emulation.default_handlers.get_mut("DOS")
+        && handler.eq_ignore_ascii_case("aruanbox")
+    {
+        *handler = "aruandos".into();
+    }
     settings
+}
+
+/// Handlers AES no longer offers: its own cores run these systems.
+const RETIRED: [&str; 8] = ["retroarch", "pcsx2", "cemu", "dolphin", "flycast", "xemu", "shadps4", "duckstation"];
+
+fn retire_handlers(cfg: &mut Emulation) {
+    let old = |h: &str| RETIRED.iter().any(|r| h.eq_ignore_ascii_case(r));
+    cfg.emulators.retain(|h, _| !old(h));
+    cfg.default_handlers.retain(|_, h| !old(h));
 }
 
 fn section<T: serde::de::DeserializeOwned>(v: &serde_json::Value, name: &str, out: &mut T) {
@@ -1213,6 +1247,21 @@ pub fn save(settings: &Settings) {
 
 #[cfg(test)]
 mod tests {
+    /// Settings of an older AES that name an emulator our own cores have
+    /// replaced lose that choice; the emulators still offered keep theirs.
+    #[test]
+    fn retired_handlers_leave_the_settings() {
+        let mut cfg = super::Emulation::default();
+        for (key, handler) in [("PS2", "pcsx2"), ("WIIU", "Cemu"), ("GCN", "dolphin"), ("DC", "flycast"), ("XBOX", "xemu"),
+                               ("PS4", "shadps4"), ("PSX", "duckstation"), ("PS3", "rpcs3"), ("N64", "aruannex")] {
+            cfg.default_handlers.insert(key.into(), handler.into());
+            cfg.emulators.insert(handler.into(), "some.exe".into());
+        }
+        super::retire_handlers(&mut cfg);
+        assert_eq!(cfg.default_handlers.keys().collect::<Vec<_>>(), ["N64", "PS3"]);
+        assert_eq!(cfg.emulators.keys().collect::<Vec<_>>(), ["aruannex", "rpcs3"]);
+    }
+
     #[test]
     fn neon_ronin_is_the_default_shadertoy() {
         let fresh = Settings::default();

@@ -241,7 +241,7 @@ fn run(game_path: &Path, s: &Shared, display: Option<(wgpu::Device, wgpu::Queue)
                     Some(psx::state_empty(n))
                 }
                 psx::StateReq::Load(n) => Some(
-                    match std::fs::read(psx::state_path(game_path, n))
+                    match super::state_load::read(psx::state_path(game_path, n))
                         .map_err(|e| e.to_string())
                         .and_then(|bytes| core.restore(psx::unpack_state(&bytes).1).map_err(|e| e.to_string()))
                     {

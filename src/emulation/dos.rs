@@ -1,9 +1,9 @@
-//! Embedded AruanBox. Guest input, presentation, quick slots and diagnostics.
+//! Embedded AruanDOS. Guest input, presentation, quick slots and diagnostics.
 use super::{
     psx::{self, StateReq},
     wgc, xenia,
 };
-use aruanbox::Machine;
+use aruandos::Machine;
 use aruanpsx::buttons as b;
 use eframe::egui;
 use std::{
@@ -30,7 +30,7 @@ fn dos_character(byte: u8, shift: bool, ctrl: bool) -> u8 {
 fn startup_error(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     if lower.contains("dpmi") || lower.contains("dos4g") || lower.contains("protected mode") {
-        return "DOS extender or protected mode required. AruanBox supports real mode only.".into();
+        return "DOS extender or protected mode required. AruanDOS supports real mode only.".into();
     }
     let last = text.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
     format!("Program exited during startup · {}", last.chars().take(100).collect::<String>())
@@ -60,7 +60,7 @@ pub struct Session {
 }
 impl Session {
     pub fn start(game: &Path) -> Result<Self, String> {
-        let machine = Machine::load(game).map_err(|e| format!("AruanBox: {e}"))?;
+        let machine = Machine::load(game).map_err(|e| format!("AruanDOS: {e}"))?;
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
         let g = game.to_owned();
@@ -284,7 +284,7 @@ fn run(mut m: Machine, game: PathBuf, s: Arc<Shared>) {
     let (mut px, mut scratch, mut samples) = (vec![], vec![], vec![]);
     let notify = |msg: String| *s.msg.lock().unwrap() = Some(msg);
     if stream.is_none() {
-        notify("AruanBox: no audio output device available".into());
+        notify("AruanDOS: no audio output device available".into());
     }
     let mut refresh = true;
     while !s.stop.load(Relaxed) {
@@ -302,7 +302,7 @@ fn run(mut m: Machine, game: PathBuf, s: Arc<Shared>) {
                 StateReq::Load(n) if psx::quick_missing(&game, n) => {
                     notify(psx::state_empty(n))
                 }
-                StateReq::Load(n) => match std::fs::read(psx::state_path(&game, n))
+                StateReq::Load(n) => match super::state_load::read(psx::state_path(&game, n))
                     .map_err(|e| e.to_string())
                     .and_then(|v| m.load_state(psx::unpack_state(&v).1))
                 {
@@ -345,7 +345,7 @@ fn run(mut m: Machine, game: PathBuf, s: Arc<Shared>) {
             }
             m.run_frame(&mut samples);
             if let Some(e) = &m.fault {
-                notify(format!("AruanBox: {e} · F9 to dump"));
+                notify(format!("AruanDOS: {e} · F9 to dump"));
                 refresh = true
             }
             if m.exited {
@@ -354,7 +354,7 @@ fn run(mut m: Machine, game: PathBuf, s: Arc<Shared>) {
                     let reason = startup_error(&message);
                     m.fault = Some(reason.clone());
                     refresh = true;
-                    notify(format!("AruanBox: {reason} · F9 to dump"));
+                    notify(format!("AruanDOS: {reason} · F9 to dump"));
                 } else {
                     break;
                 }
@@ -403,9 +403,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Needs ARUANBOX_FM and a working output device"]
+    #[ignore = "Needs ARUANDOS_FM and a working output device"]
     fn dos_fm_reaches_output_callback() {
-        let path = PathBuf::from(std::env::var_os("ARUANBOX_FM").unwrap());
+        let path = PathBuf::from(std::env::var_os("ARUANDOS_FM").unwrap());
         let mut machine = Machine::load(&path).unwrap();
         let audio: psx::AudioQueue = Default::default();
         let mut samples = vec![];
@@ -437,16 +437,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "ARUANBOX_GAME points to a local Arcade Volleyball ZIP"]
+    #[ignore = "ARUANDOS_GAME points to a local Arcade Volleyball ZIP"]
     fn dos_session_launch_and_state() {
         use crate::emulation::{DOS_SECTION, EmuView, Session as Host};
-        let source = PathBuf::from(std::env::var_os("ARUANBOX_GAME").unwrap());
+        let source = PathBuf::from(std::env::var_os("ARUANDOS_GAME").unwrap());
         let game = std::env::temp_dir().join(format!("volleyball-{}.zip", std::process::id()));
         std::fs::copy(source, &game).unwrap();
         let mut view = EmuView::new();
         view.loaded_key = Some(DOS_SECTION.into());
         view.launch(&Default::default(), &game);
-        assert!(view.embedded_fallback.is_none());
         let host = view
             .launch_rx
             .take()

@@ -347,7 +347,7 @@ fn handle_state(emu: &mut Nes, game: &Path, req: StateReq, saves: &mut psx::Stat
             let state = emu.save_state();
             saves.save(game, n, move || (px, nes::SCREEN_WIDTH, VIS_H, state)).err()
         }
-        StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
+        StateReq::Load(n) => Some(match super::state_load::read(psx::state_path(game, n)) {
             Err(_) => super::psx::state_empty(n),
             Ok(bytes) => match emu.load_state(psx::unpack_state(&bytes).1) {
                 Ok(()) => super::psx::state_loaded(n),

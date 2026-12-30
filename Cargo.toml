@@ -74,7 +74,8 @@ aruancpsx = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
 aruannex-snap = { git = "https://github.com/aruantec/AES_NEX", branch = "main" }
 aruannex = { git = "https://github.com/aruantec/AES_NEX", branch = "main" }
 aruanbx = { git = "https://github.com/aruantec/AES_BX", branch = "main" }
-aruanbox = { git = "https://github.com/aruantec/AES_DOS", branch = "main" }
+aruandos = { path = "../AruanDOS" }
+aruanbox = { path = "../AruanBox", features = ["host-gpu"] }
 aruanps2 = { git = "https://github.com/aruantec/AES_PS2", branch = "main" }
 # Actions pins both PS4 crates to aruantec/AES_PS4 in the runner checkout.
 aruanps4 = { path = "../AruanPS4" }
@@ -131,6 +132,7 @@ wgpu = { version = "30.0.1", features = ["static-dxc"] }
 # Vulkan device of a console core.
 ash = { version = "0.38", default-features = false, features = ["std"] }
 windows = { version = "0.62", features = [
+    "Wdk_Graphics_Direct3D",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",

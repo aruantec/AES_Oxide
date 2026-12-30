@@ -946,6 +946,7 @@ fn preview_panel(rs: &egui_wgpu::RenderState, cs: &CaptureShader, out: &std::pat
             gcn: !ps2,
             hardware_scaling: true,
             active_scale: 2,
+            highest_scale: 8,
             frame: Some((1024, 896)),
             output: Some(egui::vec2(2048., 1792.)),
             ..Default::default()

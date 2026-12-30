@@ -13,10 +13,6 @@ use std::sync::{Arc, Mutex};
 
 const XENIA_RELEASES_API: &str =
     "https://api.github.com/repos/xenia-canary/xenia-canary/releases?per_page=20";
-const FLYCAST_RELEASES_API: &str =
-    "https://api.github.com/repos/flyinghead/flycast/releases?per_page=20";
-const XEMU_RELEASES_API: &str =
-    "https://api.github.com/repos/xemu-project/xemu/releases?per_page=20";
 // RPCS3 doesn't publish on its main repo — the CI ships every build
 // to rpcs3-binaries-win instead (Lacrima's BinaryReleasesApiEndpoint).
 // Linux builds land in the parallel rpcs3-binaries-linux repo as
@@ -25,19 +21,6 @@ const RPCS3_RELEASES_API: &str =
     "https://api.github.com/repos/RPCS3/rpcs3-binaries-win/releases?per_page=20";
 const RPCS3_RELEASES_API_LINUX: &str =
     "https://api.github.com/repos/RPCS3/rpcs3-binaries-linux/releases?per_page=20";
-const SHADPS4_RELEASES_API: &str =
-    "https://api.github.com/repos/shadps4-emu/shadPS4/releases?per_page=20";
-const DUCKSTATION_RELEASES_API: &str =
-    "https://api.github.com/repos/stenzek/duckstation/releases?per_page=100";
-const PCSX2_RELEASES_API: &str = "https://api.github.com/repos/PCSX2/pcsx2/releases?per_page=100";
-// Dolphin publishes no GitHub releases and its own updater endpoints
-// are behind a bot challenge — Lacrima's EmuCR fallback is the same
-// chain: blog feed → post page → direct dl.dolphin-emu.org asset.
-const EMUCR_DOLPHIN_FEED: &str =
-    "https://www.emucr.com/feeds/posts/default/-/Dolphin?alt=json&max-results=30";
-// CemuEmulatorUpdateService's ReleasesApiEndpoint.
-const CEMU_RELEASES_API: &str =
-    "https://api.github.com/repos/cemu-project/Cemu/releases?per_page=100";
 // EdenEmulatorUpdateService's default repo — Eden publishes on its
 // own Forgejo instance, not GitHub; the releases API returns the
 // same tag_name/prerelease/assets(browser_download_url) shape the
@@ -50,14 +33,7 @@ const USER_AGENT: &str = "AES_Oxide-XeniaUpdater/1.0";
 /// Same agent string, exposed for the RPCS3 patch downloader.
 pub(crate) const USER_AGENT_PUBLIC: &str = USER_AGENT;
 const XENIA_VERSION_MARKER: &str = "xenia_version.txt";
-const FLYCAST_VERSION_MARKER: &str = "flycast_version.txt";
-const XEMU_VERSION_MARKER: &str = "xemu_version.txt";
 const RPCS3_VERSION_MARKER: &str = "rpcs3_version.txt";
-const SHADPS4_VERSION_MARKER: &str = "shadps4_version.txt";
-const DUCKSTATION_VERSION_MARKER: &str = "duckstation_version.txt";
-const PCSX2_VERSION_MARKER: &str = "pcsx2_version.txt";
-const DOLPHIN_VERSION_MARKER: &str = "dolphin_version.txt";
-const CEMU_VERSION_MARKER: &str = "cemu_version.txt";
 const EDEN_VERSION_MARKER: &str = "eden_version.txt";
 
 /// Shared download state the settings card polls each frame.
@@ -79,44 +55,10 @@ pub fn xenia_dir() -> Option<PathBuf> {
     crate::settings::data_root().map(|d| d.join("Emulators").join("X360").join("Xenia"))
 }
 
-/// `<data>/Emulators/DC/Flycast` — same layout for the Dreamcast
-/// handler.
-pub fn flycast_dir() -> Option<PathBuf> {
-    crate::settings::data_root().map(|d| d.join("Emulators").join("DC").join("Flycast"))
-}
-
-/// `<data>/Emulators/XBOX/Xemu` — Lacrima's
-/// `EmulatorsDirectory/<SectionKey>/Xemu`.
-pub fn xemu_dir() -> Option<PathBuf> {
-    crate::settings::data_root().map(|d| d.join("Emulators").join("XBOX").join("Xemu"))
-}
-
 /// `<data>/Emulators/PS3/RPCS3` — Lacrima's
 /// `EmulatorsDirectory/PS3/RPCS3`.
 pub fn rpcs3_dir() -> Option<PathBuf> {
     crate::settings::data_root().map(|d| d.join("Emulators").join("PS3").join("RPCS3"))
-}
-
-/// `<data>/Emulators/PS4/shadPS4` — same layout for the PS4 handler.
-pub fn shadps4_dir() -> Option<PathBuf> {
-    crate::settings::data_root().map(|d| d.join("Emulators").join("PS4").join("shadPS4"))
-}
-
-/// `<data>/Emulators/PSX/DuckStation` — Lacrima's
-/// `EmulatorsDirectory/PSX/DuckStation`.
-pub fn duckstation_dir() -> Option<PathBuf> {
-    crate::settings::data_root().map(|d| d.join("Emulators").join("PSX").join("DuckStation"))
-}
-
-/// `<data>/Emulators/PS2/PCSX2`.
-pub fn pcsx2_dir() -> Option<PathBuf> {
-    crate::settings::data_root().map(|d| d.join("Emulators").join("PS2").join("PCSX2"))
-}
-
-/// `<data>/Emulators/GCN/Dolphin` — one managed install serves both
-/// the GameCube and Wii sections (DolphinHandler covers both).
-pub fn dolphin_dir() -> Option<PathBuf> {
-    crate::settings::data_root().map(|d| d.join("Emulators").join("GCN").join("Dolphin"))
 }
 
 /// Find the installed launcher (`ResolveLauncherPath`): the Windows
@@ -126,56 +68,15 @@ pub fn xenia_exe() -> Option<PathBuf> {
     resolve_exe(&xenia_dir()?, &XENIA_SPEC).ok()
 }
 
-/// Find the installed `flycast.exe` under the managed dir.
-pub fn flycast_exe() -> Option<PathBuf> {
-    resolve_exe(&flycast_dir()?, &FLYCAST_SPEC).ok()
-}
-
-/// Find the installed `xemu.exe` under the managed dir.
-pub fn xemu_exe() -> Option<PathBuf> {
-    resolve_exe(&xemu_dir()?, &XEMU_SPEC).ok()
-}
-
 /// Find the installed `rpcs3.exe` under the managed dir.
 pub fn rpcs3_exe() -> Option<PathBuf> {
     resolve_exe(&rpcs3_dir()?, &RPCS3_SPEC).ok()
-}
-
-/// Find the installed `shadPS4.exe` under the managed dir.
-pub fn shadps4_exe() -> Option<PathBuf> {
-    resolve_exe(&shadps4_dir()?, &SHADPS4_SPEC).ok()
-}
-
-/// Find the installed DuckStation exe under the managed dir.
-pub fn duckstation_exe() -> Option<PathBuf> {
-    resolve_exe(&duckstation_dir()?, &DUCKSTATION_SPEC).ok()
-}
-
-/// Find the installed PCSX2 exe under the managed dir.
-pub fn pcsx2_exe() -> Option<PathBuf> {
-    resolve_exe(&pcsx2_dir()?, &PCSX2_SPEC).ok()
-}
-
-/// Find the installed `Dolphin.exe` under the managed dir.
-pub fn dolphin_exe() -> Option<PathBuf> {
-    resolve_exe(&dolphin_dir()?, &DOLPHIN_SPEC).ok()
-}
-
-/// `<data>/Emulators/WIIU/Cemu` — CemuEmulatorUpdateService's
-/// EnsureDirectories.
-pub fn cemu_dir() -> Option<PathBuf> {
-    crate::settings::data_root().map(|d| d.join("Emulators").join("WIIU").join("Cemu"))
 }
 
 /// `<data>/Emulators/SWITCH/Eden` — EdenEmulatorUpdateService's
 /// EnsureDirectories.
 pub fn eden_dir() -> Option<PathBuf> {
     crate::settings::data_root().map(|d| d.join("Emulators").join("SWITCH").join("Eden"))
-}
-
-/// Find the installed `Cemu.exe` under the managed dir.
-pub fn cemu_exe() -> Option<PathBuf> {
-    resolve_exe(&cemu_dir()?, &CEMU_SPEC).ok()
 }
 
 /// Launch resolution — EdenEmulatorUpdateService's
@@ -280,7 +181,7 @@ pub fn download_patches(root: PathBuf) -> Shared {
 /// False when an asset name carries a CPU-arch marker the host can't
 /// run — release listings mix arm64/aarch64/armhf/riscv builds into the
 /// same list as x86_64 ones and a bare `contains("linux")` picks
-/// whichever sorts first (the armhf DuckStation AppImage got selected
+/// whichever sorts first (an armhf AppImage got selected
 /// on x86_64 exactly this way). Marker-less names pass — several
 /// emulators ship a single unmarked Linux build.
 pub(crate) fn arch_ok(n: &str) -> bool {
@@ -323,9 +224,6 @@ struct EmuSpec {
     exe_contains: &'static str,
     /// Pull the game-patches pack too (Xenia only).
     patches: bool,
-    /// Accept `prerelease` releases — PCSX2 marks every rolling
-    /// build prerelease, so a strict filter finds nothing.
-    allow_prerelease: bool,
 }
 
 const XENIA_SPEC: EmuSpec = EmuSpec {
@@ -346,62 +244,10 @@ const XENIA_SPEC: EmuSpec = EmuSpec {
     exe_names: &["xenia_canary.exe", "xenia.exe", "xenia_canary", "xenia"],
     exe_contains: "xenia",
     patches: true,
-    allow_prerelease: false,
-};
-
-const FLYCAST_SPEC: EmuSpec = EmuSpec {
-    name: "Flycast",
-    releases_api: FLYCAST_RELEASES_API,
-    version_marker: FLYCAST_VERSION_MARKER,
-    dir: flycast_dir,
-    asset_ok: |n| {
-        let n = n.to_lowercase();
-        if cfg!(windows) {
-            (n.contains("win64") || n.contains("windows")) && arch_ok(&n)
-        } else {
-            (n.contains("linux") || n.contains("appimage")) && arch_ok(&n)
-        }
-    },
-    exe_names: &["flycast.exe", "flycast"],
-    exe_contains: "flycast",
-    patches: false,
-    allow_prerelease: false,
-};
-
-const XEMU_SPEC: EmuSpec = EmuSpec {
-    name: "xemu",
-    releases_api: XEMU_RELEASES_API,
-    version_marker: XEMU_VERSION_MARKER,
-    dir: xemu_dir,
-    // Lacrima's SelectAssetForPlatform: xemu-win-x86_64-release.zip
-    // first, then any win+x86_64 zip that isn't debug symbols.
-    // On Linux current releases ship xemu-<ver>-<arch>.AppImage (no
-    // "linux"/"ubuntu" marker); older releases had ubuntu-* tarballs.
-    asset_ok: |n| {
-        let n = n.to_lowercase();
-        if cfg!(windows) {
-            (n == "xemu-win-x86_64-release.zip" || (n.contains("win") && n.contains("x86_64")))
-                && !n.contains("dbg")
-                && !n.contains("pdb")
-        } else {
-            (n.ends_with(".appimage") || n.contains("linux") || n.contains("ubuntu"))
-                && !n.contains("dbg")
-                && !n.contains("source")
-                && arch_ok(&n)
-        }
-    },
-    exe_names: &["xemu.exe", "xemu"],
-    exe_contains: "xemu",
-    patches: false,
-    allow_prerelease: false,
 };
 
 pub fn download_xenia() -> Shared {
     download_emu(&XENIA_SPEC)
-}
-
-pub fn download_flycast() -> Shared {
-    download_emu(&FLYCAST_SPEC)
 }
 
 const RPCS3_SPEC: EmuSpec = EmuSpec {
@@ -427,278 +273,10 @@ const RPCS3_SPEC: EmuSpec = EmuSpec {
     exe_names: &["rpcs3.exe", "rpcs3"],
     exe_contains: "rpcs3",
     patches: false,
-    allow_prerelease: false,
 };
-
-pub fn download_xemu() -> Shared {
-    download_emu(&XEMU_SPEC)
-}
 
 pub fn download_rpcs3() -> Shared {
     download_emu(&RPCS3_SPEC)
-}
-
-const SHADPS4_SPEC: EmuSpec = EmuSpec {
-    name: "shadPS4",
-    releases_api: SHADPS4_RELEASES_API,
-    version_marker: SHADPS4_VERSION_MARKER,
-    dir: shadps4_dir,
-    // Lacrima's SelectAssetForPlatform: the windows Qt zip first
-    // (older releases), the win64-sdl zip on current ones. Linux
-    // builds are zips/appimages marked linux.
-    asset_ok: |n| {
-        let n = n.to_lowercase();
-        if cfg!(windows) {
-            n.contains("win") && n.ends_with(".zip") && arch_ok(&n)
-        } else {
-            n.contains("linux") && !n.contains("source") && arch_ok(&n)
-        }
-    },
-    exe_names: &[
-        "shadPS4.exe",
-        "shadps4.exe",
-        "shadPS4QtLauncher.exe",
-        "shadps4",
-        "ShadPs4QtLauncher",
-    ],
-    exe_contains: "shad",
-    patches: false,
-    allow_prerelease: false,
-};
-
-pub fn download_shadps4() -> Shared {
-    download_emu(&SHADPS4_SPEC)
-}
-
-const DUCKSTATION_SPEC: EmuSpec = EmuSpec {
-    name: "DuckStation",
-    releases_api: DUCKSTATION_RELEASES_API,
-    version_marker: DUCKSTATION_VERSION_MARKER,
-    dir: duckstation_dir,
-    // Lacrima's asset pick: duckstation-windows-x64-release.zip —
-    // the symbols 7z and the sse2/x64 variants match a naive
-    // windows+x64 filter and sort BEFORE the real zip in the
-    // release's asset list, so exclude them explicitly.
-    asset_ok: |n| {
-        let n = n.to_lowercase();
-        if cfg!(windows) {
-            n.contains("duckstation-windows")
-                && n.contains("x64")
-                && !n.contains("symbols")
-                && !n.contains("sse2")
-                && !n.contains("arm64")
-        } else {
-            // DuckStation-x64.AppImage / linux release archives —
-            // arch_ok rejects the armhf/arm64 AppImages, `sse2` the
-            // legacy-instruction-set x64 build.
-            (n.contains("appimage") || n.contains("linux"))
-                && !n.contains("source")
-                && !n.contains("sse2")
-                && arch_ok(&n)
-        }
-    },
-    // ResolveLauncherPath — the LTCG build first, then the plain Qt
-    // exe and renames.
-    exe_names: &[
-        "duckstation-qt-x64-ReleaseLTCG.exe",
-        "duckstation-qt-x64-Release.exe",
-        "duckstation-qt.exe",
-        "duckstation.exe",
-        "duckstation-qt",
-        "duckstation",
-    ],
-    exe_contains: "duckstation",
-    patches: false,
-    allow_prerelease: false,
-};
-
-pub fn download_duckstation() -> Shared {
-    download_emu(&DUCKSTATION_SPEC)
-}
-
-const PCSX2_SPEC: EmuSpec = EmuSpec {
-    name: "PCSX2",
-    releases_api: PCSX2_RELEASES_API,
-    version_marker: PCSX2_VERSION_MARKER,
-    dir: pcsx2_dir,
-    // SelectAssetForPlatform: the windows Qt 7z minus symbols
-    // (pcsx2-v<ver>-windows-x64-Qt.7z). Linux ships an AppImage
-    // (pcsx2-v<ver>-linux-appimage-x64-Qt.AppImage).
-    asset_ok: |n| {
-        let n = n.to_lowercase();
-        if cfg!(windows) {
-            n.contains("windows") && n.contains("qt") && !n.contains("symbols") && n.ends_with(".7z")
-        } else {
-            n.contains("linux") && n.contains("x64") && !n.contains("symbols") && arch_ok(&n)
-        }
-    },
-    exe_names: &[
-        "pcsx2-qt.exe",
-        "pcsx2-qtx64-avx2.exe",
-        "pcsx2-qtx64.exe",
-        "pcsx2.exe",
-        "pcsx2-qt",
-        "pcsx2",
-    ],
-    exe_contains: "pcsx2",
-    patches: false,
-    allow_prerelease: true,
-};
-
-pub fn download_pcsx2() -> Shared {
-    download_emu(&PCSX2_SPEC)
-}
-
-const DOLPHIN_SPEC: EmuSpec = EmuSpec {
-    name: "Dolphin",
-    // No GitHub feed — work_dolphin scrapes EmuCR posts instead.
-    releases_api: EMUCR_DOLPHIN_FEED,
-    version_marker: DOLPHIN_VERSION_MARKER,
-    dir: dolphin_dir,
-    // dl.dolphin-emu.org asset names: dolphin-<ver>-x64.7z.
-    // Dolphin ships no official Linux binaries — nothing matches
-    // off Windows and the user gets the browse-instead path.
-    asset_ok: |n| {
-        let n = n.to_lowercase();
-        cfg!(windows)
-            && n.contains("dolphin")
-            && n.contains("x64")
-            && (n.ends_with(".7z") || n.ends_with(".zip"))
-    },
-    // DolphinHandler's DolphinExecutableNames.
-    exe_names: &[
-        "Dolphin.exe",
-        "dolphin.exe",
-        "DolphinQt2.exe",
-        "dolphinqt2.exe",
-        "DolphinWx.exe",
-        "dolphinwx.exe",
-        "Dolphin-emu.exe",
-        "dolphin-emu.exe",
-        "dolphin-emu",
-        "dolphin",
-    ],
-    exe_contains: "dolphin",
-    patches: false,
-    allow_prerelease: false,
-};
-
-pub fn download_dolphin() -> Shared {
-    let dl: Shared = Arc::new(Mutex::new(DlProgress {
-        stage: "Starting Dolphin download…".into(),
-        ..Default::default()
-    }));
-    let shared = dl.clone();
-    std::thread::spawn(move || {
-        #[cfg(windows)]
-        let res = work_dolphin(&shared, &DOLPHIN_SPEC);
-        #[cfg(not(windows))]
-        let res = work_dolphin_linux(&shared, &DOLPHIN_SPEC);
-        let mut p = shared.lock().unwrap_or_else(|e| e.into_inner());
-        p.done = Some(res);
-    });
-    dl
-}
-
-/// Linux: Dolphin ships no official Linux binaries — the supported
-/// distribution is the Flathub flatpak. Install it (user scope, no
-/// sudo) when missing, then drop a `dolphin` wrapper script into the
-/// managed dir — `resolve_exe` treats it like any other emu exe and
-/// the launch args pass straight through `flatpak run`.
-#[cfg(not(windows))]
-fn work_dolphin_linux(dl: &Shared, spec: &EmuSpec) -> Result<String, String> {
-    use std::process::Command;
-
-    const APP: &str = "org.DolphinEmu.dolphin-emu";
-
-    let Some(emu_dir) = (spec.dir)() else {
-        return Err("Could not resolve the emulators directory".into());
-    };
-    std::fs::create_dir_all(&emu_dir).map_err(|e| format!("Emu dir not writable: {e}"))?;
-
-    let flatpak_ok = Command::new("flatpak")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !flatpak_ok {
-        return Err(
-            "Dolphin ships no Linux binaries — the official package is the Flathub \
-             flatpak (org.DolphinEmu.dolphin-emu) and flatpak isn't installed here. \
-             Install flatpak, or browse to an existing Dolphin binary."
-                .into(),
-        );
-    }
-
-    let info = Command::new("flatpak")
-        .args(["info", APP])
-        .output()
-        .map_err(|e| format!("flatpak info failed: {e}"))?;
-    if !info.status.success() {
-        set(dl, "Installing Dolphin (Flathub)…", 0.0);
-        let out = Command::new("flatpak")
-            .args(["install", "-y", "--user", "flathub", APP])
-            .output()
-            .map_err(|e| format!("flatpak install failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "flatpak install failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-    }
-    // Marker: the Version line from `flatpak info`, else "flatpak".
-    let stdout = String::from_utf8_lossy(&info.stdout);
-    let tag = stdout
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("Version:").map(str::trim))
-        .filter(|s| !s.is_empty())
-        .unwrap_or("flatpak")
-        .to_string();
-
-    // --filesystem=host: the flatpak's default permissions only cover
-    // a few xdg-run paths — the game ROM and our portable `-u User`
-    // dir would be invisible inside the sandbox without it.
-    let wrapper = emu_dir.join("dolphin");
-    std::fs::write(
-        &wrapper,
-        format!("#!/bin/sh\nexec flatpak run --filesystem=host {APP} \"$@\"\n"),
-    )
-    .map_err(|e| format!("Wrapper write failed: {e}"))?;
-    mark_exec(&wrapper);
-    let _ = std::fs::write(emu_dir.join(spec.version_marker), &tag);
-
-    set(dl, "Done", 1.0);
-    let exe = resolve_exe(&emu_dir, spec)?;
-    mark_exec(&exe);
-    Ok(exe.to_string_lossy().into_owned())
-}
-
-const CEMU_SPEC: EmuSpec = EmuSpec {
-    name: "Cemu",
-    releases_api: CEMU_RELEASES_API,
-    version_marker: CEMU_VERSION_MARKER,
-    dir: cemu_dir,
-    // SelectAssetForPlatform: cemu-<ver>-windows-x64.zip — the
-    // windows archive. Linux builds are
-    // Cemu-<ver>-linux-x86_64.AppImage.
-    asset_ok: |n| {
-        let n = n.to_lowercase();
-        if cfg!(windows) {
-            n.contains("windows") && n.ends_with(".zip")
-        } else {
-            n.contains("linux") && n.contains("x86_64") && arch_ok(&n)
-        }
-    },
-    // CemuHandler's CemuExecutableNames.
-    exe_names: &["Cemu.exe", "cemu.exe", "Cemu", "cemu"],
-    exe_contains: "cemu",
-    patches: false,
-    allow_prerelease: false,
-};
-
-pub fn download_cemu() -> Shared {
-    download_emu(&CEMU_SPEC)
 }
 
 const EDEN_SPEC: EmuSpec = EmuSpec {
@@ -725,135 +303,10 @@ const EDEN_SPEC: EmuSpec = EmuSpec {
     exe_names: &["eden-cli.exe", "eden.exe", "eden-cli", "eden"],
     exe_contains: "eden",
     patches: false,
-    allow_prerelease: false,
 };
 
 pub fn download_eden() -> Shared {
     download_emu(&EDEN_SPEC)
-}
-
-/// Lacrima's DolphinEmulatorUpdateService EmuCR fallback:
-/// feed entries → post HTML → the dl.dolphin-emu.org windows asset.
-/// "Dolphin XXXX[a]" posts are beta-track releases, "Dolphin Git
-/// XXXX-N" are dev builds — try the release posts first.
-#[cfg(windows)]
-fn work_dolphin(dl: &Shared, spec: &EmuSpec) -> Result<String, String> {
-    let Some(emu_dir) = (spec.dir)() else {
-        return Err("Could not resolve the emulators directory".into());
-    };
-    let update_dir = emu_dir.join("Emu_Update");
-    std::fs::create_dir_all(&update_dir).map_err(|e| format!("Emu dir not writable: {e}"))?;
-
-    set(dl, "Fetching Dolphin builds…", 0.0);
-    let feed = get_text(spec.releases_api)?;
-    let json: serde_json::Value =
-        serde_json::from_str(&feed).map_err(|e| format!("Bad feed json: {e}"))?;
-    let mut posts: Vec<(String, String)> = json
-        .get("feed")
-        .and_then(|f| f.get("entry"))
-        .and_then(|e| e.as_array())
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|e| {
-                    let title = e.get("title")?.get("$t")?.as_str()?.to_string();
-                    let url = e
-                        .get("link")?
-                        .as_array()?
-                        .iter()
-                        .find(|l| l.get("rel").and_then(|r| r.as_str()) == Some("alternate"))?
-                        .get("href")?
-                        .as_str()?
-                        .to_string();
-                    Some((title, url))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if posts.is_empty() {
-        return Err("No Dolphin builds found on the feed".into());
-    }
-    // Release posts ("Dolphin 2609a") before dev posts ("Dolphin Git
-    // 2609-81") — same beta-vs-dev split as the updater's tracks.
-    posts.sort_by_key(|(t, _)| t.to_lowercase().contains("git"));
-
-    // Each post links the dl.dolphin-emu.org archive directly; scan a
-    // few until one yields a windows x64 asset.
-    let mut asset: Option<(String, String)> = None;
-    for (title, url) in posts.iter().take(8) {
-        set(dl, &format!("Scanning {title}…"), 0.0);
-        let Ok(html) = get_text(url) else {
-            continue;
-        };
-        if let Some(a) = emucr_dolphin_asset(&html, spec) {
-            asset = Some(a);
-            break;
-        }
-    }
-    let (asset_name, asset_url) =
-        asset.ok_or_else(|| "No compatible Dolphin asset found".to_string())?;
-    // Marker tag: the /releases/<ver>/ or /builds/<maj>/<min>/ path
-    // component, else the asset stem.
-    let tag = asset_url
-        .split('/')
-        .nth_back(1)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| asset_name.trim_end_matches(".7z").to_string());
-
-    let stage = format!("Downloading {asset_name}…");
-    let zip_path = update_dir.join(&asset_name);
-    download(dl, &stage, &asset_url, &zip_path)?;
-
-    set(dl, "Extracting Dolphin…", 0.0);
-    let extracted = update_dir.join("extracted");
-    let _ = std::fs::remove_dir_all(&extracted);
-    std::fs::create_dir_all(&extracted).map_err(|e| format!("Extract failed: {e}"))?;
-    extract_archive(&zip_path, &extracted)?;
-    let root = normalize_root(&extracted);
-    copy_dir_contents(&root, &emu_dir, "Emu_Update")?;
-
-    let _ = std::fs::write(emu_dir.join(spec.version_marker), tag.trim());
-    let _ = std::fs::remove_dir_all(&update_dir);
-    let _ = std::fs::create_dir_all(&update_dir);
-
-    set(dl, "Done", 1.0);
-    let exe = resolve_exe(&emu_dir, spec)?;
-    mark_exec(&exe);
-    Ok(exe.to_string_lossy().into_owned())
-}
-
-fn get_text(url: &str) -> Result<String, String> {
-    let mut resp = agent()
-        .get(url)
-        .header("User-Agent", USER_AGENT)
-        .call()
-        .map_err(|e| format!("Fetch failed: {e}"))?;
-    resp.body_mut()
-        .read_to_string()
-        .map_err(|e| format!("Fetch failed: {e}"))
-}
-
-/// First `dl.dolphin-emu.org` href in an EmuCR post that matches the
-/// spec's windows-asset predicate (dolphin-<ver>-x64.7z — the .apk and
-/// arm/macos links fail the predicate).
-#[cfg(any(windows, test))]
-fn emucr_dolphin_asset(html: &str, spec: &EmuSpec) -> Option<(String, String)> {
-    let mut rest = html;
-    while let Some(at) = rest.find("href=\"") {
-        rest = &rest[at + 6..];
-        let Some(end) = rest.find('"') else { break };
-        let url = &rest[..end];
-        let low = url.to_lowercase();
-        if !low.contains("dl.dolphin-emu.org") {
-            continue;
-        }
-        let name = url.rsplit('/').next().unwrap_or(url);
-        if (spec.asset_ok)(name) {
-            return Some((name.to_string(), url.to_string()));
-        }
-    }
-    None
 }
 
 /// The newest non-prerelease release object for a spec (same
@@ -875,9 +328,7 @@ fn fetch_latest_release(spec: &EmuSpec) -> Result<serde_json::Value, String> {
     let releases = json.as_array().cloned().unwrap_or_default();
     let mut releases: Vec<serde_json::Value> = releases
         .into_iter()
-        .filter(|r| {
-            spec.allow_prerelease || r.get("prerelease").and_then(|p| p.as_bool()) != Some(true)
-        })
+        .filter(|r| r.get("prerelease").and_then(|p| p.as_bool()) != Some(true))
         .collect();
     releases.sort_by(|a, b| {
         let pa = a.get("published_at").and_then(|p| p.as_str()).unwrap_or("");
@@ -913,17 +364,11 @@ fn marker_version(dir: Option<PathBuf>, marker: &str) -> Option<String> {
 }
 
 /// Handler id → its spec (update checks key off the same ids the
-/// settings cards do). Dolphin has no managed release feed and
+/// settings cards do).
 fn spec_for_handler(handler: &str) -> Option<&'static EmuSpec> {
     Some(match handler {
         "xenia" => &XENIA_SPEC,
-        "flycast" => &FLYCAST_SPEC,
-        "xemu" => &XEMU_SPEC,
         "rpcs3" => &RPCS3_SPEC,
-        "shadps4" => &SHADPS4_SPEC,
-        "duckstation" => &DUCKSTATION_SPEC,
-        "pcsx2" => &PCSX2_SPEC,
-        "cemu" => &CEMU_SPEC,
         "eden" => &EDEN_SPEC,
         _ => return None,
     })
@@ -938,7 +383,7 @@ pub fn installed_version(handler: &str) -> Option<String> {
 
 /// Spawn a worker that resolves (installed, latest) for a handler —
 /// cheap metadata only, no download. Handlers without a checkable
-/// source (Dolphin's EmuCR chain, flatpak) report `latest: None`.
+/// source report `latest: None`.
 pub fn update_check(handler: &str) -> VerShared {
     let shared: VerShared = Arc::new(Mutex::new(VerCheck::default()));
     let worker = shared.clone();
@@ -989,7 +434,7 @@ fn work(dl: &Shared, spec: &EmuSpec) -> Result<String, String> {
         .to_string();
 
     // Pick the windows archive (Lacrima's SelectAssetForPlatform —
-    // Xenia ships .7z, Flycast a win64 .zip).
+    // Xenia ships .7z, others a .zip).
     let assets: Vec<(String, String)> = release
         .get("assets")
         .and_then(|a| a.as_array())
@@ -1088,7 +533,7 @@ fn resolve_exe(dir: &Path, spec: &EmuSpec) -> Result<PathBuf, String> {
         }
     }
     // Prefer the newest match — updated installs leave versioned
-    // binaries (rpcs3-vX.AppImage, DuckStation-x64-SSE2.AppImage)
+    // binaries (rpcs3-vX.AppImage)
     // alongside the fresh download, and an arbitrary pick can land
     // on the stale one.
     all.into_iter()
@@ -1502,50 +947,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// EmuCR post pages mix the windows archive with apk/arm links —
-    /// the picker must land on dolphin-<ver>-x64.7z specifically.
-    #[test]
-    fn emucr_post_links_pick_windows_x64() {
-        let html = r#"
-            <a href="https://dl.dolphin-emu.org/releases/2609a/dolphin-2609a.apk">android</a>
-            <a href="https://dl.dolphin-emu.org/releases/2609a/dolphin-2609a-x64.7z">windows</a>
-            <a href="https://dl.dolphin-emu.org/releases/2609a/dolphin-2609a-arm64.7z">arm</a>
-            <a href="https://dl.dolphin-emu.org/releases/2609a/dolphin-2609a-x64.dmg">mac</a>
-        "#;
-        if cfg!(windows) {
-            let (name, url) = emucr_dolphin_asset(html, &DOLPHIN_SPEC).unwrap();
-            assert_eq!(name, "dolphin-2609a-x64.7z");
-            assert_eq!(
-                url,
-                "https://dl.dolphin-emu.org/releases/2609a/dolphin-2609a-x64.7z"
-            );
-        } else {
-            // Dolphin ships no official Linux build — nothing matches.
-            assert!(emucr_dolphin_asset(html, &DOLPHIN_SPEC).is_none());
-        }
-        assert!(emucr_dolphin_asset("<a href=\"https://example.com/x\">", &DOLPHIN_SPEC).is_none());
-    }
-
-    /// SelectAssetForPlatform — Cemu ships windows/macos/linux per
-    /// release; only this platform's asset must pass the filter.
-    #[test]
-    fn cemu_asset_prefers_windows_zip() {
-        let ok = |n: &str| (CEMU_SPEC.asset_ok)(n);
-        if cfg!(windows) {
-            assert!(ok("cemu-2.6-windows-x64.zip"));
-            assert!(!ok("cemu-2.6-macos-15-arm64.dmg"));
-            assert!(!ok("cemu-2.6-linux-x86_64.zip"));
-            assert!(!ok("cemu-2.6-windows-x64.zip.sig"));
-        } else {
-            assert!(ok("Cemu-2.6-linux-x86_64.AppImage"));
-            assert!(!ok("cemu-2.6-windows-x64.zip"));
-            assert!(!ok("cemu-2.6-macos-15-arm64.dmg"));
-        }
-    }
-
     /// arch_ok is the load-bearing guard — release listings mix
     /// foreign-arch builds into the same list and the picker used to
-    /// grab the armhf DuckStation AppImage on x86_64. Every spec's
+    /// grab an armhf AppImage on x86_64. Every spec's
     /// predicate routes through it, so a marker that slips past one
     /// platform check still dies here.
     #[test]
@@ -1553,42 +957,24 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         {
             for bad in [
-                "DuckStation-armhf.AppImage",
-                "DuckStation-aarch64.AppImage",
-                "duckstation-linux-arm64.zip",
-                "flycast-arm64.AppImage",
+                "Emulator-armhf.AppImage",
+                "Emulator-aarch64.AppImage",
+                "emulator-linux-arm64.zip",
+                "eden-arm64.AppImage",
                 "rpcs3-v1.0-linux_aarch64.AppImage",
-                "xemu-ubuntu-armv7.tar.gz",
+                "emulator-ubuntu-armv7.tar.gz",
                 "thing-riscv64.AppImage",
             ] {
                 assert!(!arch_ok(bad), "{bad} should be rejected");
             }
             for good in [
-                "DuckStation-x64.AppImage",
-                "Cemu-2.6-linux-x86_64.AppImage",
+                "Emulator-x64.AppImage",
+                "Emulator-2.6-linux-x86_64.AppImage",
                 "rpcs3-v1.0-linux.AppImage",
                 "Eden-Linux-v0.1-amd64-gcc.AppImage",
-                "xemu-0.8.66-ubuntu-24.04.tar.gz",
+                "emulator-0.8.66-ubuntu-24.04.tar.gz",
             ] {
                 assert!(arch_ok(good), "{good} should pass");
-            }
-            // The DuckStation/xemu predicates specifically — these
-            // exercise the LINUX asset_ok branches, so they only hold
-            // off-Windows (the Windows branch rightly rejects
-            // AppImages). The DuckStation armhf rejection is the
-            // exact bug the user hit.
-            #[cfg(unix)]
-            {
-                assert!(!(DUCKSTATION_SPEC.asset_ok)("DuckStation-armhf.AppImage"));
-                assert!(!(DUCKSTATION_SPEC.asset_ok)("DuckStation-arm64.AppImage"));
-                assert!(!(DUCKSTATION_SPEC.asset_ok)("DuckStation-x64-SSE2.AppImage"));
-                assert!((DUCKSTATION_SPEC.asset_ok)("DuckStation-x64.AppImage"));
-                // xemu dropped the "ubuntu"/"linux" marker from asset
-                // names — the Linux build is now xemu-<ver>-x86_64.AppImage.
-                assert!((XEMU_SPEC.asset_ok)("xemu-0.8.137-x86_64.AppImage"));
-                assert!(!(XEMU_SPEC.asset_ok)("xemu-0.8.137-aarch64.AppImage"));
-                assert!(!(XEMU_SPEC.asset_ok)("xemu-0.8.137-dbg-x86_64.AppImage"));
-                assert!(!(XEMU_SPEC.asset_ok)("xemu-0.8.137-windows-x86_64.zip"));
             }
         }
     }

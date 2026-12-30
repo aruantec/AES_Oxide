@@ -801,7 +801,7 @@ fn handle_state(emu: &mut N3ds, game: &Path, req: StateReq, layout: (Layout, boo
                 (px, w, h, state)
             }).err()
         }
-        StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
+        StateReq::Load(n) => Some(match super::state_load::read(psx::state_path(game, n)) {
             Err(_) => super::psx::state_empty(n),
             Ok(bytes) => match emu.load_state(psx::unpack_state(&bytes).1) {
                 Ok(()) => super::psx::state_loaded(n),

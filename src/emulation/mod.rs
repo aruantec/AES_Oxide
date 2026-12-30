@@ -12,8 +12,6 @@ pub mod cap_shader;
 #[cfg(windows)]
 pub(crate) mod host;
 pub mod catalog;
-pub mod cemu_gpack;
-pub mod cemu_overlay;
 pub mod decomp;
 pub mod emu_dl;
 pub mod emu_meta;
@@ -24,22 +22,33 @@ pub mod dc;
 pub mod n64;
 pub mod nes;
 pub mod gba;
+mod clean_sound;
 mod grains;
+mod beat;
 mod ps2;
+mod gpu_scale;
 mod ps4;
+mod xbox;
 #[cfg(test)]
 mod nr_frames;
 
-pub(crate) fn prepare_ps2(cfg: &crate::settings::Emulation) {
-    if cfg.games.get(PS2_SECTION).is_some_and(|games| !games.is_empty())
-        && cfg.default_handlers.get(PS2_SECTION).is_none_or(|id| id == ARUANPS2_HANDLER)
-    {
+/// What the built-in cores with games in the library need before the first one.
+pub(crate) fn prepare_cores(cfg: &crate::settings::Emulation) {
+    let uses = |section: &str, handler: &str| {
+        cfg.games.get(section).is_some_and(|games| !games.is_empty())
+            && cfg.default_handlers.get(section).is_none_or(|id| id == handler)
+    };
+    if uses(PS2_SECTION, ARUANPS2_HANDLER) {
         ps2::prepare_renderer();
         ps2_patches::prepare();
+    }
+    if uses(PS4_SECTION, ARUANPS4_HANDLER) {
+        ps4_patches::prepare();
     }
 }
 mod psp;
 mod gcn;
+mod state_load;
 pub mod genesis;
 pub mod n3ds;
 pub mod snes;
@@ -51,12 +60,14 @@ mod psx_textures;
 pub mod retro_layout;
 pub mod rom_editor;
 mod patch_ui;
+mod patch_panel;
 mod ps2_patches;
+mod ps4_patches;
+mod ps4_sizes;
+mod text_entry;
 pub mod rpcs3_overlay;
 pub mod rpcs3_patch;
 pub mod saturn;
-pub mod shadps4;
-pub mod shadps4_overlay;
 pub mod wgc;
 #[cfg(not(windows))]
 pub mod wlcomp;
@@ -97,33 +108,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
 };
 
-/// Section keys that have a playable handler — Xenia/X360,
-/// Flycast/DC and xemu/XBOX are wired; the other cards stay
-/// browse/collect placeholders.
+/// Section keys and the handlers that launch their games.
 const XENIA_SECTION: &str = "X360";
 const XENIA_HANDLER: &str = "xenia";
 const DC_SECTION: &str = "DC";
-const FLYCAST_HANDLER: &str = "flycast";
 const XBOX_SECTION: &str = "XBOX";
-const XEMU_HANDLER: &str = "xemu";
+const ARUANBOX_HANDLER: &str = "aruanbox";
 const PS3_SECTION: &str = "PS3";
 const RPCS3_HANDLER: &str = "rpcs3";
 const PS4_SECTION: &str = "PS4";
-const SHADPS4_HANDLER: &str = "shadps4";
 const PSX_SECTION: &str = "PSX";
-const DUCKSTATION_HANDLER: &str = "duckstation";
 /// The embedded in-process PSX core — no exe/download, the section
 /// card's path box holds a BIOS path instead.
 const ARUANPSX_HANDLER: &str = "aruanpsx";
 const PS2_SECTION: &str = "PS2";
 const ARUANPS2_HANDLER: &str = "aruanps2";
 const ARUANPS4_HANDLER: &str = "aruanps4";
-const PCSX2_HANDLER: &str = "pcsx2";
 const GCN_SECTION: &str = "GCN";
 const WII_SECTION: &str = "WII";
-const DOLPHIN_HANDLER: &str = "dolphin";
 const WIIU_SECTION: &str = "WIIU";
-const CEMU_HANDLER: &str = "cemu";
 const SWITCH_SECTION: &str = "SWITCH";
 const EDEN_HANDLER: &str = "eden";
 const THREE_DS_SECTION: &str = "3DS";
@@ -139,7 +142,7 @@ const ARUANGCX_HANDLER: &str = "aruangcx";
 const PSP_SECTION: &str = "PSP";
 const SATURN_SECTION: &str = "SATURN";
 const DOS_SECTION: &str = "DOS";
-const DOS_HANDLER: &str = "aruanbox";
+const DOS_HANDLER: &str = "aruandos";
 const FBN_SECTION: &str = "FBN";
 const ARUANCPSX_HANDLER: &str = "aruancpsx";
 const ARUANARCADE_HANDLER: &str = "aruanarcade";
@@ -150,11 +153,11 @@ pub(crate) const ARCADE_SECTION: &str = "ARCADE";
 /// display name, managed-install lookup, and download starter
 /// (Lacrima's per-section `EmulationHandlerAppItem`).
 struct HandlerSpec {
-    /// Section key the row defaults to ("X360", "DC").
+    /// Section key the row defaults to ("X360", "PS3").
     section: &'static str,
-    /// `cfg.emulators` / `default_handlers` id ("xenia", "flycast").
+    /// `cfg.emulators` / `default_handlers` id ("xenia", "rpcs3").
     handler: &'static str,
-    /// Display name ("Xenia", "Flycast").
+    /// Display name ("Xenia", "RPCS3").
     name: &'static str,
     /// Textbox hint for the launcher path.
     exe_hint: &'static str,
@@ -177,24 +180,6 @@ fn handler_spec(section_key: &str) -> Option<HandlerSpec> {
             installed_exe: emu_dl::xenia_exe,
             download: emu_dl::download_xenia,
         },
-        DC_SECTION => HandlerSpec {
-            section: DC_SECTION,
-            handler: FLYCAST_HANDLER,
-            name: "Flycast",
-            exe_hint: "Path to flycast.exe",
-            dialog_title: "Locate flycast.exe",
-            installed_exe: emu_dl::flycast_exe,
-            download: emu_dl::download_flycast,
-        },
-        XBOX_SECTION => HandlerSpec {
-            section: XBOX_SECTION,
-            handler: XEMU_HANDLER,
-            name: "xemu",
-            exe_hint: "Path to xemu.exe",
-            dialog_title: "Locate xemu.exe",
-            installed_exe: emu_dl::xemu_exe,
-            download: emu_dl::download_xemu,
-        },
         PS3_SECTION => HandlerSpec {
             section: PS3_SECTION,
             handler: RPCS3_HANDLER,
@@ -203,53 +188,6 @@ fn handler_spec(section_key: &str) -> Option<HandlerSpec> {
             dialog_title: "Locate rpcs3.exe",
             installed_exe: emu_dl::rpcs3_exe,
             download: emu_dl::download_rpcs3,
-        },
-        PS4_SECTION => HandlerSpec {
-            section: PS4_SECTION,
-            handler: SHADPS4_HANDLER,
-            name: "shadPS4",
-            exe_hint: "Path to shadPS4.exe",
-            dialog_title: "Locate shadPS4.exe",
-            installed_exe: emu_dl::shadps4_exe,
-            download: emu_dl::download_shadps4,
-        },
-        PSX_SECTION => HandlerSpec {
-            section: PSX_SECTION,
-            handler: DUCKSTATION_HANDLER,
-            name: "DuckStation",
-            exe_hint: "Path to duckstation-qt-x64-ReleaseLTCG.exe",
-            dialog_title: "Locate DuckStation",
-            installed_exe: emu_dl::duckstation_exe,
-            download: emu_dl::download_duckstation,
-        },
-        PS2_SECTION => HandlerSpec {
-            section: PS2_SECTION,
-            handler: PCSX2_HANDLER,
-            name: "PCSX2",
-            exe_hint: "Path to pcsx2-qt.exe",
-            dialog_title: "Locate pcsx2-qt.exe",
-            installed_exe: emu_dl::pcsx2_exe,
-            download: emu_dl::download_pcsx2,
-        },
-        // GameCube + Wii share one Dolphin install — Lacrima's
-        // DolphinHandler covers both album titles.
-        GCN_SECTION | WII_SECTION => HandlerSpec {
-            section: if section_key == WII_SECTION { WII_SECTION } else { GCN_SECTION },
-            handler: DOLPHIN_HANDLER,
-            name: "Dolphin",
-            exe_hint: "Path to Dolphin.exe",
-            dialog_title: "Locate Dolphin.exe",
-            installed_exe: emu_dl::dolphin_exe,
-            download: emu_dl::download_dolphin,
-        },
-        WIIU_SECTION => HandlerSpec {
-            section: WIIU_SECTION,
-            handler: CEMU_HANDLER,
-            name: "Cemu",
-            exe_hint: "Path to Cemu.exe",
-            dialog_title: "Locate Cemu.exe",
-            installed_exe: emu_dl::cemu_exe,
-            download: emu_dl::download_cemu,
         },
         SWITCH_SECTION => HandlerSpec {
             section: SWITCH_SECTION,
@@ -269,38 +207,21 @@ fn handler_spec(section_key: &str) -> Option<HandlerSpec> {
 fn handler_kind(handler: Option<&str>) -> Option<xenia::Kind> {
     Some(match handler {
         Some(XENIA_HANDLER) => xenia::Kind::Xenia,
-        Some(FLYCAST_HANDLER) => xenia::Kind::Flycast,
-        Some(XEMU_HANDLER) => xenia::Kind::Xemu,
         Some(RPCS3_HANDLER) => xenia::Kind::Rpcs3,
-        Some(SHADPS4_HANDLER) => xenia::Kind::Shadps4,
-        Some(DUCKSTATION_HANDLER) => xenia::Kind::DuckStation,
-        Some(PCSX2_HANDLER) => xenia::Kind::Pcsx2,
-        Some(DOLPHIN_HANDLER) => xenia::Kind::Dolphin,
-        Some(CEMU_HANDLER) => xenia::Kind::Cemu,
         Some(EDEN_HANDLER) => xenia::Kind::Eden,
         _ => return None,
     })
 }
 
 /// The section's fallback handler — what `active_handler` returns
-/// when `default_handlers` has no pinned choice. PSX falls back to
-/// the embedded AruanPSX core; the card's "Set default" button is
-/// how a different handler takes over.
+/// when `default_handlers` has no pinned choice: the built-in core
+/// where there is one.
 fn fallback_handler(key: &str) -> Option<&'static str> {
-    // The PS4 diagnostics and experimental Wii U core both require an explicit choice.
-    if key == PS4_SECTION {
-        return Some(SHADPS4_HANDLER);
-    }
-    if key == WIIU_SECTION {
-        return Some(CEMU_HANDLER);
-    }
     if let Some((h, _)) = embedded_handler(key) {
         return Some(h);
     }
     Some(match key {
         XENIA_SECTION => XENIA_HANDLER,
-        DC_SECTION => FLYCAST_HANDLER,
-        XBOX_SECTION => XEMU_HANDLER,
         PS3_SECTION => RPCS3_HANDLER,
         SWITCH_SECTION => EDEN_HANDLER,
         _ => return None,
@@ -340,6 +261,7 @@ fn is_builtin_handler(handler: &str) -> bool {
         || handler == DOS_HANDLER
         || handler == ARUANCPSX_HANDLER
         || handler == ARUANARCADE_HANDLER
+        || handler == ARUANBOX_HANDLER
         || handler == ARUANPS4_HANDLER
         || handler == ARUANPS2_HANDLER
         || handler == ARUANPSP_HANDLER
@@ -354,10 +276,11 @@ fn is_builtin_handler(handler: &str) -> bool {
 fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
     match key {
         PSX_SECTION => Some((ARUANPSX_HANDLER, "AruanPSX")),
-        DOS_SECTION => Some((DOS_HANDLER, "AruanBox")),
+        DOS_SECTION => Some((DOS_HANDLER, "AruanDOS")),
         FBN_SECTION => Some((ARUANCPSX_HANDLER, "AruanCPSX")),
         ARCADE_SECTION => Some((ARUANARCADE_HANDLER, "AruanArcade")),
-        PS4_SECTION => Some((ARUANPS4_HANDLER, "AruanPS4 (diagnostics)")),
+        XBOX_SECTION => Some((ARUANBOX_HANDLER, "AruanBox (experimental)")),
+        PS4_SECTION => Some((ARUANPS4_HANDLER, "AruanPS4 (experimental)")),
         PS2_SECTION => Some((ARUANPS2_HANDLER, "AruanPS2 (experimental)")),
         PSP_SECTION => Some((ARUANPSP_HANDLER, "AruanPSP (experimental)")),
         GCN_SECTION | WII_SECTION => Some((ARUANGCX_HANDLER, "AruanGCX (experimental)")),
@@ -366,11 +289,6 @@ fn embedded_handler(key: &str) -> Option<(&'static str, &'static str)> {
         GENESIS_SECTION | SEGA32X_SECTION | SEGA_CD_SECTION | DC_SECTION | SATURN_SECTION => Some((ARUANGEN_HANDLER, "AruanGEN")),
         _ => None,
     }
-}
-
-/// Only an unpinned Dreamcast launch can retry via another emulator.
-fn external_fallback(key: Option<&str>) -> Option<&'static str> {
-    (key == Some(DC_SECTION)).then_some(FLYCAST_HANDLER)
 }
 
 /// The cache-clear status line — it describes the refetch, so it goes
@@ -386,6 +304,7 @@ fn clear_finished_refetch(notice: &mut Option<String>, idle: bool) {
 
 /// Reserve only the rows present in this section.
 fn card_body_h(key: &str) -> f32 {
+    if key == XBOX_SECTION { return 136. + xbox::system::HEIGHT; }
     match (handler_spec(key), embedded_handler(key)) {
         (Some(_), Some(_)) => 300.,
         (Some(_), None) => 196.,
@@ -427,10 +346,11 @@ macro_rules! state_slots {
                 <$t>::state_age(self, slot)
             }
             fn request_state(&self, req: psx::StateReq) {
+                state_load::asked(&req);
                 <$t>::request_state(self, req)
             }
             fn take_state_msg(&self) -> Option<String> {
-                <$t>::take_state_msg(self)
+                <$t>::take_state_msg(self).inspect(|message| state_load::told(message))
             }
         }
     };
@@ -439,6 +359,7 @@ state_slots!(psx::Session);
 state_slots!(cps::Session);
 state_slots!(nes::Session);
 state_slots!(dos::Session);
+state_slots!(xbox::Session);
 state_slots!(snes::Session);
 state_slots!(gba::Session);
 state_slots!(genesis::Session);
@@ -464,6 +385,7 @@ pub enum Session {
     Gba(gba::Session),
     Ps2(ps2::Session),
     Ps4(ps4::Session),
+    Xbox(xbox::Session),
     Psp(psp::Session),
     Gcn(gcn::Session),
     Md(genesis::Session),
@@ -471,6 +393,14 @@ pub enum Session {
     N64(n64::Session),
     Dc(dc::Session),
     Sat(saturn::Session),
+}
+
+/// One new picture in the shared frame slot. Hardware PSX commands and the
+/// 3DS LCD publisher have their own stream paths outside the slot.
+enum FrameSource {
+    Texture(Arc<wgpu::Texture>),
+    Buffer(Arc<wgpu::Buffer>),
+    Rgba,
 }
 
 impl Session {
@@ -486,6 +416,7 @@ impl Session {
             Self::Gba(s) => &s.game,
             Self::Ps2(s) => &s.game,
             Self::Ps4(s) => &s.game,
+            Self::Xbox(s) => &s.game,
             Self::Psp(s) => &s.game,
             Self::Gcn(s) => &s.game,
             Self::Md(s) => &s.game,
@@ -507,6 +438,7 @@ impl Session {
             Self::Gba(s) => s.status(),
             Self::Ps2(s) => s.status(),
             Self::Ps4(s) => s.status(),
+            Self::Xbox(s) => s.status(),
             Self::Psp(s) => s.status(),
             Self::Gcn(s) => s.status(),
             Self::Md(s) => s.status(),
@@ -528,6 +460,7 @@ impl Session {
             Self::Gba(s) => s.frames(),
             Self::Ps2(s) => s.frames(),
             Self::Ps4(s) => s.frames(),
+            Self::Xbox(s) => s.frames(),
             Self::Psp(s) => s.frames(),
             Self::Gcn(s) => s.frames(),
             Self::Md(s) => s.frames(),
@@ -535,6 +468,30 @@ impl Session {
             Self::Dc(s) => s.frames(),
             Self::Sat(s) => s.frames(),
         }
+    }
+
+    /// Both consumers must select the same source while holding the slot
+    /// lock. A direct scanout may have no corresponding CPU pixels at all.
+    fn take_frame_source(&self, slot: &wgc::FrameSlot, last: u64, gpu: bool) -> Option<FrameSource> {
+        if slot.seq == last || slot.w == 0 || slot.h == 0 {
+            return None;
+        }
+        if gpu {
+            let texture = match self {
+                Self::Gcn(gs) => gs.take_texture(),
+                Self::Ps2(ps) => ps.take_texture(),
+                Self::Xbox(xb) => xb.take_texture(),
+                Self::Ps4(ps) => ps.take_texture(),
+                _ => None,
+            };
+            if let Some(texture) = texture {
+                return Some(FrameSource::Texture(texture));
+            }
+        }
+        if let Some(buffer) = &slot.direct {
+            return gpu.then(|| FrameSource::Buffer(buffer.clone()));
+        }
+        (slot.rgba.len() == slot.w * slot.h * 4).then_some(FrameSource::Rgba)
     }
 
     pub fn gpu_state(&self) -> &Arc<wgc::GpuState> {
@@ -549,6 +506,7 @@ impl Session {
             Self::Gba(s) => s.gpu_state(),
             Self::Ps2(s) => s.gpu_state(),
             Self::Ps4(s) => s.gpu_state(),
+            Self::Xbox(s) => s.gpu_state(),
             Self::Psp(s) => s.gpu_state(),
             Self::Gcn(s) => s.gpu_state(),
             Self::Md(s) => s.gpu_state(),
@@ -570,6 +528,7 @@ impl Session {
             Self::Gba(s) => s.render(),
             Self::Ps2(s) => s.render(),
             Self::Ps4(s) => s.render(),
+            Self::Xbox(s) => s.render(),
             Self::Psp(s) => s.render(),
             Self::Gcn(s) => s.render(),
             Self::Md(s) => s.render(),
@@ -591,6 +550,7 @@ impl Session {
             Self::Gba(s) => s.stop(),
             Self::Ps2(s) => s.stop(),
             Self::Ps4(s) => s.stop(),
+            Self::Xbox(s) => s.stop(),
             Self::Psp(s) => s.stop(),
             Self::Gcn(s) => s.stop(),
             Self::Md(s) => s.stop(),
@@ -612,6 +572,7 @@ impl Session {
             Self::Gba(s) => s.set_paused(on),
             Self::Ps2(s) => s.set_paused(on),
             Self::Ps4(s) => s.set_paused(on),
+            Self::Xbox(s) => s.set_paused(on),
             Self::Psp(s) => s.set_paused(on),
             Self::Gcn(s) => s.set_paused(on),
             Self::Md(s) => s.set_paused(on),
@@ -633,6 +594,7 @@ impl Session {
             Self::Gba(s) => s.is_paused(),
             Self::Ps2(s) => s.is_paused(),
             Self::Ps4(s) => s.is_paused(),
+            Self::Xbox(s) => s.is_paused(),
             Self::Psp(s) => s.is_paused(),
             Self::Gcn(s) => s.is_paused(),
             Self::Md(s) => s.is_paused(),
@@ -653,9 +615,10 @@ impl Session {
             Self::Psx(s) => Some((if s.namco { "AruanArcade" } else { "AruanPSX" }, s.hw_active().into())),
             Self::Cps(s) => Some((if s.modelx.is_some() { "AruanModelX" } else if s.native_arcade { "AruanArcade" } else { "AruanCPSX" }, CoreRenderer::Cpu)),
             Self::N3ds(s) => Some(("AruanNEX", s.gpu_active().into())),
-            Self::Dos(_) => Some(("AruanBox", CoreRenderer::Cpu)),
+            Self::Dos(_) => Some(("AruanDOS", CoreRenderer::Cpu)),
             Self::Ps2(s) => Some(("AruanPS2", s.gpu_active().into())),
             Self::Ps4(s) => s.renderer().map(|r| ("AruanPS4", r)),
+            Self::Xbox(s) => Some(("AruanBox", s.renderer())),
             Self::Psp(s) => Some(("AruanPSP", s.gpu_active().into())),
             Self::Gcn(s) => Some(("AruanGCX", s.gpu_active().into())),
             Self::N64(s) => Some(("AruanNEX", s.gpu_active().into())),
@@ -669,13 +632,14 @@ impl Session {
     // These display surfaces include live picture right up to the edge.
     // Even a small automatic zoom can hide a HUD or the second screen.
     fn keep_frame_edges(&self) -> bool {
-        matches!(self, Self::Ps2(_) | Self::N3ds(_) | Self::Gcn(_))
+        matches!(self, Self::Ps2(_) | Self::N3ds(_) | Self::Gcn(_) | Self::Xbox(_))
     }
 
     pub fn embedded(&self) -> bool {
         match self {
             Self::External(s) => s.embedded(),
             Self::Ps4(_) => true,
+            Self::Xbox(_) => true,
             Self::Psx(_) | Self::Cps(_) | Self::Dos(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Ps2(_) | Self::Psp(_) | Self::Gcn(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => true,
         }
     }
@@ -687,6 +651,7 @@ impl Session {
             Self::N64(s) => s.load_error(),
             Self::Ps2(s) => s.load_error(),
             Self::Ps4(s) => s.load_error(),
+            Self::Xbox(s) => s.load_error(),
             Self::Psp(s) => s.load_error(),
             Self::Gcn(s) => s.load_error(),
             Self::N3ds(s) => s.load_error(),
@@ -702,6 +667,7 @@ impl Session {
             Self::N64(s) => s.loaded(),
             Self::Ps2(s) => s.loaded(),
             Self::Ps4(s) => s.loaded(),
+            Self::Xbox(s) => s.loaded(),
             Self::Psp(s) => s.loaded(),
             Self::Gcn(s) => s.loaded(),
             Self::N3ds(s) => s.loaded(),
@@ -723,6 +689,7 @@ impl Session {
             Self::Gba(s) => s.finished(),
             Self::Ps2(s) => s.finished(),
             Self::Ps4(s) => s.finished(),
+            Self::Xbox(s) => s.finished(),
             Self::Psp(s) => s.finished(),
             Self::Gcn(s) => s.finished(),
             Self::Md(s) => s.finished(),
@@ -737,7 +704,7 @@ impl Session {
     pub fn external(&self) -> Option<&xenia::Session> {
         match self {
             Self::External(s) => Some(s),
-            Self::Ps4(_) => None,
+            Self::Xbox(_) | Self::Ps4(_) => None,
             Self::Psx(_) | Self::Cps(_) | Self::Dos(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Ps2(_) | Self::Psp(_) | Self::Gcn(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => None,
         }
     }
@@ -758,6 +725,7 @@ impl Session {
             Self::Dc(s) => Some(s),
             Self::Sat(s) => Some(s),
             Self::Ps2(s) => Some(s),
+            Self::Xbox(s) => Some(s),
             Self::Ps4(_) => None,
             Self::Psp(s) => Some(s),
             Self::Gcn(s) => Some(s),
@@ -798,6 +766,22 @@ impl Session {
         }
     }
 
+    /// The embedded Xbox session — its internal-resolution menu.
+    pub fn xbox(&self) -> Option<&xbox::Session> {
+        match self {
+            Self::Xbox(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The embedded PS4 session — its internal-resolution menu.
+    pub fn ps4(&self) -> Option<&ps4::Session> {
+        match self {
+            Self::Ps4(s) => Some(s),
+            _ => None,
+        }
+    }
+
     /// The embedded-N64 session — its internal-resolution and VI-filter
     /// menus.
     pub fn n64(&self) -> Option<&n64::Session> {
@@ -822,6 +806,7 @@ impl Session {
         match self {
             Self::External(s) => s.send_activation(),
             Self::Ps4(_) => 0,
+            Self::Xbox(_) => 0,
             Self::Psx(_) | Self::Cps(_) | Self::Dos(_) | Self::Nes(_) | Self::Snes(_) | Self::Gba(_) | Self::Ps2(_) | Self::Psp(_) | Self::Gcn(_) | Self::Md(_) | Self::N3ds(_) | Self::N64(_) | Self::Dc(_) | Self::Sat(_) => 0,
         }
     }
@@ -1187,6 +1172,8 @@ pub struct EmuView {
     /// IsEmulatorViewportDismissed — the user switched back to the
     /// card list while the game keeps running underneath.
     quick: quick::Menu,
+    /// The page with the patches of the running game.
+    patch_panel: patch_panel::Panel,
     pub viewport_dismissed: bool,
     /// Lacrima's IsFullscreen — the game fills the whole SCREEN: the
     /// app window goes to real OS fullscreen and every piece of
@@ -1282,14 +1269,10 @@ pub struct EmuView {
     pub cfg_ov: xenia_overlay::ConfigOverlay,
     /// RPCS3 per-game Patches overlay (Rpcs3PatchesOverlay).
     pub rpcs3_patches: rpcs3_overlay::Rpcs3PatchesOverlay,
-    /// shadPS4 per-game Patches overlay (ShadPs4PatchesOverlay).
-    pub shad_patches: shadps4_overlay::ShadPs4PatchesOverlay,
     /// Patches of a PS2 game for the built-in core.
     ps2_patches: ps2_patches::Overlay,
-    /// shadPS4 per-game Cheats overlay (ShadPs4CheatsOverlay).
-    pub shad_cheats: shadps4_overlay::ShadPs4CheatsOverlay,
-    /// Cemu per-game Graphic Packs overlay (CemuGraphicPacksOverlay).
-    pub cemu_packs: cemu_overlay::CemuGraphicPacksOverlay,
+    /// The same for a PS4 game.
+    ps4_patches: ps4_patches::Overlay,
     /// Xenia profile-creation prompt — opens when the X360 section is
     /// entered and no profile exists under the Xenia content dir.
     pub prof_prompt: xenia_overlay::ProfilePrompt,
@@ -1301,7 +1284,7 @@ pub struct EmuView {
     /// result), polled in `view()`.
     upd_check: Option<(String, emu_dl::VerShared)>,
     /// Handler ids already checked this run — one check per handler
-    /// so the shared Dolphin installs don't prompt from
+    /// so a shared install doesn't prompt from
     /// every backed section or spawn duplicate downloads.
     upd_checked: HashSet<String>,
     /// Sections whose update prompt was skipped — the band shows an
@@ -1403,8 +1386,6 @@ pub struct EmuView {
     pending_launch: Option<PathBuf>,
     pending_section: Option<String>,
     recent_game: Option<crate::shelves::Entry>,
-    /// Pending unpinned Dreamcast game eligible for a Flycast retry.
-    embedded_fallback: Option<PathBuf>,
     /// Input tunnel — pointer/keys over the capture forward to the
     /// hidden emulator window via PostMessage so its own UI (Xenia's
     /// sign-in prompts etc.) is reachable. Session-only; Esc or the
@@ -1534,6 +1515,7 @@ impl EmuView {
             pending_delete: None,
             session: None,
             quick: Default::default(),
+            patch_panel: Default::default(),
             viewport_dismissed: false,
             game_fs: false,
             fs_drove: false,
@@ -1573,10 +1555,8 @@ impl EmuView {
             patches: xenia_overlay::PatchesOverlay::new(),
             cfg_ov: xenia_overlay::ConfigOverlay::new(),
             rpcs3_patches: rpcs3_overlay::Rpcs3PatchesOverlay::new(),
-            shad_patches: shadps4_overlay::ShadPs4PatchesOverlay::new(),
             ps2_patches: Default::default(),
-            shad_cheats: shadps4_overlay::ShadPs4CheatsOverlay::new(),
-            cemu_packs: cemu_overlay::CemuGraphicPacksOverlay::new(),
+            ps4_patches: Default::default(),
             prof_prompt: xenia_overlay::ProfilePrompt::new(),
             prof_want: false,
             upd_check: None,
@@ -1621,7 +1601,6 @@ impl EmuView {
             pending_launch: None,
             pending_section: None,
             recent_game: None,
-            embedded_fallback: None,
             input_tun: false,
             tun_map: None,
             client_uv: None,
@@ -1810,15 +1789,17 @@ impl EmuView {
     /// band button and Ctrl+S.
     pub(crate) fn game_editor_open(&self) -> bool {
         self.patches.is_open() || self.cfg_ov.is_open()
-            || self.rpcs3_patches.is_open() || self.shad_patches.is_open() || self.ps2_patches.is_open()
+            || self.rpcs3_patches.is_open() || self.ps2_patches.is_open() || self.ps4_patches.is_open()
+            || self.patch_panel.is_open()
     }
 
     pub(crate) fn dismiss_game_editor(&mut self) {
         self.patches.dismiss();
         self.cfg_ov.dismiss();
         self.rpcs3_patches.dismiss();
-        self.shad_patches.dismiss();
         self.ps2_patches.dismiss();
+        self.ps4_patches.dismiss();
+        self.close_patches();
     }
 
     pub fn toggle_viewport(&mut self) {
@@ -1920,8 +1901,7 @@ impl EmuView {
             && xenia_storage(cfg).is_some_and(|r| xenia_profile::find_xuids(&r).is_empty());
         // First entry this run: with the section's handler installed,
         // check for an upstream update in the background — `view()`
-        // opens the prompt if the versions differ. Keyed by handler
-        // (Dolphin covers two sections) so a shared
+        // opens the prompt if the versions differ. Keyed by handler so a shared
         // install only prompts once and can't queue parallel
         // downloads of itself; skipped while a check is in flight so
         // its result can't be silently overwritten.
@@ -2165,6 +2145,7 @@ impl EmuView {
     pub fn active_handler(&self, cfg: &settings::Emulation) -> Option<String> {
         let key = self.loaded_key.as_deref()?;
         if let Some(h) = cfg.default_handlers.get(key) {
+            if key == DOS_SECTION && h == ARUANBOX_HANDLER { return Some(DOS_HANDLER.into()); }
             if !is_builtin_handler(h) && handler_kind(Some(h)).is_none() {
                 return fallback_handler(key).map(str::to_string);
             }
@@ -2201,14 +2182,7 @@ impl EmuView {
             } else {
                 match handler.as_str() {
                     XENIA_HANDLER => emu_dl::xenia_exe(),
-                    FLYCAST_HANDLER => emu_dl::flycast_exe(),
-                    XEMU_HANDLER => emu_dl::xemu_exe(),
                     RPCS3_HANDLER => emu_dl::rpcs3_exe(),
-                    SHADPS4_HANDLER => emu_dl::shadps4_exe(),
-                    DUCKSTATION_HANDLER => emu_dl::duckstation_exe(),
-                    PCSX2_HANDLER => emu_dl::pcsx2_exe(),
-                    DOLPHIN_HANDLER => emu_dl::dolphin_exe(),
-                    CEMU_HANDLER => emu_dl::cemu_exe(),
                     EDEN_HANDLER => emu_dl::eden_exe(),
                     // Built-in cores — there's no executable at all.
                     ARUANPSX_HANDLER | ARUANCPSX_HANDLER | ARUANNEX_HANDLER | ARUANGEN_HANDLER | ARUANPS2_HANDLER | ARUANPSP_HANDLER | ARUANGCX_HANDLER => None,
@@ -2230,12 +2204,9 @@ impl EmuView {
         self.launch_with(cfg, game, handler);
     }
 
-    fn load_failed(&mut self, cfg: &settings::Emulation, e: String) {
+    fn load_failed(&mut self, e: String) {
         xenia::session_log(&format!("launch failed: {e}"));
-        match self.embedded_fallback.take() {
-            Some(game) => self.launch_with(cfg, &game, Some(FLYCAST_HANDLER.into())),
-            None => self.notice = Some(e),
-        }
+        self.notice = Some(e);
     }
 
     fn launch_with(&mut self, cfg: &settings::Emulation, game: &Path, handler: Option<String>) {
@@ -2243,16 +2214,31 @@ impl EmuView {
         self.launch_title = rom_title(game);
         self.launch_progress = None;
         self.notice = None;
-        self.embedded_fallback = None;
         xenia::session_log(&format!(
             "launch request game={} handler={handler:?}",
             game.display()
         ));
+        if handler.as_deref() == Some(ARUANBOX_HANDLER) {
+            let (tx, rx) = mpsc::channel();
+            let game = game.to_owned();
+            let device = self.cap_shader.as_ref().map(|cs| {
+                let (dev, queue, _) = cs.wgpu_parts();
+                (dev.clone(), queue.clone())
+            });
+            let startup = xbox::system::startup(cfg, &game);
+            std::thread::spawn(move || {
+                let _ = tx.send(startup.and_then(|mode| xbox::Session::start(&game, mode, device)).map(Session::Xbox));
+            });
+            self.launch_rx = Some(rx);
+            self.notice = Some("Preparing AruanBox…".into());
+            return;
+        }
         if handler.as_deref() == Some(ARUANPS4_HANDLER) {
             let (tx, rx) = mpsc::channel();
             let game = game.to_owned();
+            let device = self.cap_shader.as_ref().map(|cs| cs.wgpu_parts().0.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(ps4::Session::start(&game).map(Session::Ps4));
+                let _ = tx.send(ps4::Session::start(&game, device).map(Session::Ps4));
             });
             self.launch_rx = Some(rx);
             return;
@@ -2293,13 +2279,6 @@ impl EmuView {
                 Vec::new()
             };
             let mii_dir = if wii_u { cfg.wiiu_mii_dir.clone() } else { String::new() };
-            let pinned = self
-                .loaded_key
-                .as_deref()
-                .is_some_and(|k| cfg.default_handlers.contains_key(k));
-            if !pinned && external_fallback(self.loaded_key.as_deref()).is_some() {
-                self.embedded_fallback = Some(game.to_path_buf());
-            }
             // Keep the resizable surface's submission queue on the UI
             // thread. PS2 and GCX only need the device for importing
             // their finished textures. Each renderer submits on its own queue.
@@ -2428,14 +2407,7 @@ impl EmuView {
         };
         let name = match kind {
             xenia::Kind::Xenia => "Xenia",
-            xenia::Kind::Flycast => "Flycast",
-            xenia::Kind::Xemu => "xemu",
             xenia::Kind::Rpcs3 => "RPCS3",
-            xenia::Kind::Shadps4 => "shadPS4",
-            xenia::Kind::DuckStation => "DuckStation",
-            xenia::Kind::Pcsx2 => "PCSX2",
-            xenia::Kind::Dolphin => "Dolphin",
-            xenia::Kind::Cemu => "Cemu",
             xenia::Kind::Eden => "Eden",
             xenia::Kind::Decomp => "game",
         };
@@ -2445,14 +2417,6 @@ impl EmuView {
             ));
             xenia::session_log(&format!("launch aborted: no {name} exe"));
             return;
-        };
-        // A qtlauncher selection upgrades to the sibling core exe —
-        // the launcher ignores `-g` (Lacrima's
-        // ResolveShadPs4ExecutablePath).
-        let exe = if kind == xenia::Kind::Shadps4 {
-            shadps4::resolve_exe_path(&exe)
-        } else {
-            exe
         };
         // Per-section capture pool depth (Lacrima's LowLatencyCapture
         // → FramePoolSize 1 vs 2).
@@ -2545,11 +2509,6 @@ fn poll_session(ctx: &egui::Context, emu: &mut EmuView, cfg: &settings::Emulatio
     if let Some(rx) = &emu.launch_rx {
         match rx.try_recv() {
             Ok(Ok(s)) => {
-                // A core that loads on its own worker can still refuse
-                // the game: the fallback stays armed until it has it.
-                if s.game_loaded() {
-                    emu.embedded_fallback = None;
-                }
                 // ReloadArcadeLockedPillarboxCropFromMetadata — the
                 // per-ROM locked crop wins over auto-detection.
                 emu.fx.pillar_lock = crate::emulation::emu_meta::locked_crop(s.game());
@@ -2593,6 +2552,15 @@ fn poll_session(ctx: &egui::Context, emu: &mut EmuView, cfg: &settings::Emulatio
                 if let Session::Dc(ds) = &s {
                     ds.set_upscale(emu.render.dc_upscale as u32);
                 }
+                if let Session::Xbox(xb) = &s {
+                    xb.set_upscale(emu.render.xbox_upscale);
+                    xb.set_filter(emu.render.xbox_filter);
+                    xb.set_sixty(emu.render.xbox_sixty);
+                }
+                if let Session::Ps4(ps) = &s {
+                    ps.set_upscale(emu.render.ps4_upscale);
+                    ps.set_filter(emu.render.ps4_filter);
+                }
                 // Embedded Saturn: the SATURN section's internal resolution.
                 if let Session::Sat(ss) = &s {
                     ss.set_upscale(emu.render.saturn_upscale as u32);
@@ -2618,7 +2586,7 @@ fn poll_session(ctx: &egui::Context, emu: &mut EmuView, cfg: &settings::Emulatio
             Ok(Err(e)) => {
                 emu.cap_t = 0.;
                 emu.launch_rx = None;
-                emu.load_failed(cfg, e);
+                emu.load_failed(e);
             }
             Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(12)),
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -2635,7 +2603,6 @@ fn poll_session(ctx: &egui::Context, emu: &mut EmuView, cfg: &settings::Emulatio
     // out over the carousel instead of snapping away (Lacrima's
     // CapturePresentationOpacity DoubleTransition).
     if emu.launch_rx.is_none() && emu.session.as_ref().is_some_and(|s| s.game_loaded()) {
-        emu.embedded_fallback = None;
         if let Some(entry) = emu.recent_game.take() {
             emu.playlist.as_deref_mut().unwrap_or(&mut emu.cards).record_play(entry);
         }
@@ -2667,7 +2634,7 @@ fn poll_session(ctx: &egui::Context, emu: &mut EmuView, cfg: &settings::Emulatio
                 emu.launch(cfg, &game);
             }
         } else if let Some(e) = load_error {
-            emu.load_failed(cfg, e);
+            emu.load_failed(e);
         }
     }
 }
@@ -2751,10 +2718,9 @@ pub fn view(
         && !emu.patches.is_open()
         && !emu.cfg_ov.is_open()
         && !emu.rpcs3_patches.is_open()
-        && !emu.shad_patches.is_open()
         && !emu.ps2_patches.is_open()
-        && !emu.shad_cheats.is_open()
-        && !emu.cemu_packs.is_open()
+        && !emu.ps4_patches.is_open()
+        && !emu.patch_panel.is_open()
         && !emu.prof_prompt.is_open()
         && !emu.upd_open;
 
@@ -2859,6 +2825,7 @@ pub fn view(
     }
     // The fade finished — drop the stale frame texture + ring.
     if emu.session.is_none() && emu.cap_t <= 0.0 {
+        state_load::end();
         emu.direct_size = None;
         emu.frame_tex = None;
         // The PSX scaled target is up to 8192x4096 RGBA — don't hold
@@ -3057,7 +3024,8 @@ pub fn view(
     emu.quick.glass = None;
     let capture = emu.comparison.capture(ui, pres_rect, "emu-capture-layer",
         emu.tun_map.map(|m| m.0),
-        emu.session.is_some() && cap_a > 0.5 && !emu.mapping.open && !emu.render_open && !emu.quick.open);
+        emu.session.is_some() && cap_a > 0.5 && !emu.mapping.open && !emu.render_open && !emu.quick.open
+            && !emu.patch_panel.is_open());
     if emu.cap_t > 0.0 {
         // `stable` is the destination the slide is heading TO — the
         // fullscreen content rect, or `upper` at list_t's endpoint.
@@ -3092,8 +3060,9 @@ pub fn view(
         emu.close_mapping();
     }
     if let Some(pad) = emu.session.as_mut().and_then(Session::pad_mut) {
-        pad.router.menu_enabled = (in_game && !emu.mapping.open) || emu.quick.open;
-        pad.router.configure(cfg.gamepads.get(&emu.pad_section), emu.mapping.open || emu.quick.open);
+        let patches = emu.patch_panel.is_open();
+        pad.router.menu_enabled = (in_game && !emu.mapping.open) || emu.quick.open || patches;
+        pad.router.configure(cfg.gamepads.get(&emu.pad_section), emu.mapping.open || emu.quick.open || patches);
     }
     if emu.viewport_dismissed || emu.session.is_none() {
         emu.render_open = false;
@@ -3154,7 +3123,7 @@ pub fn view(
             // choice as the Rendering panel's Shader list, per section).
             let arcade_section = emu.loaded_key.as_deref() == Some(ARCADE_SECTION);
             let psx = matches!(&emu.session, Some(Session::Psx(p)) if !p.namco);
-            let can_anr = psx || matches!(emu.session, Some(Session::Ps2(_) | Session::Gcn(_)));
+            let can_anr = psx || matches!(emu.session, Some(Session::Ps2(_) | Session::Gcn(_) | Session::Xbox(_) | Session::Ps4(_)));
             if can_anr {
                 let ready = emu.cap_shader.as_ref().is_some_and(|cs| {
                     if psx { cs.psx_anr_ready() } else { cs.anr_support().spatial() }
@@ -3235,6 +3204,10 @@ pub fn view(
                     ui.label(RichText::new("Smooth Edges replaces the display shader while active.").weak());
                 });
             }
+            if emu.session.as_ref().and_then(Session::patches).is_some() && ui.button("Patches").clicked() {
+                emu.open_patches();
+                ui.close();
+            }
             if let Some(Session::Ps2(ps)) = emu.session.as_ref() {
                 ui.add_enabled_ui(ps.gpu_active(), |ui| {
                     let textures = ui.checkbox(&mut emu.render.ps2_smooth_textures, "Smooth 3D Textures")
@@ -3246,16 +3219,6 @@ pub fn view(
                         emu.render_dirty = true;
                     }
                 });
-                let live = ps.patches().get(ps2_patches::SIXTY);
-                let mut sixty = live == Some(true);
-                if ui.add_enabled(live.is_some(), egui::Checkbox::new(&mut sixty, "60 FPS"))
-                    .on_hover_text("Draws 60 pictures per second instead of 30, at the normal game speed.")
-                    .on_disabled_hover_text("Not available for this game.")
-                    .changed()
-                {
-                    ps.patches().enable(ps2_patches::SIXTY, sixty);
-                }
-                ps2_patches::menu(ui, ps.patches());
                 ui.menu_button("Internal Resolution", |ui| {
                     let auto = format!("Auto (now {}x)", ps.active_upscale());
                     for (scale, label) in upscale_choices_to_eight(&auto) {
@@ -3404,6 +3367,65 @@ pub fn view(
                             ui.close();
                         }
                     }
+                });
+            }
+            // Embedded Xbox — the renderer draws at k x the console's size.
+            if let Some(xb) = emu.session.as_ref().and_then(Session::xbox) {
+                let auto = format!("Auto (now {}x)", xb.active_upscale());
+                let gpu = xb.gpu_active();
+                ui.menu_button("Internal Resolution", |ui| {
+                    for (v, label) in upscale_choices_to_eight(&auto) {
+                        let button = egui::Button::selectable(emu.render.xbox_upscale == v, label);
+                        if ui.add_enabled(gpu || v <= 1, button).clicked() {
+                            emu.render_dirty |= emu.render.xbox_upscale != v;
+                            emu.render.xbox_upscale = v;
+                            xb.set_upscale(v);
+                            ui.close();
+                        }
+                    }
+                });
+                ui.add_enabled_ui(gpu, |ui| {
+                    ui.menu_button("2D Filter", |ui| {
+                        for &(v, label) in ARTWORK_FILTERS {
+                            if ui.selectable_label(emu.render.xbox_filter == v, label).clicked() {
+                                emu.render_dirty |= emu.render.xbox_filter != v;
+                                emu.render.xbox_filter = v;
+                                xb.set_filter(v);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                if xb.offers_sixty() && ui.checkbox(&mut emu.render.xbox_sixty, "60 FPS").changed() {
+                    emu.render_dirty = true;
+                    xb.set_sixty(emu.render.xbox_sixty);
+                    ui.close();
+                }
+            }
+            // Embedded PS4 — the sizes have names, as every game has its own.
+            if let Some(ps) = emu.session.as_ref().and_then(Session::ps4) {
+                let sizes = ps.sizes();
+                ui.add_enabled_ui(ps.gpu_active(), |ui| {
+                    ui.menu_button("Internal Resolution", |ui| {
+                        for (v, label) in sizes.choices() {
+                            if ui.selectable_label(sizes.shown(emu.render.ps4_upscale) == v, label).clicked() {
+                                emu.render_dirty |= emu.render.ps4_upscale != v;
+                                emu.render.ps4_upscale = v;
+                                ps.set_upscale(v);
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.menu_button("2D Filter", |ui| {
+                        for &(v, label) in ARTWORK_FILTERS {
+                            if ui.selectable_label(emu.render.ps4_filter == v, label).clicked() {
+                                emu.render_dirty |= emu.render.ps4_filter != v;
+                                emu.render.ps4_filter = v;
+                                ps.set_filter(v);
+                                ui.close();
+                            }
+                        }
+                    });
                 });
             }
             // Embedded Dreamcast — the GPU renderer draws at k x the
@@ -4237,6 +4259,7 @@ pub fn view(
         let n64_rows = matches!(emu.session, Some(Session::N64(_))) && emu.loaded_key.as_deref() == Some(N64_SECTION);
         let dc_rows = matches!(emu.session, Some(Session::Dc(_))) && emu.loaded_key.as_deref() == Some(DC_SECTION);
         let sat_rows = matches!(emu.session, Some(Session::Sat(_))) && emu.loaded_key.as_deref() == Some(SATURN_SECTION);
+        let sizes = emu.session.as_ref().and_then(Session::ps4).map(ps4::Session::sizes);
         if render_panel(
             ui,
             &mut emu.render_open,
@@ -4245,6 +4268,9 @@ pub fn view(
             emu.cap_shader.as_ref(),
             PanelRows { n64: n64_rows, dc: dc_rows, sat: sat_rows, psp: matches!(emu.session, Some(Session::Psp(_))), gcn: matches!(emu.session, Some(Session::Gcn(_))),
                 ps2: matches!(emu.session, Some(Session::Ps2(_))),
+                xbox: matches!(emu.session, Some(Session::Xbox(_))),
+                ps4: matches!(emu.session, Some(Session::Ps4(_))),
+                sixty: emu.session.as_ref().and_then(Session::xbox).is_some_and(xbox::Session::offers_sixty),
                 psx: matches!(&emu.session, Some(Session::Psx(p)) if !p.namco),
                 textures: match &emu.session {
                     Some(Session::Psx(p)) if !p.namco => Some(p.textures.as_ref()),
@@ -4254,17 +4280,22 @@ pub fn view(
                     Some(Session::Psx(_)) => emu.cap_shader.is_some(),
                     Some(Session::Ps2(ps)) => ps.gpu_active(),
                     Some(Session::Gcn(gc)) => gc.gpu_active(),
+                    Some(Session::Xbox(xb)) => xb.gpu_active(),
+                    Some(Session::Ps4(ps)) => ps.gpu_active(),
                     _ => false,
                 },
-                patches: match &emu.session {
-                    Some(Session::Ps2(ps)) => Some(ps.patches()),
-                    _ => None,
-                },
+                patches: emu.session.as_ref().and_then(Session::patches),
+                sizes: sizes.as_ref(),
                 active_scale: match &emu.session {
                     Some(Session::Psx(_)) => emu.psx_frame.as_ref().map_or(0, |f| f.scale),
                     Some(Session::Ps2(ps)) => ps.active_upscale(),
                     Some(Session::Gcn(gc)) => gc.active_upscale(),
+                    Some(Session::Xbox(xb)) => xb.active_upscale(),
                     _ => 0,
+                },
+                highest_scale: match &emu.session {
+                    Some(Session::Gcn(gc)) => gc.highest_upscale(),
+                    _ => 8,
                 },
                 frame: emu.direct_size.or_else(|| emu.frame_tex.as_ref().map(|t| {
                     let [w, h] = t.size();
@@ -4296,6 +4327,15 @@ pub fn view(
             }
             if let Some(Session::Gcn(gs)) = emu.session.as_ref() {
                 gs.configure(&emu.render);
+            }
+            if let Some(xb) = emu.session.as_ref().and_then(Session::xbox) {
+                xb.set_upscale(emu.render.xbox_upscale);
+                xb.set_filter(emu.render.xbox_filter);
+                xb.set_sixty(emu.render.xbox_sixty);
+            }
+            if let Some(ps) = emu.session.as_ref().and_then(Session::ps4) {
+                ps.set_upscale(emu.render.ps4_upscale);
+                ps.set_filter(emu.render.ps4_filter);
             }
             if let Some(Session::Psp(ps)) = emu.session.as_ref() {
                 ps.set_upscale(emu.render.psp_upscale);
@@ -4372,18 +4412,13 @@ pub fn view(
     if emu.rpcs3_patches.is_open() {
         emu.rpcs3_patches.ui(ui, content, s);
     }
-    if emu.shad_patches.is_open() {
-        emu.shad_patches.ui(ui, content, s);
-    }
     if emu.ps2_patches.is_open() {
         emu.ps2_patches.ui(ui, content, s);
     }
-    if emu.shad_cheats.is_open() {
-        emu.shad_cheats.ui(ui, content, s);
+    if emu.ps4_patches.is_open() {
+        emu.ps4_patches.ui(ui, content, s);
     }
-    if emu.cemu_packs.is_open() {
-        emu.cemu_packs.ui(ui, content, s);
-    }
+    emu.patch_page(ui, content);
     if emu.prof_prompt.is_open() {
         if let Some(Some(name)) = emu.prof_prompt.ui(ui, content, s) {
             emu.notice = Some(match xenia_storage(cfg) {
@@ -4424,7 +4459,7 @@ pub fn view(
                 crate::DialogAction::Confirm => {
                     emu.upd_skipped.remove(&upd_key);
                     if let Some(spec) = handler_spec(&upd_key) {
-                        // A shared handler (Dolphin) may
+                        // A shared handler may
                         // already be downloading under a sibling
                         // section's key — never run two installs of
                         // the same emulator into the same directory.
@@ -4644,39 +4679,6 @@ fn rpcs3_storage(cfg: &settings::Emulation) -> Option<PathBuf> {
     configured.or(managed)
 }
 
-/// Resolve the shadPS4 emulator directory — the dir holding the exe
-/// (`user/` under it carries patches/cheats). Lacrima's
-/// ResolveShadPs4EmulatorDirectory semantics: the configured
-/// launcher's dir first (upgraded off qtlauncher via
-/// resolve_exe_path), else the managed install.
-fn shadps4_storage(cfg: &settings::Emulation) -> Option<PathBuf> {
-    let configured = cfg
-        .emulators
-        .get(SHADPS4_HANDLER)
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .map(|p| shadps4::resolve_exe_path(&p));
-    let exe = configured.or_else(emu_dl::shadps4_exe);
-    exe.and_then(|p| p.parent().map(|d| d.to_path_buf()))
-}
-
-/// Resolve the Cemu emulator directory for the graphic-packs overlay
-/// — `CemuPathsService.ResolveEmulatorDirectory`: the configured
-/// launcher's directory first, else the managed install.
-fn cemu_storage(cfg: &settings::Emulation) -> Option<PathBuf> {
-    let configured = cfg
-        .emulators
-        .get(CEMU_HANDLER)
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    configured.or_else(|| emu_dl::cemu_dir().filter(|d| d.is_dir()))
-}
-
 /// Destination rect + UV for a captured frame in `rect`, blended by
 /// `crop_t`: 0 = pure aspect-fit, 1 = aspect-fill covering `rect`.
 /// The UV is NOT blended — it's the centre-crop matching `dest`'s
@@ -4748,7 +4750,7 @@ pub(crate) fn frame_dest_uv(
 }
 
 /// Non-client chrome correction for the cloak-path kinds (Decomp,
-/// Dolphin, Cemu, Eden): the captured frame is the window's visible
+/// Eden): the captured frame is the window's visible
 /// bounds — title bar and borders included — but game content and
 /// input live in the client rect. Returns `(content_w, content_h,
 /// pillar_in_client_px, client_subrect_uv)` so the fit aspect uses
@@ -6298,7 +6300,7 @@ fn draw_session(
     if let Some(cs) = &mut emu.cap_shader { cs.prepare_art(); }
     let use_art = matches!(emu.render.shader.as_str(), cap_shader::CONTOURS | cap_shader::CURVES);
     let arcade_smooth = !use_art && emu.loaded_key.as_deref() == Some(ARCADE_SECTION) && emu.render.arcade_smooth;
-    let support = if matches!(emu.session, Some(Session::Ps2(_) | Session::Gcn(_))) {
+    let support = if matches!(emu.session, Some(Session::Ps2(_) | Session::Gcn(_) | Session::Xbox(_) | Session::Ps4(_))) {
         emu.cap_shader.as_mut().map(|cs| cs.prepare_anr()).unwrap_or_default()
     } else {
         cap_shader::AnrSupport::Unavailable
@@ -6553,12 +6555,9 @@ fn draw_session(
             // ping-pong stays allocation-free.
             let mut slot = session.frames().lock().unwrap_or_else(|p| p.into_inner());
             picture_id = slot.picture_id;
-            if slot.seq != emu.slot_seq && let Some(cs) = &mut emu.cap_shader
-                && let Some(texture) = (match session {
-                    Session::Gcn(gs) => gs.take_texture(),
-                    Session::Ps2(ps) => ps.take_texture(),
-                    _ => None,
-                })
+            let source = session.take_frame_source(&slot, emu.slot_seq, emu.cap_shader.is_some());
+            if let Some(cs) = &mut emu.cap_shader
+                && let Some(FrameSource::Texture(texture)) = source
             {
                 let (w, h, seq) = (slot.w, slot.h, slot.seq);
                 emu.frame_aspect = slot.aspect;
@@ -6573,8 +6572,8 @@ fn draw_session(
                 if pillar_active && emu.fx.pillar_lock.is_some() {
                     fx_pillar_detect(&mut emu.fx, &[], w, h);
                 }
-            } else if slot.seq != emu.slot_seq && let Some(buffer) = slot.direct.clone()
-                && let Some(cs) = &mut emu.cap_shader
+            } else if let Some(cs) = &mut emu.cap_shader
+                && let Some(FrameSource::Buffer(buffer)) = source
             {
                 let (w, h, seq) = (slot.w, slot.h, slot.seq);
                 emu.frame_aspect = slot.aspect;
@@ -6589,12 +6588,7 @@ fn draw_session(
                 if pillar_active && emu.fx.pillar_lock.is_some() {
                     fx_pillar_detect(&mut emu.fx, &[], w, h);
                 }
-            } else if slot.seq != emu.slot_seq
-                && slot.direct.is_none()
-                && slot.w > 0
-                && slot.h > 0
-                && slot.rgba.len() == slot.w * slot.h * 4
-            {
+            } else if let Some(FrameSource::Rgba) = source {
                 let (w, h) = (slot.w, slot.h);
                 emu.direct_size = None;
                 std::mem::swap(&mut slot.rgba, &mut emu.frame_buf);
@@ -7028,8 +7022,11 @@ fn draw_session(
     // the sound or game program's key — a progress card over the (still black)
     // game screen instead of the generic launch text.
     if let Session::Ps4(ps) = session && matches!(status, xenia::Status::Resolving) {
-        let stage = format!("AruanPS4  ·  {:.1} million guest steps", ps.steps() as f64 / 1e6);
-        draw_launch_screen(painter, rect, &game_name, &stage, LaunchBar::Moving, alpha, s);
+        let (stage, bar) = match ps.compiling() {
+            Some(part) => ("Compiling shaders".into(), LaunchBar::Part(part)),
+            None => (format!("AruanPS4  ·  {:.1} million guest steps", ps.steps() as f64 / 1e6), LaunchBar::Moving),
+        };
+        draw_launch_screen(painter, rect, &game_name, &stage, bar, alpha, s);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         return;
     }
@@ -7082,6 +7079,24 @@ fn draw_session(
         );
     }
 
+    if let Session::Ps4(ps) = session {
+        ps.draw_text_entry(ui, rect, alpha);
+    }
+
+    // The game stands still while its core loads a savestate.
+    if state_load::active() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+        if let Some(view) = state_load::view(emu.frame_seq, session.is_paused()) {
+            let bar = view.bytes.map_or(LaunchBar::Moving, |(done, size)| {
+                if done == 0 { LaunchBar::Moving } else { LaunchBar::Bytes(done, size) }
+            });
+            let p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+            let alpha = alpha * view.alpha;
+            p.rect_filled(rect, 0., Color32::from_black_alpha(190).gamma_multiply(alpha));
+            draw_progress(&p, rect, &view.title, view.stage, &view.why, bar, alpha, s);
+        }
+    }
+
     // Statistics overlay (Lacrima's PortalCaptureStatsOverlay) — a
     // bottom-left panel at RenderOverlayOpacity with capture fps /
     // frametime, optional GPU info, and the frametime graph.
@@ -7101,10 +7116,15 @@ fn draw_session(
             Session::N3ds(ds) => Some(ds.active_upscale()),
             Session::Dc(dc) => Some(dc.active_upscale()),
             Session::Sat(ss) => Some(ss.active_upscale()),
+            Session::Xbox(xb) => Some(xb.active_upscale()),
             Session::Cps(game) => game.model3_scale.as_ref()
                 .map(|scale| u32::from(scale.active.load(Ordering::Relaxed))),
             _ => None,
-        }.filter(|&n| n > 0);
+        }.filter(|&n| n > 0).map(|n| format!("Internal scale: {n}×"));
+        let scale = scale.or_else(|| {
+            let rows = session.ps4()?.sizes().now;
+            (rows > 0).then(|| format!("Internal resolution: {}", ps4_sizes::name(rows)))
+        });
         let nr = if psx_nr {
             let profile = ["3D", "Pre-rendered", "Pixel Art", "Contours", "Curves"][emu.render.psx_nr_profile.min(4) as usize];
             Some(format!("AruanNR: {profile}"))
@@ -7225,14 +7245,21 @@ impl LaunchBar {
 /// Launch viewport. Use a moving segment until the bar has something to count.
 fn draw_launch_screen(painter: &egui::Painter, rect: Rect, game: &str, stage: &str,
                       bar: LaunchBar, alpha: f32, scale: f32) {
-    let a = |c: Color32| c.gamma_multiply(alpha);
     let p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-    p.rect_filled(rect, 0., a(Color32::BLACK));
+    p.rect_filled(rect, 0., Color32::BLACK.gamma_multiply(alpha));
+    draw_progress(&p, rect, game, stage, "", bar, alpha, scale);
+}
+
+/// Title, stage and bar in the middle of `rect`, and below a line on why it takes a while.
+#[allow(clippy::too_many_arguments)]
+fn draw_progress(p: &egui::Painter, rect: Rect, title: &str, stage: &str, why: &str,
+                 bar: LaunchBar, alpha: f32, scale: f32) {
+    let a = |c: Color32| c.gamma_multiply(alpha);
     let s = scale.min(rect.width()/440.).min(rect.height()/180.).max(0.1);
     let center = rect.center();
     let w = (rect.width() - 52.*s).min(620.*s);
     let font = FontId::proportional(27.*s);
-    let mut job = egui::text::LayoutJob::simple_singleline(game.to_string(), font, a(Color32::WHITE));
+    let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), font, a(Color32::WHITE));
     job.wrap.max_width = w;
     job.wrap.max_rows = 1;
     let title = p.layout_job(job);
@@ -7248,6 +7275,12 @@ fn draw_launch_screen(painter: &egui::Painter, rect: Rect, game: &str, stage: &s
     let fill = Rect::from_min_size(track.min + Vec2::new(track.width()*start,0.),
         Vec2::new(track.width()*fraction,track.height()));
     p.rect_filled(fill, 3.*s, a(Color32::from_rgb(119, 212, 255)));
+    if !why.is_empty() {
+        let mut job = egui::text::LayoutJob::simple(why.to_string(),
+            FontId::proportional(14.*s), a(Color32::from_gray(150)), w);
+        job.halign = egui::Align::Center;
+        p.galley(center + Vec2::new(0., 54.*s), p.layout_job(job), a(Color32::from_gray(150)));
+    }
     p.ctx().request_repaint();
 }
 
@@ -7344,7 +7377,7 @@ pub(crate) fn draw_stats_overlay(
     fx: &mut CapFx,
     render: &settings::RenderOpts,
     source: StatsSource,
-    scale: Option<u32>,
+    scale: Option<String>,
     speed: Option<u32>,
     nr: Option<&str>,
     alpha: f32,
@@ -7352,9 +7385,9 @@ pub(crate) fn draw_stats_overlay(
 ) {
     let s = s * f32::from(render.overlay_size.clamp(100, 200)) / 100.0;
     let (fps_label, ft_label, source_label) = source.labels();
-    let scale_label = scale.map(|n| match speed {
-        Some(pct) => format!("Internal scale: {n}× · Speed: {pct}%"),
-        None => format!("Internal scale: {n}×"),
+    let scale_label = scale.map(|scale| match speed {
+        Some(pct) => format!("{scale} · Speed: {pct}%"),
+        None => scale,
     });
     let op = (render.overlay_opacity * alpha).clamp(0.0, 1.0);
     if op <= 0.01 {
@@ -7491,12 +7524,8 @@ fn draw_items(
         key == XENIA_SECTION && emu.active_handler(cfg).as_deref() == Some(XENIA_HANDLER);
     emu.cards.rpcs3_menu =
         key == PS3_SECTION && emu.active_handler(cfg).as_deref() == Some(RPCS3_HANDLER);
-    emu.cards.shadps4_menu =
-        key == PS4_SECTION && emu.active_handler(cfg).as_deref() == Some(SHADPS4_HANDLER);
-    emu.cards.ps2_menu =
-        key == PS2_SECTION && emu.active_handler(cfg).as_deref() == Some(ARUANPS2_HANDLER);
-    emu.cards.cemu_menu =
-        key == WIIU_SECTION && emu.active_handler(cfg).as_deref() == Some(CEMU_HANDLER);
+    emu.cards.patch_menu = matches!((key.as_str(), emu.active_handler(cfg).as_deref()),
+        (PS2_SECTION, Some(ARUANPS2_HANDLER)) | (PS4_SECTION, Some(ARUANPS4_HANDLER)));
     let mode = match cover_layout {
         1 => carousel::Mode::VerticalGrid,
         2 => carousel::Mode::HorizontalGrid,
@@ -7608,32 +7637,16 @@ fn draw_items(
             if key == PS3_SECTION && handler.as_deref() == Some(RPCS3_HANDLER) {
                 emu.rpcs3_patches
                     .open(&p, &rom_title(&p), rpcs3_storage(cfg));
-            } else if key == PS4_SECTION && handler.as_deref() == Some(SHADPS4_HANDLER) {
-                emu.shad_patches
-                    .open(&p, &rom_title(&p), shadps4_storage(cfg));
             } else if key == PS2_SECTION {
                 emu.ps2_patches.open(&p, &rom_title(&p));
+            } else if key == PS4_SECTION {
+                emu.ps4_patches.open(&p, &rom_title(&p));
             } else {
                 emu.patches.open(&p, &rom_title(&p), xenia_storage(cfg));
             }
         }
-        // PS4 + shadPS4: the ShadPs4CheatsOverlay (Lacrima's
-        // ShadPs4CheatsMenuItem).
-        carousel::Action::Cheats(p) => {
-            if key == PS4_SECTION && emu.active_handler(cfg).as_deref() == Some(SHADPS4_HANDLER) {
-                emu.shad_cheats
-                    .open(&p, &rom_title(&p), shadps4_storage(cfg));
-            }
-        }
         carousel::Action::CustomConfig(p) => {
             emu.cfg_ov.open(&p, &rom_title(&p), xenia_storage(cfg));
-        }
-        // WIIU + cemu — the CemuGraphicPacksOverlay (Lacrima's
-        // CemuGraphicPacksMenuItem).
-        carousel::Action::GraphicPacks(p) => {
-            if key == WIIU_SECTION && emu.active_handler(cfg).as_deref() == Some(CEMU_HANDLER) {
-                emu.cemu_packs.open(&p, &rom_title(&p), cemu_storage(cfg));
-            }
         }
         // Confirmed deletes come back through `pending_delete` —
         // main.rs runs them through the shared dialog.
@@ -7798,7 +7811,7 @@ fn scan_rom_folder(root: &Path, key: &str) -> Vec<PathBuf> {
             }
         }
     }
-    if key == DOS_SECTION { out.retain(|p| aruanbox::Machine::candidate(p)); }
+    if key == DOS_SECTION { out.retain(|p| aruandos::Machine::candidate(p)); }
     // CollapseDiscImageArtifacts — a cue/gdi/m3u descriptor owns its
     // track files; they aren't separate roms.
     let desc = |p: &Path| {
@@ -8281,7 +8294,7 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
                 }).on_hover_text(if sat_bios {
                     "Runs Saturn discs (cue / ccd / iso / mds, 7z / zip) in-process, no BIOS needed. Put a 512 KiB boot ROM (saturn_bios.bin, sega_101.bin or mpr-17933.bin) in the bios folder to offer the console's own start-up."
                 } else if dc_bios {
-                    "Runs Dreamcast games in-process, no BIOS needed. Put dc_boot.bin (2 MiB) and dc_flash.bin (128 KiB) in the bios folder to offer the console's own BIOS; its settings are kept in a copy of the flash, never in your file. As the unpinned default, games it can't run launch through Flycast."
+                    "Runs Dreamcast games in-process, no BIOS needed. Put dc_boot.bin (2 MiB) and dc_flash.bin (128 KiB) in the bios folder to offer the console's own BIOS; its settings are kept in a copy of the flash, never in your file."
                 } else {
                     "Runs 32X games in-process, no BIOS needed. Put 32X_G_BIOS.BIN, 32X_M_BIOS.BIN and 32X_S_BIOS.BIN in the bios folder to offer Sega's boot ROMs."
                 });
@@ -8372,7 +8385,9 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
                 painter.with_clip_rect(ebox).text(
                     Pos2::new(ebox.min.x, ebox.center().y),
                     Align2::LEFT_CENTER,
-                    if ehandler == ARUANPS4_HANDLER {
+                    if ehandler == ARUANBOX_HANDLER {
+                        "Native Xbox core. Firmware startup and commercial game support are incomplete."
+                    } else if ehandler == ARUANPS4_HANDLER {
                         "Built-in diagnostics for installed games. Graphics and audio are incomplete."
                     } else if ehandler == ARUANPSP_HANDLER {
                         "Native PSP emulation with automatic GPU scaling. No firmware required. Commercial game support is experimental."
@@ -8387,7 +8402,7 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
                     } else if ehandler == ARUANNEX_HANDLER && key == SNES_SECTION {
                         "Runs SNES games in-process."
                     } else if ehandler == ARUANGEN_HANDLER && key == DC_SECTION {
-                        "Runs Dreamcast GDI / CDI discs and supported Atomiswave / NAOMI cartridge ZIPs in-process. Hardware is detected automatically. Arcade games use the D-pad or left stick. Insert a coin with Select (Backspace or 5 on the keyboard), then press Start. Start, Enter and 1 always send Start to the game. Click the right stick or press P to pause or resume. No BIOS needed. As the unpinned default, discs it can't run launch through Flycast."
+                        "Runs Dreamcast GDI / CDI discs and supported Atomiswave / NAOMI cartridge ZIPs in-process. Hardware is detected automatically. Arcade games use the D-pad or left stick. Insert a coin with Select (Backspace or 5 on the keyboard), then press Start. Start, Enter and 1 always send Start to the game. Click the right stick or press P to pause or resume. No BIOS needed."
                     } else if ehandler == ARUANGEN_HANDLER && key == SEGA_CD_SECTION {
                         "Runs Sega CD / Mega-CD games in-process from CHD, CUE or ISO images. No BIOS required. Game compatibility varies."
                     } else if ehandler == ARUANGEN_HANDLER {
@@ -8584,7 +8599,7 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
                 }
             }
             let gc_storage = ehandler == ARUANGCX_HANDLER && key == GCN_SECTION;
-            if firmware || mars_bios || dc_bios || sat_bios || gc_storage {
+            if firmware || mars_bios || dc_bios || sat_bios || gc_storage || ehandler == ARUANBOX_HANDLER {
                 let label = if gc_storage { "BIOS folder" } else { "Folder" };
                 let w = measure(&painter, label);
                 bx -= w;
@@ -8599,7 +8614,9 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
                     t,
                 );
                 if fol {
-                    let dir = if gc_storage {
+                    let dir = if ehandler == ARUANBOX_HANDLER {
+                        xbox::system::root()
+                    } else if gc_storage {
                         gcn::bios_dir().map_err(|e| {
                             emu.notice = Some(format!("Could not create GameCube BIOS folder — {e}"));
                         }).ok()
@@ -8667,6 +8684,11 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
                 }
             }
             ry += 114. * s;
+            if ehandler == ARUANBOX_HANDLER {
+                let rect = Rect::from_min_size(Pos2::new(inner.left() + m, ry), Vec2::new(inner.width() - 2. * m, xbox::system::HEIGHT * s));
+                if xbox::system::panel(&mut cui, cfg, rect, s, t) { emu.settings_dirty = true; }
+                ry += xbox::system::HEIGHT * s;
+            }
             painter.hline(inner.x_range(), ry - 2. * s, Stroke::new(1., accent.gamma_multiply(0.20 * t)));
             ry += 8. * s;
         }
@@ -8679,8 +8701,7 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
             whitesmoke.gamma_multiply(t),
         );
         // Installed/version hint next to the name — offset by
-        // the name's real width (a fixed 64px underlaps
-        // "DuckStation" at 18pt) and clipped to the card so a
+        // the name's real width and clipped to the card so a
         // long path can't run off the right edge.
         {
             let stale = emu.installed_hint.get(spec.handler).map_or(true, |(t, _)| {
@@ -8736,7 +8757,7 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
         // Right-aligned button row — Lacrima's
         // Set default | Browse | Clear | Download. A job
         // under a sibling section's key counts too — shared
-        // handlers (Dolphin) install into one
+        // handlers install into one
         // directory, so only one can run at a time.
         let downloading = emu.dl.values().any(|j| j.handler == spec.handler);
         let is_default = cfg.default_handlers.get(spec.section).map(String::as_str)
@@ -8936,7 +8957,7 @@ fn handler_settings(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Em
         painter.text(
             inner.center(),
             Align2::CENTER_CENTER,
-            if key == DOS_SECTION { "AruanBox · Built in · DOS ZIP, COM and EXE (experimental)" } else { "No emulator handlers configured for this section yet" },
+            if key == DOS_SECTION { "AruanDOS · Built in · DOS ZIP, COM and EXE (experimental)" } else { "No emulator handlers configured for this section yet" },
             FontId::proportional(16.0 * s),
             darkgray.gamma_multiply(t),
         );
@@ -8964,12 +8985,22 @@ pub(crate) struct PanelRows<'a> {
     pub psp: bool,
     pub gcn: bool,
     pub ps2: bool,
+    /// Original Xbox: the internal resolution.
+    pub xbox: bool,
+    /// PS4: the internal resolution.
+    pub ps4: bool,
+    /// The Xbox game keeps its speed with 60 fps instead of 30.
+    pub sixty: bool,
     pub psx: bool,
     pub textures: Option<&'a psx_textures::Game>,
     pub hardware_scaling: bool,
-    /// PS2: the running game's patches.
-    pub patches: Option<&'a ps2_patches::Live>,
+    /// PS2 and PS4: the running game's patches.
+    patches: Option<&'a dyn patch_ui::Switches>,
+    /// PS4: the sizes of the running game.
+    sizes: Option<&'a ps4_sizes::Sizes>,
     pub active_scale: u32,
+    /// GameCube, Wii and Wii U: the highest scale of the core.
+    pub highest_scale: u32,
     pub paused: bool,
     pub frame: Option<(usize, usize)>,
     pub output: Option<Vec2>,
@@ -8980,6 +9011,15 @@ pub(crate) struct PanelRows<'a> {
 fn dc_upscale_choices(auto_label: &str) -> [(u8, &str); 5] {
     [(0, auto_label), (1, "1x — Native"), (2, "2x"), (3, "3x"), (4, "4x")]
 }
+
+/// Filters for artwork (`RenderOpts::xbox_filter` and `ps4_filter`).
+const ARTWORK_FILTERS: &[(u8, &str)] = &[
+    (0, "Off"),
+    (1, "Clean (sharp pixels)"),
+    (2, "JINC2 (soft)"),
+    (3, "Contours (smooth outlines)"),
+    (4, "Curves (rounded outlines)"),
+];
 
 fn psx_upscale_choices(auto_label: &str) -> [(u8, &str); 6] {
     [(0, auto_label), (1, "1x — Native"), (2, "2x"), (4, "4x"), (6, "6x"), (8, "8x")]
@@ -9236,7 +9276,7 @@ mod tests {
     }
 
     /// A window that keeps its chrome (cloak-path kinds: Decomp,
-    /// Dolphin, Cemu, Eden) captures the title bar in the frame —
+    /// Eden) captures the title bar in the frame —
     /// the fit must use the client size and the sub-rect must crop
     /// the non-client area. Borderless geometry is an identity.
     #[test]
@@ -9512,7 +9552,7 @@ mod tests {
     #[test]
     fn builtin_handler_uses_aes_icon_not_its_firmware() {
         assert!(is_builtin_handler(ARUANPSX_HANDLER));
-        assert!(!is_builtin_handler(DUCKSTATION_HANDLER));
+        assert!(!is_builtin_handler(XENIA_HANDLER));
         let dir = std::env::temp_dir().join(format!("aes_builtin_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bios = dir.join("SCPH1001.BIN");
@@ -9535,7 +9575,6 @@ mod tests {
         let mut emu = EmuView::new();
         emu.loaded_key = Some(PS2_SECTION.into());
         emu.launch(&cfg, Path::new("disc.iso"));
-        assert!(emu.embedded_fallback.is_none());
         let mut session = emu.launch_rx.take().unwrap().recv_timeout(std::time::Duration::from_secs(10))
             .unwrap().unwrap();
         assert!(matches!(session, Session::Ps2(_)));
@@ -9606,7 +9645,6 @@ mod tests {
         emu.loaded_key = Some(ARCADE_SECTION.into());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANARCADE_HANDLER));
         emu.launch(&cfg, Path::new("unsupported-arcade-format.test"));
-        assert!(emu.embedded_fallback.is_none());
         let error = emu
             .launch_rx
             .take()
@@ -9615,7 +9653,7 @@ mod tests {
             .unwrap()
             .err()
             .expect("unsupported set reports a native error");
-        emu.load_failed(&cfg, error);
+        emu.load_failed(error);
         assert!(emu.notice.unwrap().starts_with("AruanArcade"));
     }
 
@@ -9637,13 +9675,11 @@ mod tests {
         assert_eq!(emu.setup_exe(&cfg), None);
 
         emu.launch(&cfg, &game);
-        assert!(emu.embedded_fallback.is_none());
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
         assert!(res.is_err(), "a non-CPS file must be refused");
 
         cfg.default_handlers.insert(FBN_SECTION.into(), ARUANCPSX_HANDLER.into());
         emu.launch(&cfg, &game);
-        assert_eq!(emu.embedded_fallback, None, "pinned: no silent handler switch");
         let _ = emu.launch_rx.take().unwrap().recv();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9667,13 +9703,11 @@ mod tests {
         assert_eq!(emu.setup_exe(&cfg), None);
 
         emu.launch(&cfg, &game);
-        assert!(emu.embedded_fallback.is_none());
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
         assert!(res.is_err(), "a non-NES file must be refused");
 
         cfg.default_handlers.insert(NES_SECTION.into(), ARUANNEX_HANDLER.into());
         emu.launch(&cfg, &game);
-        assert_eq!(emu.embedded_fallback, None, "pinned: no silent handler switch");
         let _ = emu.launch_rx.take().unwrap().recv();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9692,7 +9726,6 @@ mod tests {
         emu.loaded_key = Some(SNES_SECTION.to_string());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANNEX_HANDLER));
         emu.launch(&cfg, &game);
-        assert!(emu.embedded_fallback.is_none());
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
         assert!(res.is_err(), "a non-SNES file must be refused");
         let _ = std::fs::remove_dir_all(&dir);
@@ -10022,14 +10055,10 @@ mod tests {
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER), "32X: AruanGEN");
         emu.loaded_key = Some(DC_SECTION.to_string());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER), "DC: AruanGEN");
-        cfg.default_handlers.insert(DC_SECTION.to_string(), FLYCAST_HANDLER.to_string());
-        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(FLYCAST_HANDLER));
         emu.loaded_key = Some(PS2_SECTION.into());
         cfg.emulators.insert(ARUANPS2_HANDLER.into(), "scph10000.bin".into());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANPS2_HANDLER));
         assert_eq!(emu.setup_exe(&cfg), None);
-        cfg.default_handlers.insert(PS2_SECTION.into(), PCSX2_HANDLER.into());
-        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(PCSX2_HANDLER));
         assert_eq!(fallback_handler(PSP_SECTION), Some(ARUANPSP_HANDLER));
         assert!(is_builtin_handler(ARUANPSP_HANDLER));
         assert_eq!(embedded_handler(PSP_SECTION).unwrap().0, ARUANPSP_HANDLER);
@@ -10039,59 +10068,49 @@ mod tests {
     }
 
     #[test]
-    fn ps4_setup_offers_the_embedded_core_and_honours_the_selected_handler() {
+    fn xbox_and_legacy_dos_defaults_are_independent() {
         let mut cfg = settings::Emulation::default();
         let mut emu = EmuView::new();
-        emu.loaded_key = Some(PS4_SECTION.into());
-        let (core, _) = embedded_handler(PS4_SECTION).expect("AruanPS4 setup row");
-        let external = handler_spec(PS4_SECTION).unwrap().handler;
-        assert_eq!(core, ARUANPS4_HANDLER);
-        assert!(is_builtin_handler(core));
-        assert_eq!(external, SHADPS4_HANDLER);
-        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(external));
-        cfg.default_handlers.insert(PS4_SECTION.into(), core.into());
-        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(core));
-        assert_eq!(emu.setup_exe(&cfg), None);
-        cfg.default_handlers.insert(PS4_SECTION.into(), external.into());
-        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(external));
+        emu.loaded_key = Some(XBOX_SECTION.into());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANBOX_HANDLER));
+        assert!(emu.setup_exe(&cfg).is_none());
+        cfg.default_handlers.insert(XBOX_SECTION.into(), ARUANBOX_HANDLER.into());
+        cfg.default_handlers.insert(DOS_SECTION.into(), "aruanbox".into());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANBOX_HANDLER));
+        assert!(is_builtin_handler(ARUANBOX_HANDLER));
+        emu.loaded_key = Some(DOS_SECTION.into());
+        assert_eq!(emu.active_handler(&cfg).as_deref(), Some("aruandos"));
     }
 
+    /// The emulators our own cores replaced are gone: their sections offer
+    /// the built-in core only, and settings that still name one of them
+    /// start the built-in core.
     #[test]
-    fn wiiu_handler_is_opt_in_and_does_not_fall_back_on_error() {
-        let mut cfg = settings::Emulation::default();
-        let mut emu = EmuView::new();
-        emu.loaded_key = Some(WIIU_SECTION.into());
-        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(CEMU_HANDLER));
-        let (handler, _) = embedded_handler(WIIU_SECTION).unwrap();
-        assert_eq!(handler, ARUANGCX_HANDLER);
-        cfg.default_handlers.insert(WIIU_SECTION.into(), handler.into());
-        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGCX_HANDLER));
-        assert_eq!(emu.setup_exe(&cfg), None);
-        assert_eq!(external_fallback(Some(WIIU_SECTION)), None);
-    }
-
-    #[test]
-    fn gamecube_and_wii_default_to_gcx_and_keep_independent_overrides() {
-        let mut cfg = settings::Emulation::default();
-        let mut emu = EmuView::new();
-        emu.loaded_key = Some(GCN_SECTION.into());
-        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGCX_HANDLER));
-        assert!(is_builtin_handler(ARUANGCX_HANDLER));
-        assert_eq!(emu.setup_exe(&cfg), None);
-        assert_eq!(external_fallback(Some(GCN_SECTION)), None);
-        assert_eq!(external_fallback(Some(WII_SECTION)), None);
-        emu.loaded_key = Some(WII_SECTION.into());
-        assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGCX_HANDLER));
-        assert_eq!(emu.setup_exe(&cfg), None);
-        for key in [WII_SECTION, GCN_SECTION] {
-            let spec = handler_spec(key).unwrap();
-            assert_eq!(spec.section, key);
-            assert_eq!(spec.handler, DOLPHIN_HANDLER);
-            cfg.default_handlers.insert(spec.section.into(), spec.handler.into());
-            assert_eq!(emu.active_handler(&cfg).as_deref(), Some(DOLPHIN_HANDLER));
-            emu.loaded_key = Some(GCN_SECTION.into());
-            let expected = if key == WII_SECTION { ARUANGCX_HANDLER } else { DOLPHIN_HANDLER };
-            assert_eq!(emu.active_handler(&cfg).as_deref(), Some(expected));
+    fn replaced_emulators_hand_their_sections_to_our_cores() {
+        for (key, old, ours) in [
+            (PS2_SECTION, "pcsx2", ARUANPS2_HANDLER),
+            (WIIU_SECTION, "cemu", ARUANGCX_HANDLER),
+            (GCN_SECTION, "dolphin", ARUANGCX_HANDLER),
+            (WII_SECTION, "dolphin", ARUANGCX_HANDLER),
+            (DC_SECTION, "flycast", ARUANGEN_HANDLER),
+            (XBOX_SECTION, "xemu", ARUANBOX_HANDLER),
+            (PS4_SECTION, "shadps4", ARUANPS4_HANDLER),
+            (PSX_SECTION, "duckstation", ARUANPSX_HANDLER),
+        ] {
+            assert!(handler_spec(key).is_none(), "{key}");
+            assert!(handler_kind(Some(old)).is_none() && !is_builtin_handler(old), "{old}");
+            assert_eq!(fallback_handler(key), Some(ours), "{key}");
+            let mut cfg = settings::Emulation::default();
+            let mut emu = EmuView::new();
+            emu.loaded_key = Some(key.into());
+            assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ours), "{key}");
+            cfg.default_handlers.insert(key.into(), old.into());
+            cfg.emulators.insert(old.into(), "old.exe".into());
+            assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ours), "{key}");
+            assert_eq!(emu.setup_exe(&cfg), None, "{key}: a built-in core has no exe");
+        }
+        for key in [XENIA_SECTION, PS3_SECTION, SWITCH_SECTION] {
+            assert_eq!(handler_spec(key).map(|s| s.handler), fallback_handler(key), "{key} stays external");
         }
     }
 
@@ -10207,7 +10226,6 @@ mod tests {
         emu.loaded_key = Some(GBA_SECTION.to_string());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANNEX_HANDLER));
         emu.launch(&cfg, &game);
-        assert!(emu.embedded_fallback.is_none());
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
         assert!(res.is_err(), "a non-GBA file must be refused");
         let _ = std::fs::remove_dir_all(&dir);
@@ -10226,14 +10244,12 @@ mod tests {
         let mut emu = EmuView::new();
         emu.loaded_key = Some(GENESIS_SECTION.to_string());
         emu.launch(&cfg, &game);
-        assert!(emu.embedded_fallback.is_none());
         assert_eq!(emu.notice.as_deref(), Some("Preparing AruanGEN…"));
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
         assert!(res.is_err(), "a non-Genesis file must be refused");
         // Pinned to the built-in core: no fallback, the error is shown.
         cfg.default_handlers.insert(GENESIS_SECTION.to_string(), ARUANGEN_HANDLER.to_string());
         emu.launch(&cfg, &game);
-        assert_eq!(emu.embedded_fallback, None);
         let _ = emu.launch_rx.take().expect("worker started").recv().unwrap();
         // The stats overlay names the core.
         let s = Session::Md(genesis::Session::dummy(game.clone()));
@@ -10258,7 +10274,6 @@ mod tests {
         let mut emu = EmuView::new();
         emu.loaded_key = Some(SEGA32X_SECTION.to_string());
         emu.launch(&cfg, &md);
-        assert!(emu.embedded_fallback.is_none());
         assert_eq!(emu.notice.as_deref(), Some("Preparing AruanGEN…"));
         let res = emu.launch_rx.take().expect("worker started").recv().unwrap();
         assert!(res.is_err(), "a Mega Drive image is not the 32X core's");
@@ -10277,7 +10292,6 @@ mod tests {
         // Pinned to the built-in core: no fallback, the error is shown.
         cfg.default_handlers.insert(SEGA32X_SECTION.to_string(), ARUANGEN_HANDLER.to_string());
         emu.launch(&cfg, &md);
-        assert_eq!(emu.embedded_fallback, None);
         let _ = emu.launch_rx.take().expect("worker started").recv().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10287,7 +10301,6 @@ mod tests {
         assert_eq!(fallback_handler(SATURN_SECTION), Some(ARUANGEN_HANDLER));
         assert_eq!(embedded_handler(SATURN_SECTION), Some((ARUANGEN_HANDLER, "AruanGEN")));
         assert!(handler_spec(SATURN_SECTION).is_none());
-        assert_eq!(external_fallback(Some(SATURN_SECTION)), None);
         // Built-in row + the external row with its core selector.
         assert_eq!(card_body_h(SATURN_SECTION), 136.0);
         let dir = std::env::temp_dir().join(format!("aes_sat_launch_{}", std::process::id()));
@@ -10300,16 +10313,14 @@ mod tests {
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER));
         assert_eq!(emu.setup_exe(&cfg), None, "a built-in core has no exe");
         emu.launch(&cfg, &chd);
-        assert!(emu.embedded_fallback.is_none());
         assert_eq!(emu.notice, None, "no launch text over the carousel");
         let e = emu.launch_rx.take().expect("worker started").recv().unwrap().err().expect(".chd refused");
         assert!(e.contains("AruanGEN"), "{e}");
         // Pinned to the built-in core: no fallback, the error is shown.
         cfg.default_handlers.insert(SATURN_SECTION.to_string(), ARUANGEN_HANDLER.to_string());
         emu.launch(&cfg, &chd);
-        assert_eq!(emu.embedded_fallback, None);
         let e = emu.launch_rx.take().expect("worker started").recv().unwrap().err().unwrap();
-        emu.load_failed(&cfg, e.clone());
+        emu.load_failed(e.clone());
         assert_eq!(emu.notice.as_deref(), Some(e.as_str()));
         // In-process like the other embedded cores.
         emu.session = Some(Session::Sat(saturn::Session::dummy(chd.clone())));
@@ -10321,41 +10332,24 @@ mod tests {
     }
 
     #[test]
-    fn dc_defaults_to_embedded_gen_with_flycast_fallback() {
+    fn dc_runs_in_the_embedded_gen_and_reports_what_it_refuses() {
         assert_eq!(fallback_handler(DC_SECTION), Some(ARUANGEN_HANDLER));
         assert_eq!(embedded_handler(DC_SECTION), Some((ARUANGEN_HANDLER, "AruanGEN")));
-        assert_eq!(handler_spec(DC_SECTION).map(|s| s.handler), Some(FLYCAST_HANDLER));
-        assert_eq!(external_fallback(Some(DC_SECTION)), Some(FLYCAST_HANDLER));
-        for key in [GENESIS_SECTION, SEGA32X_SECTION, NES_SECTION, THREE_DS_SECTION, FBN_SECTION] {
-            assert_eq!(external_fallback(Some(key)), None, "{key}");
-        }
         let dir = std::env::temp_dir().join(format!("aes_dc_launch_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let chd = dir.join("game.chd");
         std::fs::write(&chd, b"not ours").unwrap();
-        let mut cfg = settings::Emulation::default();
+        let cfg = settings::Emulation::default();
         let mut emu = EmuView::new();
         emu.loaded_key = Some(DC_SECTION.to_string());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANGEN_HANDLER));
         assert_eq!(emu.setup_exe(&cfg), None, "a built-in core has no exe");
-        // Resolve "no Flycast installed" so a fallback can't spawn a real
-        // one on a machine that has it.
-        let no_flycast = |emu: &mut EmuView| {
-            emu.setup_exe_key = format!("{FLYCAST_HANDLER}|");
-            emu.setup_exe = None;
-        };
         emu.launch(&cfg, &chd);
-        assert_eq!(emu.embedded_fallback.as_deref(), Some(chd.as_path()));
         assert_eq!(emu.notice, None, "no launch text over the carousel");
         let e = emu.launch_rx.take().expect("worker started").recv().unwrap().err().expect(".chd refused");
-        no_flycast(&mut emu);
-        emu.load_failed(&cfg, e);
-        assert_eq!(emu.embedded_fallback, None, "the fallback fired");
-        assert!(
-            emu.notice.as_deref().is_some_and(|n| n.contains("Flycast")),
-            "the launch went on to Flycast: {:?}",
-            emu.notice
-        );
+        emu.load_failed(e.clone());
+        assert!(e.contains(".chd"), "{e}");
+        assert_eq!(emu.notice.as_deref(), Some(e.as_str()));
         // A .gdi the core can't boot: the session comes back at once and
         // the refusal arrives from its worker.
         let gdi = dir.join("broken.gdi");
@@ -10376,17 +10370,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(!s.game_loaded());
-        let e = s.load_error().expect("a broken disc is refused (→ Flycast)");
+        let e = s.load_error().expect("a broken disc is refused");
         drop(s);
-        no_flycast(&mut emu);
-        emu.load_failed(&cfg, e);
-        assert!(emu.notice.as_deref().is_some_and(|n| n.contains("Flycast")), "{:?}", emu.notice);
-        // Pinned to the built-in core: no fallback, the error is shown.
-        cfg.default_handlers.insert(DC_SECTION.to_string(), ARUANGEN_HANDLER.to_string());
-        emu.launch(&cfg, &chd);
-        assert_eq!(emu.embedded_fallback, None);
-        let e = emu.launch_rx.take().expect("worker started").recv().unwrap().err().unwrap();
-        emu.load_failed(&cfg, e.clone());
+        emu.load_failed(e.clone());
         assert_eq!(emu.notice.as_deref(), Some(e.as_str()));
         // In-process like the other embedded cores: savestate slots, no
         // input tunnel, the stats overlay names the core and its renderer.
@@ -10436,7 +10422,6 @@ mod tests {
         emu.loaded_key = Some(N64_SECTION.to_string());
         assert_eq!(emu.active_handler(&cfg).as_deref(), Some(ARUANNEX_HANDLER));
         emu.launch(&cfg, &game);
-        assert!(emu.embedded_fallback.is_none());
         assert_eq!(emu.notice, None, "no launch text over the carousel");
         let mut s = emu
             .launch_rx
@@ -10445,14 +10430,14 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(1))
             .unwrap()
             .expect("the session starts before the ROM is read");
-        assert!(!s.game_loaded(), "the fallback stays armed while the worker loads");
+        assert!(!s.game_loaded());
         let t = std::time::Instant::now();
         while !s.finished() {
             assert!(t.elapsed() < std::time::Duration::from_secs(10));
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let e = s.load_error().expect("a non-N64 file must be refused");
-        emu.load_failed(&cfg, e.clone());
+        emu.load_failed(e.clone());
         assert_eq!(emu.notice.as_deref(), Some(e.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10494,9 +10479,11 @@ mod tests {
     fn handler_card_reserves_only_available_rows() {
         assert_eq!(card_body_h(THREE_DS_SECTION), 136.0);
         assert_eq!(card_body_h(FBN_SECTION), 136.0);
-        assert_eq!(card_body_h(PSX_SECTION), 300.0);
-        // DC: the plain Flycast row + the AruanGEN row.
-        assert_eq!(card_body_h(DC_SECTION), 196.0 + 104.0);
+        for key in [PSX_SECTION, PS2_SECTION, PS4_SECTION, GCN_SECTION, WII_SECTION, WIIU_SECTION, DC_SECTION] {
+            assert_eq!(card_body_h(key), 136.0, "{key}");
+        }
+        assert_eq!(card_body_h(XBOX_SECTION), 136.0 + xbox::system::HEIGHT);
+        assert_eq!(card_body_h(PS3_SECTION), 196.0);
         assert_eq!(card_body_h("NOPE"), 74.0);
     }
 
@@ -10818,17 +10805,26 @@ mod tests {
 
 
 fn session_input(ui: &mut egui::Ui, emu: &mut EmuView, cfg: &mut settings::Emulation, playing: bool, comparing: bool) {
+    if let Some(Session::Xbox(xb)) = emu.session.as_mut() {
+        xb.input(ui, playing, &mut emu.pad_note);
+    }
     if let Some(Session::Ps4(ps)) = emu.session.as_mut() {
-        if let Some(n) = ps.gamepad.pump() {
+        if let Some(n) = ps.gamepad.pump().or_else(|| ps.take_notice()) {
             emu.pad_note = Some((n, std::time::Instant::now()));
         }
         if playing {
-            let (left, right) = ps.gamepad.sticks();
-            ps.pad(pad_keys(ui).0 | ps.gamepad.dualshock_buttons(), left, right);
-            if ui.input(|i| i.key_pressed(egui::Key::F9)) {
-                ps.request_dump();
+            let buttons = pad_keys(ui).0 | ps.gamepad.dualshock_buttons();
+            if ps.type_text(ui, buttons) {
+                // The game gets nothing while it waits for a text.
+                ps.pad(0, [0.; 2], [0.; 2]);
+            } else {
+                let (left, right) = ps.gamepad.sticks();
+                ps.pad(ps.fresh(buttons), left, right);
+                if ui.input(|i| i.key_pressed(egui::Key::F9)) {
+                    ps.request_dump();
+                }
+                consume_pad_keys(ui);
             }
-            consume_pad_keys(ui);
         } else {
             ps.pad(0, [0.; 2], [0.; 2]);
         }

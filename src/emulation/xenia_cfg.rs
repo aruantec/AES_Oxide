@@ -528,7 +528,7 @@ fn field(sec: &str, key: &str) -> Option<&'static Field> {
 }
 
 // ------------------------------------------------------------------
-// GPU adapter list (ShadPs4HardwareEnumeration — DXGI path): index 0
+// GPU adapter list (DXGI path): index 0
 // is "Auto Select" (-1), then one entry per non-virtual adapter.
 // ------------------------------------------------------------------
 #[cfg(windows)]

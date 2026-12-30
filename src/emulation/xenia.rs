@@ -124,7 +124,7 @@ const SUSPEND_ACCESS: PROCESS_ACCESS_RIGHTS =
 
 /// Env hints applied to every spawned child — a captured window is
 /// cloaked and never holds OS focus, so SDL-based exes (decomp ports,
-/// shadPS4, Flycast…) must be told to keep polling input anyway.
+/// Eden…) must be told to keep polling input anyway.
 /// `SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS` is the gamepad gate (both
 /// SDL2 and SDL3 read this name); the minimize hints keep SDL from
 /// iconifying on focus loss (Lacrima sets the same).
@@ -209,19 +209,11 @@ struct Shared {
 
 /// Which emulator a session wraps — controls the CLI args and the
 /// window-resolution heuristics (Xenia's render surface is a
-/// `temp_d3d_window` child; Flycast/xemu's is the main SDL window;
-/// RPCS3's is the Qt `gs_frame` window).
+/// `temp_d3d_window` child; RPCS3's is the Qt `gs_frame` window).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Xenia,
-    Flycast,
-    Xemu,
     Rpcs3,
-    Shadps4,
-    DuckStation,
-    Pcsx2,
-    Dolphin,
-    Cemu,
     Eden,
     /// A re/decomp PC port — a native game exe spawned bare (no CLI
     /// args, cwd = the install dir). Window resolution spans the
@@ -314,13 +306,12 @@ impl Session {
                 .map(|d| d.to_path_buf())
                 .unwrap_or_default()
         };
-        // shadPS4's stdout goes to a launch transcript the worker
-        // scans for [Core.Linker] before resolving the render window
-        // (WaitForCoreLinkerOutputAsync).
+        // Eden's stdout goes to a launch transcript the worker scans
+        // for "RenderReady" before resolving the render window.
         let mut transcript: Option<PathBuf> = None;
         let mut cmd = Command::new(&exe_path);
         // Bundled-lib shim dir: `<exe>/lib` is searched first when it
-        // exists — covers distro gaps like libGLU (Cemu) without
+        // exists — covers distro gaps like libGLU without
         // needing system packages.
         #[cfg(not(windows))]
         {
@@ -337,107 +328,6 @@ impl Session {
             Kind::Rpcs3 => {
                 ensure_rpcs3_pause_fix(&work_dir);
                 cmd.arg("--no-gui").arg(ps3_boot_path(game));
-            }
-            // shadPS4: `-g <game> -f false` — the launcher would ignore
-            // the game path (ResolveShadPs4ExecutablePath upgrades a
-            // qtlauncher selection to the sibling core exe). The user
-            // dir is forced portable (`<exe dir>/user` gets SHADPS4_
-            // USER_DIR + APPDATA/LOCALAPPDATA/XDG_*) so patches and
-            // cheats land in a known place, and stdout/stderr go to a
-            // transcript the worker scans for [Core.Linker] — Lacrima's
-            // WaitForCoreLinkerOutput gate before capture resolution.
-            Kind::Shadps4 => {
-                let user = crate::emulation::shadps4::user_dir(&work_dir);
-                let _ = std::fs::create_dir_all(&user);
-                crate::emulation::shadps4::ensure_background_input(&work_dir);
-                cmd.env("SHADPS4_USER_DIR", &user)
-                    .env("APPDATA", &user)
-                    .env("LOCALAPPDATA", &user)
-                    .env("XDG_CONFIG_HOME", &user)
-                    .env("XDG_DATA_HOME", &user);
-                cmd.arg("-g")
-                    .arg(crate::emulation::shadps4::resolve_game_path(game))
-                    .arg("-f")
-                    .arg("false");
-                let log_dir = user.join("log");
-                let _ = std::fs::create_dir_all(&log_dir);
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                let tp = log_dir.join(format!("shadps4_launch_{nanos:x}.log"));
-                if let Ok(out) = std::fs::File::create(&tp) {
-                    if let Ok(err) = out.try_clone() {
-                        cmd.stdout(std::process::Stdio::from(out))
-                            .stderr(std::process::Stdio::from(err));
-                        transcript = Some(tp);
-                    }
-                }
-                // shadPS4's exe is console-subsystem — spawned from a
-                // GUI process Windows allocates it a console window
-                // (the "command window"). CREATE_NO_WINDOW suppresses
-                // the allocation; the transcript above keeps the log.
-                // (Lacrima achieves the same via `cmd /d /c` +
-                // CreateNoWindow.)
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-                }
-            }
-            // DuckStation: `-batch -nofullscreen -nogui -- <rom>` —
-            // switches before `--`, the image path after so the
-            // filename can't parse as an option (DuckStationHandler's
-            // BuildStartInfo). portable.txt forces portable mode
-            // (settings.ini beside the exe) and PauseOnFocusLoss must
-            // be off — a hidden window never gets focus.
-            Kind::DuckStation => {
-                ensure_duckstation_setup(&work_dir);
-                cmd.arg("-batch")
-                    .arg("-nofullscreen")
-                    .arg("-nogui")
-                    .arg("--")
-                    .arg(game);
-            }
-            // PCSX2: `-batch -nogui -portable <rom>` — no `--`
-            // separator (Pcsx2Handler's BuildStartInfo); -portable
-            // keeps `inis/` beside the exe. PauseOnFocusLoss is
-            // forced off — a hidden window never gets focus.
-            Kind::Pcsx2 => {
-                ensure_pcsx2_pause_fix(&work_dir);
-                cmd.arg("-batch").arg("-nogui").arg("-portable").arg(game);
-            }
-            // Dolphin: `-u <exe dir>/User -b -e <rom>`
-            // (DolphinHandler's BuildStartInfo) — -u forces the
-            // portable user dir under the managed install, -b is
-            // batch mode (quit with the game). No -f: the window is
-            // hidden/cloaked anyway. PauseOnFocusLost/SkipNKitWarning/
-            // EnableCheats land in the portable Dolphin.ini first —
-            // a hidden window never gets focus.
-            Kind::Dolphin => {
-                let user = ensure_dolphin_setup(&work_dir);
-                cmd.arg("-u").arg(&user).arg("-b").arg("-e").arg(game);
-            }
-            // Cemu: `-g <rom>` (CemuHandler's BuildStartInfo minus
-            // the Cemu 1.x `-c/-mlc` flags — 2.x's LaunchSettings has
-            // no -c and parses `-mlc` as `-m lc`). Portable mode in
-            // 2.x is runtime-detected: a `portable/` dir next to the
-            // exe redirects settings.xml/log.txt/mlc01 into it
-            // (CemuPathsService's same check). No -f: the window is
-            // hidden/cloaked anyway, and the fullscreen scaling
-            // workaround only matters there. The transcript carries
-            // the exe dir — the worker watches portable/log.txt +
-            // log.txt for "------- Run title -------"
-            // (WaitForRenderReadyLogAsync / ResolveCemuLogFilePath).
-            Kind::Cemu => {
-                ensure_cemu_setup(&work_dir);
-                transcript = Some(work_dir.clone());
-                // -f launches the game fullscreen — hides the wx
-                // menubar in the compositor (Windows stays windowed:
-                // its window is cloaked anyway).
-                #[cfg(not(windows))]
-                cmd.arg("-f");
-                cmd.arg("-g").arg(game);
             }
             // Eden (EdenHandler.BuildStartInfo): the cli frontend
             // gets `--config <qt-config.ini> -g <rom>`; the Qt gui
@@ -496,19 +386,6 @@ impl Session {
                 }
                 cmd.arg("-g").arg(game);
             }
-            // xemu mounts disc images via -dvd_path (XemuHandler's
-            // BuildStartInfo); other file types pass bare.
-            Kind::Xemu
-                if matches!(
-                    game.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.to_lowercase())
-                        .as_deref(),
-                    Some("iso") | Some("xiso")
-                ) =>
-            {
-                cmd.arg("-dvd_path").arg(game);
-            }
             // Xenia on Linux: --fullscreen hides the ImGui menu bar
             // (the nested compositor is a real display it can
             // fullscreen onto — Windows stays windowed since the window
@@ -542,28 +419,9 @@ impl Session {
                     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
                 }
             }
-            _ => {
-                cmd.arg(game);
-            }
         }
         if let Some(xuid) = profile_xuid.filter(|_| kind == Kind::Xenia) {
             cmd.arg(format!("--logged_profile_slot_0_xuid={xuid:016X}"));
-        }
-        if kind == Kind::Xemu {
-            // Linux: -full-screen makes xemu fullscreen onto the nested
-            // compositor's output — its display fills the captured
-            // frame instead of staying a windowed layout with the
-            // canvas inset under the menubar (it ignored our
-            // compositor-initiated fullscreen configure). Windows
-            // stays windowed — WGC captures the hidden window.
-            #[cfg(not(windows))]
-            cmd.arg("-full-screen");
-            // The captured window is hidden and unfocused — xemu must
-            // capture controller input in the background or the game
-            // gets no pad input at all (Lacrima's
-            // EnsureBackgroundInputCaptureEnabled). Same mechanism
-            // hides the in-frame menubar and the first-run welcome.
-            ensure_xemu_settings(&work_dir);
         }
         // A cloaked/parked window never holds OS focus (and the
         // watchdog reclaims it to the app every sweep) — SDL children
@@ -644,7 +502,7 @@ impl Session {
         // On Linux, route emulator stdout/stderr to a transcript —
         // without it, "Failed to initialize GTK+" and friends are
         // invisible. Skip kinds that already own a transcript
-        // (e.g. shadPS4).
+        // (e.g. Eden).
         #[cfg(not(windows))]
         if transcript.is_none() {
             let log_path = crate::settings::data_root()
@@ -924,7 +782,7 @@ impl Session {
     /// the frame is the window's visible bounds (DWMWA_EXTENDED_
     /// FRAME_BOUNDS — what WGC captures) and the offset is the
     /// client's origin within it. Kinds on the cloak-only prep path
-    /// (Decomp/Dolphin/Cemu/Eden) keep their caption, so the frame
+    /// (Decomp/Eden) keep their caption, so the frame
     /// carries a title bar the draw must crop out and the input
     /// tunnel must offset past — without SetWindowPos/SetWindowLongPtr
     /// calls into a possibly-busy game thread (why those kinds skip
@@ -1049,80 +907,6 @@ fn set_process_suspended(pid: u32, on: bool) -> bool {
     }
 }
 
-/// Launcher-managed xemu.toml settings — patched next to the exe on
-/// every launch (Lacrima's EnsureBackgroundInputCaptureEnabled,
-/// extended). `background_input_capture` keeps the pad alive while
-/// the window is hidden/unfocused; `show_menubar` hides xemu's
-/// in-frame ImGui menubar (unreachable through capture anyway);
-/// `show_welcome` skips the first-run welcome screen, which would
-/// stall a launch on an unclickable dialog.
-const XEMU_SETTINGS: &[(&str, &str, &str)] = &[
-    ("input", "background_input_capture", "true"),
-    ("display.ui", "show_menubar", "false"),
-    ("general", "show_welcome", "false"),
-];
-
-/// Set `section.key = value` in xemu.toml — replaces the key in place
-/// when it exists inside its section, inserts it right after the
-/// section header, or appends `[section]\nkey = value` at EOF.
-fn toml_set(content: &str, section: &str, key: &str, value: &str) -> String {
-    let header = format!("[{section}]");
-    let mut out = String::with_capacity(content.len() + 64);
-    let mut in_sec = false;
-    let mut wrote = false;
-    for line in content.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            // Leaving the target section without having seen the key
-            // — insert just before the next header.
-            if in_sec && !wrote {
-                out.push_str(&format!("{key} = {value}\n"));
-                wrote = true;
-            }
-            in_sec = t.eq_ignore_ascii_case(&header);
-        } else if in_sec
-            && !wrote
-            && t.find('=')
-                .is_some_and(|eq| t[..eq].trim().eq_ignore_ascii_case(key))
-        {
-            out.push_str(&format!("{key} = {value}\n"));
-            wrote = true;
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    if !wrote {
-        if in_sec {
-            // The section runs to EOF.
-            out.push_str(&format!("{key} = {value}\n"));
-        } else {
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(&format!("{header}\n{key} = {value}\n"));
-        }
-    }
-    out
-}
-
-/// Apply `XEMU_SETTINGS` to `xemu.toml` next to the launcher —
-/// created when absent (xemu would write defaults over the top).
-fn ensure_xemu_settings(launcher_dir: &Path) {
-    let path = launcher_dir.join("xemu.toml");
-    let content = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut updated = content.clone();
-    for (sec, key, val) in XEMU_SETTINGS {
-        updated = toml_set(&updated, sec, key, val);
-    }
-    if updated != content {
-        let _ = std::fs::write(&path, updated);
-    }
-}
-
 /// Rpcs3Handler's EnsurePauseOnFocusLossDisabled: the captured window
 /// is hidden/unfocused, so "Pause emulation on RPCS3 focus loss"
 /// would freeze the game — force it off in config.yml (the GUI
@@ -1152,153 +936,6 @@ fn ensure_rpcs3_pause_fix(launcher_dir: &Path) {
             let _ = std::fs::write(&path, updated);
         }
     }
-}
-
-/// DuckStationHandler's EnsurePortableModeMarker +
-/// EnsurePauseOnFocusLossDisabled: `portable.txt` beside the exe
-/// keeps all state in the install dir, and pause-on-focus-loss must
-/// be off or the hidden window freezes the game.
-fn ensure_duckstation_setup(exe_dir: &Path) {
-    let _ = std::fs::write(exe_dir.join("portable.txt"), b"");
-    let ini = exe_dir.join("settings.ini");
-    let Ok(content) = std::fs::read_to_string(&ini) else {
-        return;
-    };
-    let mut out = String::with_capacity(content.len());
-    let mut dirty = false;
-    for line in content.lines() {
-        if line
-            .trim_start()
-            .to_lowercase()
-            .starts_with("pauseonfocusloss")
-            && line.contains('=')
-        {
-            if line.trim() != "PauseOnFocusLoss = false" {
-                out.push_str("PauseOnFocusLoss = false");
-                dirty = true;
-            } else {
-                out.push_str(line);
-            }
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    if dirty {
-        let _ = std::fs::write(&ini, out);
-    }
-}
-
-/// Pcsx2Handler's EnsurePauseOnFocusLossDisabled — `-portable` puts
-/// settings in `<exe dir>/inis/PCSX2.ini`; a hidden window never gets
-/// focus, so pause-on-focus-loss would freeze the game.
-fn ensure_pcsx2_pause_fix(exe_dir: &Path) {
-    let ini = exe_dir.join("inis").join("PCSX2.ini");
-    let Ok(content) = std::fs::read_to_string(&ini) else {
-        return;
-    };
-    let mut out = String::with_capacity(content.len());
-    let mut dirty = false;
-    for line in content.lines() {
-        if line
-            .trim_start()
-            .to_lowercase()
-            .starts_with("pauseonfocusloss")
-            && line.contains('=')
-        {
-            if line.trim() != "PauseOnFocusLoss = false" {
-                out.push_str("PauseOnFocusLoss = false");
-                dirty = true;
-            } else {
-                out.push_str(line);
-            }
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    if dirty {
-        let _ = std::fs::write(&ini, out);
-    }
-}
-
-/// DolphinHandler's ApplyDolphinLaunchConfigOverrides — the portable
-/// `-u` user dir under the managed install is the only config root we
-/// touch (Lacrima also writes `Documents\Dolphin Emulator`; portable
-/// mode keeps everything beside the exe). PauseOnFocusLost must be
-/// off — a hidden window never gets focus.
-fn ensure_dolphin_setup(exe_dir: &Path) -> PathBuf {
-    let user = exe_dir.join("User");
-    let ini = user.join("Config").join("Dolphin.ini");
-    if let Some(d) = ini.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    set_ini_key(&ini, "Interface", "PauseOnFocusLost", "False");
-    set_ini_key(&ini, "Interface", "SkipNKitWarning", "True");
-    set_ini_key(&ini, "Core", "EnableCheats", "True");
-    // Lacrima doesn't ship this one, but the capture window never
-    // takes focus — without it Dolphin ignores the gamepad entirely
-    // while unfocused (Controller settings → "Background Input").
-    // Lives under [Input], not [Interface] (MAIN_INPUT_BACKGROUND_INPUT).
-    set_ini_key(&ini, "Input", "BackgroundInput", "True");
-    user
-}
-
-/// Cemu 2.x has no `-c` config flag — portable mode is detected at
-/// runtime: a `portable/` directory (or settings.xml) beside
-/// `Cemu.exe` redirects settings.xml/log.txt/mlc01/controllerProfiles
-/// into it (CemuPathsService's ResolveUserDataDirectory). Creating
-/// the dir is all the "setup" a launch needs.
-fn ensure_cemu_setup(exe_dir: &Path) {
-    let _ = std::fs::create_dir_all(exe_dir.join("portable"));
-    #[cfg(not(windows))]
-    {
-        // Cemu's "Getting started" wizard only runs while settings.xml
-        // is missing — an undismissable blocker under the compositor.
-        // Seed the portable copy from the user's real config (game
-        // paths + tuned settings carry over), or a minimal valid file.
-        let settings = exe_dir.join("portable").join("settings.xml");
-        if !settings.exists() {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_default()
-                .join(".config")
-                .join("Cemu")
-                .join("settings.xml");
-            let mlc = exe_dir.join("portable").join("mlc01");
-            let body = std::fs::read_to_string(&home).unwrap_or_else(|_| {
-                format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<content>\n</content>\n"
-                )
-            });
-            let body = if body.contains("<mlc_path></mlc_path>") {
-                body.replace(
-                    "<mlc_path></mlc_path>",
-                    &format!("<mlc_path>{}</mlc_path>", mlc.display()),
-                )
-            } else {
-                body
-            };
-            let _ = std::fs::write(&settings, body);
-        }
-    }
-}
-
-/// CemuHandler's ResolveCemuLogFilePath candidates for a spawn at
-/// `exe_dir`: portable-mode log first (what our `-g` launch writes),
-/// then the exe dir, then the %APPDATA% fallback for un-portable
-/// configured exes.
-#[cfg(windows)]
-fn cemu_log_candidates(exe_dir: &Path) -> [PathBuf; 3] {
-    [
-        exe_dir.join("portable").join("log.txt"),
-        exe_dir.join("log.txt"),
-        std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join("Cemu")
-            .join("log.txt"),
-    ]
 }
 
 /// EdenHandler.BuildStartInfo — a configured `eden.exe` launches
@@ -1486,57 +1123,6 @@ fn eden_render_ready(transcript: Option<&Path>, pos: &mut u64) -> bool {
         .contains("renderready")
 }
 
-/// Set `key = value` inside `[section]` of an ini — add the section
-/// when missing (TrySetDolphinIniValue/TrySetDolphinCoreIniValue).
-fn set_ini_key(path: &Path, section: &str, key: &str, value: &str) {
-    let header = format!("[{section}]");
-    let mut lines: Vec<String> = match std::fs::read_to_string(path) {
-        Ok(c) => c.lines().map(str::to_string).collect(),
-        Err(_) => vec![header.clone()],
-    };
-    let new_line = format!("{key} = {value}");
-    let mut dirty = false;
-    // Replace every in-section key line (Dolphin can emit dupes).
-    let mut in_section = false;
-    let mut found = false;
-    for line in &mut lines {
-        let t = line.trim_start();
-        if t.starts_with('[') {
-            in_section = t.eq_ignore_ascii_case(&header);
-            continue;
-        }
-        if in_section
-            && line.contains('=')
-            && t.get(..key.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(key))
-        {
-            found = true;
-            if t != new_line {
-                *line = new_line.clone();
-                dirty = true;
-            }
-        }
-    }
-    if !found {
-        let mut at = lines
-            .iter()
-            .position(|l| l.trim().eq_ignore_ascii_case(&header))
-            .map(|i| i + 1);
-        if at.is_none() {
-            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                lines.push(String::new());
-            }
-            lines.push(header);
-            at = Some(lines.len());
-        }
-        lines.insert(at.unwrap_or(lines.len()), new_line);
-        dirty = true;
-    }
-    if dirty {
-        let _ = std::fs::write(path, lines.join("\n") + "\n");
-    }
-}
-
 /// Folder ROM → its EBOOT.BIN boot target
 /// (Ps3InstalledGameHelper.GetPreferredBootPath); files pass through.
 fn ps3_boot_path(game: &Path) -> PathBuf {
@@ -1607,11 +1193,6 @@ fn worker_main(
 
     // 1. Resolve the render window (Lacrima: up to 240 attempts at
     //    50ms — Xenia creates the d3d window lazily on game boot).
-    //    xemu additionally requires the same candidate to win 3
-    //    consecutive polls (ResolveCaptureTargetAsync's stable
-    //    attempts) so a splash/transition window isn't captured, and
-    //    gets Lacrima's 1500ms CaptureStartupDelay before we start
-    //    looking — its early boot windows aren't the render surface.
     //
     //    HideUntilCaptured: every top-level window the process spawns
     //    is parked (offscreen, 0% opacity) on the poll after it
@@ -1622,35 +1203,17 @@ fn worker_main(
         std::collections::HashMap::new();
     // Pre-dated so the first sweep attaches consoles immediately.
     let mut console_t = Instant::now() - Duration::from_secs(1);
-    // Lacrima's CaptureStartupDelayMs — xemu waits 1500ms for its
-    // early boot windows, RPCS3 2500ms (the gs_frame takes longer).
+    // Lacrima's CaptureStartupDelayMs — RPCS3 waits 2500ms (the
+    // gs_frame takes long to appear).
     // RPCS3 sweeps at 25ms instead of 100ms so a freshly-spawned Qt
     // window is cloaked within a frame or two — it must stay
     // invisible from spawn to capture.
     let delay = match kind {
-        Kind::Xemu => 1500,
         Kind::Rpcs3 => 2500,
-        // CaptureStartupDelayMs = 120/200 — the Qt emulators' early
-        // windows settle fast.
-        Kind::DuckStation => 120,
-        Kind::Pcsx2 => 200,
-        // Dolphin's CaptureStartupDelayMs — its Qt shell churns
-        // through several windows before the render surface exists.
-        Kind::Dolphin => 1800,
-        Kind::Cemu | Kind::Eden => 250,
+        Kind::Eden => 250,
         _ => 0,
     };
-    let poll = if matches!(
-        kind,
-        Kind::Rpcs3
-            | Kind::Shadps4
-            | Kind::DuckStation
-            | Kind::Pcsx2
-            | Kind::Dolphin
-            | Kind::Cemu
-            | Kind::Eden
-            | Kind::Decomp
-    ) {
+    let poll = if matches!(kind, Kind::Rpcs3 | Kind::Eden | Kind::Decomp) {
         25
     } else {
         100
@@ -1675,87 +1238,6 @@ fn worker_main(
         std::thread::sleep(Duration::from_millis(poll));
         waited += poll;
     }
-    // WaitForCoreLinkerOutputAsync — shadPS4's stdout transcript
-    // emits `[Core.Linker]` once the game's modules are linked; the
-    // SDL render window before that is a loader surface, not the
-    // game. Up to 45s, sweeping every 50ms so the early window stays
-    // cloaked the whole wait.
-    if kind == Kind::Shadps4 {
-        if let Some(tp) = &transcript {
-            let deadline = Instant::now() + Duration::from_secs(45);
-            let mut pos = 0u64;
-            let mut hit = false;
-            while Instant::now() < deadline && !hit {
-                if stop.load(Ordering::Relaxed) || !alive(proc) {
-                    break;
-                }
-                sweep_hide(
-                    &win_pids(pid, kind, match_root),
-                    HWND::default(),
-                    &mut hidden,
-                    kind,
-                    app_hwnd,
-                    &mut console_t,
-                );
-                if let Ok(meta) = std::fs::metadata(tp) {
-                    if meta.len() < pos {
-                        pos = 0;
-                    }
-                    if meta.len() > pos {
-                        use std::io::{Read, Seek};
-                        if let Ok(mut f) = std::fs::File::open(tp) {
-                            let _ = f.seek(std::io::SeekFrom::Start(pos));
-                            let mut buf = Vec::new();
-                            let _ = f.read_to_end(&mut buf);
-                            pos += buf.len() as u64;
-                            let text = String::from_utf8_lossy(&buf);
-                            hit = text
-                                .lines()
-                                .any(|l| l.to_lowercase().contains("core.linker"));
-                        }
-                    }
-                }
-                if !hit {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-        }
-    }
-    // CemuHandler.WaitForRenderReadyLogAsync — Cemu's shell windows
-    // appear long before the render surface, so resolution waits on
-    // the emulator's own log.txt for "------- Run title -------"
-    // (90s cap, 100ms polls, cloaking so the shell stays hidden the
-    // whole wait). transcript carries the exe dir — portable mode
-    // writes portable/log.txt, a 1.x/non-portable exe writes
-    // log.txt or %APPDATA%/Cemu/log.txt (ResolveCemuLogFilePath).
-    if kind == Kind::Cemu {
-        if let Some(dir) = &transcript {
-            let logs = cemu_log_candidates(dir);
-            let deadline = Instant::now() + Duration::from_secs(90);
-            while Instant::now() < deadline {
-                if stop.load(Ordering::Relaxed) || !alive(proc) {
-                    break;
-                }
-                sweep_hide(
-                    &win_pids(pid, kind, match_root),
-                    HWND::default(),
-                    &mut hidden,
-                    kind,
-                    app_hwnd,
-                    &mut console_t,
-                );
-                let ready = logs.iter().any(|p| {
-                    std::fs::read_to_string(p)
-                        .map(|t| t.to_lowercase().contains("run title"))
-                        .unwrap_or(false)
-                });
-                if ready {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-    }
     let mut hwnd = HWND::default();
     let mut stable_hwnd = HWND::default();
     let mut stable_count = 0u32;
@@ -1763,41 +1245,21 @@ fn worker_main(
     // whether its 16:9 capture geometry has been applied yet.
     let mut rpcs3_geom = false;
     let mut rpcs3_size = (0i32, 0i32);
-    // Dolphin's/Cemu's gates count same-hwnd-AND-size polls (their
-    // Qt windows resize through boot) — tracked separately from
-    // rpcs3's.
+    // Decomp's gate counts same-hwnd-AND-size polls — tracked
+    // separately from rpcs3's.
     let mut stable_size = (0i32, 0i32);
     // 25ms polls for the Qt emulators keep the cloak gap sub-frame;
     // other kinds sweep at 50ms (window flash isn't an issue once
-    // captured). Dolphin joins — its Qt shell otherwise flashes the
-    // launcher window before capture takes over.
-    let poll = if matches!(
-        kind,
-        Kind::Rpcs3
-            | Kind::Shadps4
-            | Kind::DuckStation
-            | Kind::Pcsx2
-            | Kind::Dolphin
-            | Kind::Cemu
-            | Kind::Eden
-            | Kind::Decomp
-    ) {
+    // captured).
+    let poll = if matches!(kind, Kind::Rpcs3 | Kind::Eden | Kind::Decomp) {
         25
     } else {
         50
     };
-    // Dolphin/Cemu get Lacrima's 400×50ms resolve budget — their
-    // render windows appear late after a long Qt boot (Cemu's
-    // resolve runs after the log-ready gate anyway). Decomp ports
-    // get the same 20s at the 25ms sweep — a launcher can bootstrap
-    // the game through a store frontend before any window appears.
-    let attempts = if matches!(kind, Kind::Dolphin | Kind::Cemu) {
-        400
-    } else if kind == Kind::Decomp {
-        800
-    } else {
-        240
-    };
+    // Decomp ports get 20s at the 25ms sweep — a launcher can
+    // bootstrap the game through a store frontend before any window
+    // appears.
+    let attempts = if kind == Kind::Decomp { 800 } else { 240 };
     // Decomp resolver state — `others_since` is when a second
     // matched process first appeared (a launcher's child or a
     // detached in-dir sibling); while it owns no windows the bind
@@ -1851,18 +1313,6 @@ fn worker_main(
         }
         hwnd = resolve_capture_target(&pids, pid, kind);
         if !hwnd.is_invalid() {
-            if kind == Kind::Xemu {
-                stable_count = if hwnd == stable_hwnd {
-                    stable_count + 1
-                } else {
-                    stable_hwnd = hwnd;
-                    1
-                };
-                if stable_count < 3 {
-                    std::thread::sleep(Duration::from_millis(50));
-                    continue;
-                }
-            }
             if kind == Kind::Rpcs3 {
                 // ResolveCaptureTargetAsync: the candidate must reach
                 // ≥960×540 before its 16:9 capture geometry is applied
@@ -1904,136 +1354,6 @@ fn worker_main(
                 }
                 apply_aspect_ratio(hwnd, 16.0 / 9.0);
             }
-            if kind == Kind::Shadps4 {
-                // CaptureWindowAspectRatio = 16:9 applied once on
-                // resolve — no stability gate (Lacrima resizes the
-                // target as soon as it's found).
-                hidden.entry(hwnd.0 as usize).or_insert_with(|| {
-                    let s = snapshot_window(hwnd);
-                    set_cloaked(hwnd, true);
-                    s
-                });
-                prepare_window_for_capture(hwnd);
-                apply_aspect_ratio(hwnd, 16.0 / 9.0);
-            }
-            if matches!(kind, Kind::DuckStation | Kind::Pcsx2) {
-                // ResolveCaptureTargetAsync: the candidate must be
-                // ≥640×360 client AND the same hwnd across 6
-                // consecutive polls (stableAttemptsBeforeAssign) —
-                // the Qt UI settles before the game surface is
-                // stable.
-                let (w, h) = client_size(hwnd).unwrap_or((0, 0));
-                if w < 640 || h < 360 {
-                    std::thread::sleep(Duration::from_millis(poll));
-                    continue;
-                }
-                stable_count = if hwnd == stable_hwnd {
-                    stable_count + 1
-                } else {
-                    stable_hwnd = hwnd;
-                    1
-                };
-                if stable_count < 6 {
-                    std::thread::sleep(Duration::from_millis(poll));
-                    continue;
-                }
-                hidden.entry(hwnd.0 as usize).or_insert_with(|| {
-                    let s = snapshot_window(hwnd);
-                    set_cloaked(hwnd, true);
-                    s
-                });
-                prepare_window_for_capture(hwnd);
-                // CaptureWindowAspectRatio: 4:3 for PSX; PCSX2 has
-                // no override — the emulator's own aspect stays.
-                if kind == Kind::DuckStation {
-                    apply_aspect_ratio(hwnd, 4.0 / 3.0);
-                }
-            }
-            if kind == Kind::Dolphin {
-                // IsStableCaptureCandidate + ResolveCaptureTargetAsync:
-                // captioned, not minimized, ≥640×360 client — then the
-                // same hwnd at the same client size for 8 consecutive
-                // polls (Dolphin's Qt windows resize through boot).
-                let (w, h) = client_size(hwnd).unwrap_or((0, 0));
-                if w < 640 || h < 360 {
-                    std::thread::sleep(Duration::from_millis(poll));
-                    continue;
-                }
-                let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as i64;
-                if (style & WS_CAPTION.0 as i64) != WS_CAPTION.0 as i64 {
-                    std::thread::sleep(Duration::from_millis(poll));
-                    continue;
-                }
-                if unsafe { IsIconic(hwnd) }.as_bool() {
-                    std::thread::sleep(Duration::from_millis(poll));
-                    continue;
-                }
-                stable_count = if hwnd == stable_hwnd && (w, h) == stable_size {
-                    stable_count + 1
-                } else {
-                    stable_hwnd = hwnd;
-                    stable_size = (w, h);
-                    1
-                };
-                if stable_count < 8 {
-                    std::thread::sleep(Duration::from_millis(poll));
-                    continue;
-                }
-                // ApplyCaptureGeometryOnce: strip decorations, force
-                // the 16:9 capture aspect (base default — Dolphin has
-                // no override), then a short settle before attach.
-                hidden.entry(hwnd.0 as usize).or_insert_with(|| {
-                    let s = snapshot_window(hwnd);
-                    set_cloaked(hwnd, true);
-                    s
-                });
-                prepare_window_for_capture(hwnd);
-                apply_aspect_ratio(hwnd, 16.0 / 9.0);
-                std::thread::sleep(Duration::from_millis(120));
-            }
-            if kind == Kind::Cemu {
-                // CemuHandler.ResolveCaptureTargetAsync +
-                // IsStableCaptureCandidate: not minimized, ≥640×360
-                // client, then the same hwnd at the SAME size for 8
-                // consecutive polls (its Qt render surface resizes
-                // through boot). No caption requirement — the title
-                // filters already did that work.
-                let (w, h) = client_size(hwnd).unwrap_or((0, 0));
-                if w < 640 || h < 360 {
-                    std::thread::sleep(Duration::from_millis(poll));
-                    continue;
-                }
-                if unsafe { IsIconic(hwnd) }.as_bool() {
-                    std::thread::sleep(Duration::from_millis(poll));
-                    continue;
-                }
-                stable_count = if hwnd == stable_hwnd && (w, h) == stable_size {
-                    stable_count + 1
-                } else {
-                    stable_hwnd = hwnd;
-                    stable_size = (w, h);
-                    1
-                };
-                if stable_count < 8 {
-                    std::thread::sleep(Duration::from_millis(poll));
-                    continue;
-                }
-                // ApplyCaptureGeometryOnce: strip decorations + the
-                // wx menu bar + 16:9 capture aspect, then Lacrima's
-                // 150ms settle. The one-shot menu strip is safe HERE
-                // — the window's title/FPS updates every frame, so
-                // its UI thread is pumping (unlike mid-sweep during
-                // boot, where SetMenu can block for good).
-                hidden.entry(hwnd.0 as usize).or_insert_with(|| {
-                    let s = snapshot_window(hwnd);
-                    set_cloaked(hwnd, true);
-                    s
-                });
-                prepare_window_for_capture(hwnd);
-                strip_menu(hwnd);
-                apply_aspect_ratio(hwnd, 16.0 / 9.0);
-                std::thread::sleep(Duration::from_millis(150));
-            }
             if kind == Kind::Eden {
                 // EdenHandler.ResolveCaptureTargetAsync: the same
                 // hwnd across 2 consecutive polls
@@ -2070,7 +1390,7 @@ fn worker_main(
                 prepare_window_for_capture(hwnd);
             }
             if kind == Kind::Decomp {
-                // Dolphin-style gate, retuned for arbitrary game
+                // Stable-size gate, tuned for arbitrary game
                 // windows: not minimized, ≥480×270 client (decomp
                 // ports can run small native windows), the same hwnd
                 // at the same size for 8 consecutive polls — AND the
@@ -2168,10 +1488,9 @@ fn worker_main(
             prepare_window_for_capture(hwnd)
         }
     });
-    if matches!(kind, Kind::Dolphin | Kind::Cemu | Kind::Eden | Kind::Decomp) {
+    if matches!(kind, Kind::Eden | Kind::Decomp) {
         // hide_window's WS_EX_LAYERED + 0-alpha can stall Vulkan/
-        // OpenGL presentation (why Lacrima no-ops Dolphin's and
-        // Cemu's window prep). Park offscreen under the cloak instead
+        // OpenGL presentation. Park offscreen under the cloak instead
         // — same offscreen corner, toolwindow'd out of the taskbar,
         // no layering.
         unsafe {
@@ -2207,10 +1526,9 @@ fn worker_main(
     } else {
         hide_window(hwnd);
     }
-    // Cemu: never send into the wx UI thread (SetMenu blocks while
-    // it's busy) — the menubar goes away under RemoveWindow-
-    // Decorations. Decomp window threads can also block during setup.
-    if !matches!(kind, Kind::Cemu | Kind::Decomp) {
+    // Decomp window threads can block during setup (SetMenu sends
+    // into them).
+    if kind != Kind::Decomp {
         strip_menu(hwnd);
     }
     // Catch anything that appeared since the last poll.
@@ -2259,10 +1577,10 @@ fn worker_main(
         );
         // The capture target isn't swept — strip its menu too so a
         // late-attached menu bar can't leak into the captured frame.
-        // (Skipped for Cemu and Decomp because SetMenu/
-        // DrawMenuBar can block on their busy window threads, and
-        // game windows carry no HMENU anyway.)
-        if !matches!(kind, Kind::Cemu | Kind::Decomp) {
+        // (Skipped for Decomp because SetMenu/DrawMenuBar can block
+        // on its busy window thread, and game windows carry no HMENU
+        // anyway.)
+        if kind != Kind::Decomp {
             strip_menu(hwnd);
         }
         // Lacrima's ForceEmulatorFocus, sustained: a cloaked window
@@ -2307,8 +1625,6 @@ fn worker_main(
     //    Shutdown): a WM_CLOSE pops the confirm-quit dialog on a
     //    hidden window and stalls shutdown. Everything else gets
     //    WM_CLOSE; whatever survives the grace wait is force-killed.
-    //    (Lacrima's force-kill-first list — pcsx2/dolphin/duckstation/
-    //    shadps4 — maps to the same branch when those kinds land.)
     if alive(proc) {
         let grace = match kind {
             Kind::Rpcs3 => {
@@ -2318,11 +1634,6 @@ fn worker_main(
                 // sit in the full 5s wait — cut to TerminateProcess.
                 2500
             }
-            // Lacrima's ForceCloseTrackedEmulatorProcess kills
-            // shadPS4, DuckStation, PCSX2 and Dolphin outright — a
-            // WM_CLOSE pops their confirm-exit dialog on a hidden
-            // window.
-            Kind::Shadps4 | Kind::DuckStation | Kind::Pcsx2 | Kind::Dolphin => 0,
             _ => {
                 unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -2610,9 +1921,6 @@ fn decomp_rehome(proc: &mut HANDLE, pid: &mut u32, match_root: Option<&Path>) ->
 struct ChildCtx {
     pid: u32,
     kind: Kind,
-    /// shadPS4's FindBestRenderChildWindow only scores DIRECT
-    /// children of the resolved top-level.
-    parent: HWND,
     best: HWND,
     best_score: i64,
 }
@@ -2622,7 +1930,6 @@ unsafe extern "system" fn enum_child(hwnd: HWND, lparam: LPARAM) -> BOOL { unsaf
     let ctx = &mut *(lparam.0 as *mut ChildCtx);
     let score = match ctx.kind {
         Kind::Rpcs3 => score_rpcs3_child(hwnd, ctx.pid),
-        Kind::Shadps4 => score_shadps4_child(hwnd, ctx.pid, ctx.parent),
         _ => score_render_child(hwnd, ctx.pid),
     };
     if score > ctx.best_score {
@@ -2684,100 +1991,6 @@ fn score_render_child(hwnd: HWND, pid: u32) -> i64 {
         score += 10_000_000;
     }
     score
-}
-
-/// IsLikelyFlyCastRenderWindow — the render window is a top-level
-/// SDL/Qt surface; dialogs (settings/audio/video/…) are filtered by
-/// title, and Flycast's own chrome gets excluded the same way
-/// Lacrima does.
-#[cfg(windows)]
-fn is_likely_flycast_window(hwnd: HWND, main: HWND) -> bool {
-    if hwnd.is_invalid() {
-        return false;
-    }
-    const BAD: &[&str] = &[
-        "settings",
-        "audio",
-        "video",
-        "input",
-        "controller",
-        "cheat",
-        "shader",
-        "about",
-    ];
-    let title = window_title(hwnd);
-    let t = title.trim().to_lowercase();
-    let class = class_name(hwnd).to_lowercase();
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as i64;
-    let has_caption = (style & WS_CAPTION.0 as i64) == WS_CAPTION.0 as i64;
-    let has_thick = (style & WS_THICKFRAME.0 as i64) == WS_THICKFRAME.0 as i64;
-    let mut looks_primary = hwnd == main;
-    let has_bad = BAD.iter().any(|w| t.contains(w));
-
-    if !t.is_empty() {
-        if t.contains("flycast") && !has_bad {
-            looks_primary = false;
-        }
-        if has_bad {
-            looks_primary = true;
-        }
-        if !looks_primary && t.chars().count() >= 2 {
-            return true;
-        }
-    }
-    if !class.is_empty()
-        && (class.contains("sdl")
-            || class.contains("glfw")
-            || class.contains("qt")
-            || class.contains("flycast"))
-    {
-        if !looks_primary {
-            return true;
-        }
-        if !t.is_empty() && !has_bad {
-            return true;
-        }
-        looks_primary |= has_caption && has_thick;
-    }
-    !looks_primary && (!has_caption || !t.is_empty())
-}
-
-/// IsLikelyXemuRenderWindow — xemu renders in its SDL top-level
-/// window; dialog-ish titles (settings/monitor/about/…) are
-/// rejected, xemu/xbox titles and SDL-class windows win, and a
-/// non-primary top-level is accepted as the last resort.
-#[cfg(windows)]
-fn is_likely_xemu_window(hwnd: HWND, main: HWND) -> bool {
-    if hwnd.is_invalid() {
-        return false;
-    }
-    const BAD: &[&str] = &[
-        "settings",
-        "monitor",
-        "about",
-        "input",
-        "controller",
-        "network",
-        "display",
-    ];
-    let title = window_title(hwnd);
-    let t = title.trim().to_lowercase();
-    let class = class_name(hwnd).to_lowercase();
-    if !t.is_empty() {
-        if BAD.iter().any(|w| t.contains(w)) {
-            return false;
-        }
-        if t.contains("xemu") || t.contains("xbox") {
-            return true;
-        }
-    }
-    if !class.is_empty() && (class.contains("sdl") || class.contains("xemu")) {
-        return hwnd != main || !t.is_empty();
-    }
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as i64;
-    let has_caption = (style & WS_CAPTION.0 as i64) == WS_CAPTION.0 as i64;
-    let has_thick = (style & WS_THICKFRAME.0 as i64) == WS_THICKFRAME.0 as i64;
-    !(hwnd == main && has_caption && has_thick)
 }
 
 /// A window's client size in pixels (GetClientRect).
@@ -2925,339 +2138,6 @@ fn score_rpcs3_child(hwnd: HWND, pid: u32) -> i64 {
     score
 }
 
-/// IsLikelyShadPs4RenderWindow — the game surface is a top-level SDL
-/// window; the launcher/settings chrome and child surfaces are
-/// filtered out, then a direct render-class child of the top-level
-/// can win over it (FindBestRenderChildWindow).
-#[cfg(windows)]
-fn is_likely_shadps4_window(hwnd: HWND, main: HWND) -> bool {
-    if hwnd.is_invalid() {
-        return false;
-    }
-    let title = window_title(hwnd);
-    let t = title.trim().to_lowercase();
-    let class = class_name(hwnd).to_lowercase();
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as i64;
-    // WGC on child HWNDs produces edge corruption — reject them.
-    if (style & WS_CHILD.0 as i64) != 0 {
-        return false;
-    }
-    let parent = unsafe { GetParent(hwnd) }.unwrap_or_default();
-    if !parent.is_invalid() {
-        return false;
-    }
-    let has_caption = (style & WS_CAPTION.0 as i64) == WS_CAPTION.0 as i64;
-    let mut looks_primary = hwnd == main;
-    for bad in [
-        "qtlauncher",
-        "settings",
-        "controller",
-        "about",
-        "compatibility",
-        "version manager",
-        "game install",
-        "launcher",
-    ] {
-        if t.contains(bad) {
-            return false;
-        }
-    }
-    if class.contains("ime") || class.contains("tooltip") || class.contains("observer") {
-        return false;
-    }
-    if class.contains("sdl") || class.contains("vulkan") || class.contains("render") {
-        return true;
-    }
-    if t.starts_with("fps:") || t.contains("vulkan") || t.contains("opengl") {
-        return true;
-    }
-    if !t.is_empty() {
-        if t.contains("shadps4") || t.contains("qt") {
-            looks_primary = true;
-        } else if (hwnd == main || !looks_primary) && t.chars().count() >= 2 {
-            return true;
-        }
-    }
-    if class.contains("qt") && looks_primary {
-        return false;
-    }
-    !looks_primary && (!has_caption || !t.is_empty())
-}
-
-/// ScoreRenderChildWindow — a direct render-class child of the
-/// resolved top-level (SDL/Vulkan surface) wins the capture.
-#[cfg(windows)]
-fn score_shadps4_child(hwnd: HWND, pid: u32, parent: HWND) -> i64 {
-    if hwnd.is_invalid() {
-        return i64::MIN;
-    }
-    if !parent.is_invalid() && unsafe { GetParent(hwnd) }.unwrap_or_default() != parent {
-        return i64::MIN;
-    }
-    let mut wpid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut wpid));
-    }
-    if wpid != pid {
-        return i64::MIN;
-    }
-    let Some((w, h)) = client_size(hwnd) else {
-        return i64::MIN;
-    };
-    if w < 320 || h < 180 {
-        return i64::MIN;
-    }
-    let class = class_name(hwnd).to_lowercase();
-    if !(class.contains("sdl") || class.contains("vulkan") || class.contains("render")) {
-        return i64::MIN;
-    }
-    w as i64 * h as i64
-}
-
-/// IsLikelyDuckStationRenderWindow — the game surface is a Qt
-/// top-level; the duckstation chrome (settings/input/cheats/…) and
-/// IME/tooltip windows are rejected. It can also render in the main
-/// window with an EMPTY title while a game loads.
-#[cfg(windows)]
-fn is_likely_duckstation_window(hwnd: HWND, main: HWND) -> bool {
-    if hwnd.is_invalid() {
-        return false;
-    }
-    let t = window_title(hwnd).trim().to_lowercase();
-    let class = class_name(hwnd).to_lowercase();
-    if t.contains("_q_titlebar")
-        || t.contains("msctfime ui")
-        || t.contains("default ime")
-        || class.contains("screenchangeobserver")
-        || class.contains("themechangeobserver")
-        || class.contains("ime")
-    {
-        return false;
-    }
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as i64;
-    let has_caption = (style & WS_CAPTION.0 as i64) == WS_CAPTION.0 as i64;
-    let mut looks_primary = hwnd == main;
-    if looks_primary && t.is_empty() && class.contains("qt") && !has_caption {
-        return true;
-    }
-    if !t.is_empty() {
-        let ui = t == "duckstation"
-            || [
-                "settings",
-                "audio",
-                "video",
-                "input",
-                "controller",
-                "memory card",
-                "cheat",
-                "achievement",
-                "tools",
-                "view",
-                "help",
-                "shader",
-                "about",
-            ]
-            .iter()
-            .any(|w| t.contains(w));
-        if ui {
-            looks_primary = true;
-        } else if t.chars().count() >= 2 {
-            return true;
-        }
-    }
-    if !class.is_empty() && class.contains("qt") {
-        if !looks_primary && !t.contains("duckstation") {
-            return true;
-        }
-        if !looks_primary && !has_caption {
-            return true;
-        }
-    }
-    !looks_primary && (!has_caption || !t.is_empty())
-}
-
-/// IsLikelyPcsx2RenderWindow — the game surface is a Qt top-level;
-/// pcsx2 chrome (settings/graphics/controller/…) and IME/tooltip
-/// windows are rejected. Qt class names like "Qt6110QWindowIcon" on
-/// a non-primary window count as candidates.
-#[cfg(windows)]
-fn is_likely_pcsx2_window(hwnd: HWND, main: HWND) -> bool {
-    if hwnd.is_invalid() {
-        return false;
-    }
-    let t = window_title(hwnd).trim().to_lowercase();
-    let class = class_name(hwnd).to_lowercase();
-    if t.contains("_q_titlebar")
-        || t.contains("msctfime ui")
-        || t.contains("default ime")
-        || class.contains("screenchangeobserver")
-        || class.contains("themechangeobserver")
-        || class.contains("ime")
-    {
-        return false;
-    }
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as i64;
-    let has_caption = (style & WS_CAPTION.0 as i64) == WS_CAPTION.0 as i64;
-    let has_thick = (style & WS_THICKFRAME.0 as i64) == WS_THICKFRAME.0 as i64;
-    let mut looks_primary = hwnd == main;
-    if !t.is_empty() {
-        let ui = [
-            "pcsx2",
-            "settings",
-            "graphics",
-            "audio",
-            "controller",
-            "memory card",
-            "cheat",
-            "tools",
-            "about",
-            "emulation settings",
-            "game properties",
-        ]
-        .iter()
-        .any(|w| t.contains(w));
-        if ui {
-            looks_primary = true;
-        } else if t.chars().count() >= 2 {
-            return true;
-        }
-    }
-    if !class.is_empty() {
-        if class.contains("pcsx2") && has_caption && has_thick {
-            looks_primary = true;
-        }
-        if !looks_primary && class.contains("qt") && !t.contains("pcsx2") {
-            return true;
-        }
-    }
-    !looks_primary && (!has_caption || !t.is_empty())
-}
-
-/// IsLikelyDolphinRenderWindow — the game surface carries the
-/// "Dolphin <ver> | <game>" title pattern; Qt/wx-class windows and
-/// captioned dolphin-class windows count as candidates, while the
-/// config/audio/controller dialogs, IME helpers and the primary UI
-/// shell are rejected.
-#[cfg(windows)]
-fn is_likely_dolphin_window(hwnd: HWND, main: HWND) -> bool {
-    if hwnd.is_invalid() {
-        return false;
-    }
-    let t = window_title(hwnd).trim().to_lowercase();
-    let class = class_name(hwnd).to_lowercase();
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as i64;
-    let has_caption = (style & WS_CAPTION.0 as i64) == WS_CAPTION.0 as i64;
-    let has_thick = (style & WS_THICKFRAME.0 as i64) == WS_THICKFRAME.0 as i64;
-    let looks_primary = hwnd == main;
-    // Helper/system windows in the process tree.
-    if t.contains("diemwin")
-        || t.contains("temp window")
-        || t.contains("msctfime ui")
-        || t.contains("default ime")
-        || class.starts_with("temp_d3d_window")
-        || class.contains("diemwin")
-        || class.contains("ime")
-        || class.contains("screenchangeobserver")
-        || class.contains("themechangeobserver")
-    {
-        return false;
-    }
-    // "Dolphin 2503 | Metroid Prime" — the game's titlebar.
-    if t.contains("dolphin") && t.contains(" | ") {
-        return true;
-    }
-    let ui_title = [
-        "configuration",
-        "graphics",
-        "audio",
-        "controller",
-        "hotkey",
-        "tools",
-        "about",
-        "fifo",
-        "shader",
-        "memory card",
-        "netplay",
-    ]
-    .iter()
-    .any(|w| t.contains(w));
-    // The bare launcher window, e.g. "Dolphin 2503".
-    if t.starts_with("dolphin ") && !t.contains(" | ") {
-        return false;
-    }
-    if t.contains("dolphin") && !ui_title {
-        return true;
-    }
-    if !ui_title && t.chars().count() >= 3 {
-        if class.contains("qt") || class.contains("wx") || class.contains("dolphin") {
-            return true;
-        }
-    }
-    if t.is_empty()
-        && (class.contains("qt") || class.contains("wx") || class.contains("dolphin"))
-        && !looks_primary
-    {
-        return true;
-    }
-    if class.contains("dolphin") && has_caption && has_thick {
-        return !looks_primary;
-    }
-    false
-}
-
-/// IsLikelyCemuRenderWindow — Cemu keeps its shell (title list,
-/// settings, getting-started) alive alongside the render surface;
-/// reject the shell/dialog titles, accept "fps:/loading/compiling"
-/// boot titles and any well-formed game title, and fall back to a
-/// Qt-class non-main window with a real client size.
-#[cfg(windows)]
-fn is_likely_cemu_window(hwnd: HWND, main: HWND) -> bool {
-    if hwnd.is_invalid() {
-        return false;
-    }
-    let title = window_title(hwnd).trim().to_string();
-    let t = title.to_lowercase();
-    // Helper/system windows in the process tree (Cemu spawns a
-    // hidden temp_d3d_window + IME/tooltips surface).
-    if t.contains("temp window") || t.contains("msctfime ui") || t.contains("default ime") {
-        return false;
-    }
-    // IsCemuShellWindow.
-    if t.is_empty()
-        || t == "cemu"
-        || t.contains("title list")
-        || t.contains("getting started")
-        || t.contains("graphic pack")
-        || t.contains("input settings")
-        || t.contains("general settings")
-    {
-        return false;
-    }
-    if t.contains("settings")
-        || t.contains("about")
-        || t.contains("profile")
-        || t.contains("update")
-        || t.contains("options")
-        || t.contains("cemu hook")
-    {
-        return false;
-    }
-    if t.contains("fps:") || t.contains("loading") || t.contains("compiling") {
-        return true;
-    }
-    if title.chars().count() > 5 {
-        return true;
-    }
-    let class = class_name(hwnd).to_lowercase();
-    if (class.contains("qwindow") || class.contains("qt6")) && hwnd != main {
-        let (w, h) = client_size(hwnd).unwrap_or((0, 0));
-        if w >= 480 && h >= 270 {
-            return true;
-        }
-    }
-    hwnd == main && !t.is_empty() && t != "cemu"
-}
-
 /// EdenHandler's IsLikelyEdenRenderWindow — settings/tool dialogs
 /// out (their titles carry the dialog kind), then SDL/GLFW/Qt/Eden
 /// classes, an "eden"-titled window, the main window, or a window
@@ -3311,14 +2191,7 @@ fn is_likely_eden_window(hwnd: HWND, main: HWND) -> bool {
 #[cfg(windows)]
 fn is_likely_render_window(hwnd: HWND, main: HWND, kind: Kind) -> bool {
     match kind {
-        Kind::Flycast => return is_likely_flycast_window(hwnd, main),
-        Kind::Xemu => return is_likely_xemu_window(hwnd, main),
         Kind::Rpcs3 => return is_likely_rpcs3_window(hwnd, main),
-        Kind::Shadps4 => return is_likely_shadps4_window(hwnd, main),
-        Kind::DuckStation => return is_likely_duckstation_window(hwnd, main),
-        Kind::Pcsx2 => return is_likely_pcsx2_window(hwnd, main),
-        Kind::Dolphin => return is_likely_dolphin_window(hwnd, main),
-        Kind::Cemu => return is_likely_cemu_window(hwnd, main),
         Kind::Eden => return is_likely_eden_window(hwnd, main),
         Kind::Decomp => return is_likely_game_window(hwnd),
         Kind::Xenia => {}
@@ -3422,7 +2295,7 @@ fn score_top_level(hwnd: HWND, pids: &[u32], main: HWND, kind: Kind) -> i64 {
     if !is_likely_render_window(hwnd, main, kind) {
         return i64::MIN;
     }
-    // Flycast/xemu require a real client area before assign
+    // Require a real client area before assign
     // (IsStableCaptureCandidate — the UI settles at ≥640×360).
     // Decomp ports may use smaller native windows.
     let (mw, mh) = match kind {
@@ -3486,48 +2359,13 @@ fn resolve_capture_target(pids: &[u32], pid: u32, kind: Kind) -> HWND {
 
     // Render-surface child windows win for Xenia (its temp_d3d_window
     // lives under a top-level) and RPCS3 (gs_frame can be a Qt child
-    // of the main window); Flycast/xemu render in the top-level
-    // window itself — a child could only be chrome, so skip.
-    // shadPS4 resolves differently: the top-level wins first, then a
-    // DIRECT render-class child of that window overrides it
-    // (FindBestRenderChildWindow — GetParent(child) == top).
-    if kind == Kind::Shadps4 {
-        let top = tops
-            .iter()
-            .copied()
-            .map(|h| (h, score_top_level(h, pids, main, kind)))
-            .filter(|(_, s)| *s > i64::MIN)
-            .max_by_key(|(_, s)| *s)
-            .map(|(h, _)| h)
-            .unwrap_or_default();
-        if !top.is_invalid() {
-            let mut ctx = ChildCtx {
-                pid,
-                kind,
-                parent: top,
-                best: HWND::default(),
-                best_score: i64::MIN,
-            };
-            unsafe {
-                let _ = EnumChildWindows(
-                    Some(top),
-                    Some(enum_child),
-                    LPARAM(&mut ctx as *mut ChildCtx as isize),
-                );
-            }
-            if ctx.best_score > i64::MIN && !ctx.best.is_invalid() {
-                return ctx.best;
-            }
-            return top;
-        }
-        return HWND::default();
-    }
+    // of the main window); the others render in the top-level window
+    // itself — a child could only be chrome, so skip.
 
     if matches!(kind, Kind::Xenia | Kind::Rpcs3) {
         let mut ctx = ChildCtx {
             pid,
             kind,
-            parent: HWND::default(),
             best: HWND::default(),
             best_score: i64::MIN,
         };
@@ -4019,35 +2857,18 @@ fn sweep_hide(
             continue;
         }
         // A real HMENU can be attached after the window's first
-        // sweep, so re-strip on every pass. (xemu's menubar isn't an
-        // HMENU at all — it's ImGui-rendered in-frame, handled by the
-        // show_menubar config patch.) SKIPPED for Cemu: SetMenu/
-        // DrawMenuBar send messages into wx's UI thread, which is
-        // busy through boot/shader compile — the send blocks, the
-        // sweep freezes, and nothing ever gets cloaked. CemuHandler's
-        // Prepare*ForCapture are no-ops for the same reason.
-        if kind != Kind::Cemu && kind != Kind::Decomp {
+        // sweep, so re-strip on every pass. SKIPPED for Decomp:
+        // SetMenu/DrawMenuBar send messages into the window's UI
+        // thread, which is busy through boot — the send blocks, the
+        // sweep freezes, and nothing ever gets cloaked.
+        if kind != Kind::Decomp {
             strip_menu(hwnd);
         }
-        // RPCS3/shadPS4/DuckStation/PCSX2/Dolphin/Cemu/Eden/Decomp:
-        // cloak EVERY window — a DWM cloak hides instantly with no
-        // geometry/style change for Qt/SDL to race, so nothing
-        // flashes between spawn and capture. (PCSX2's and Dolphin's
-        // Lacrima handlers no-op window prep because park/restyle
-        // raced Qt and minimizing stalls Vulkan presentation —
-        // cloaking does neither, so it still hides safely.) Other
-        // kinds park aux windows.
-        let cloak = matches!(
-            kind,
-            Kind::Rpcs3
-                | Kind::Shadps4
-                | Kind::DuckStation
-                | Kind::Pcsx2
-                | Kind::Dolphin
-                | Kind::Cemu
-                | Kind::Eden
-                | Kind::Decomp
-        );
+        // RPCS3/Eden/Decomp: cloak EVERY window — a DWM cloak hides
+        // instantly with no geometry/style change for Qt/SDL to race,
+        // so nothing flashes between spawn and capture. Other kinds
+        // park aux windows.
+        let cloak = matches!(kind, Kind::Rpcs3 | Kind::Eden | Kind::Decomp);
         hidden.entry(hwnd.0 as usize).or_insert_with(|| {
             if class_name(hwnd).to_lowercase().contains("console") {
                 // ConsoleWindowClass requires an explicit hide.
@@ -4219,10 +3040,7 @@ pub fn apply_aspect_ratio(hwnd: HWND, aspect: f64) {
 /// Lacrima's LaunchCurrentSectionHandlerSetup — spawn the emulator
 /// executable with no game so its own settings UI opens. A plain
 /// shell launch: not captured, not tracked — but still job-guarded so
-/// a dying app can't leave an orphan emulator process. Dolphin gets
-/// `-u <exe dir>/User` and PCSX2 `-portable` so the settings UI
-/// edits the same managed config the game launches use (Lacrima's
-/// BuildSetupStartInfo).
+/// a dying app can't leave an orphan emulator process.
 pub fn launch_setup(exe: &str, kind: Option<Kind>) -> Result<(), String> {
     // The gear needs the Qt settings UI — an eden-cli-resolved
     // launcher swaps to its eden.exe sibling (eden-cli has no UI
@@ -4238,19 +3056,6 @@ pub fn launch_setup(exe: &str, kind: Option<Kind>) -> Result<(), String> {
         .unwrap_or_default();
     let mut cmd = Command::new(&exe_path);
     match kind {
-        Some(Kind::Dolphin) => {
-            let user = ensure_dolphin_setup(&work_dir);
-            cmd.arg("-u").arg(&user);
-        }
-        Some(Kind::Pcsx2) => {
-            cmd.arg("-portable");
-        }
-        // BuildSetupStartInfo: the settings gear opens Cemu in the
-        // same portable dir a game launch uses (2.x detects
-        // portable/ beside the exe — there is no -c flag).
-        Some(Kind::Cemu) => {
-            ensure_cemu_setup(&work_dir);
-        }
         // The gear opens Eden's Qt settings UI — prime the same
         // qt-config.ini overrides game launches use.
         Some(Kind::Eden) => {

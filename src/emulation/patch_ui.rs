@@ -2,7 +2,28 @@
 use eframe::egui::{self, *};
 use crate::{carousel::oxide, home_dock, tag_editor::{self, desktop::{self, Action}}};
 
-const EDGE: Color32 = Color32::from_rgb(74, 91, 105);
+/// A patch as a menu shows it.
+#[derive(Clone)]
+pub(super) struct Row {
+    pub name: String,
+    pub about: String,
+    pub on: bool,
+}
+
+/// The patches of a running game.
+pub(super) trait Switches {
+    /// Whether the patch of that name is on; none when the game has none.
+    fn get(&self, name: &str) -> Option<bool>;
+    /// Switches a patch now and for the next time.
+    fn enable(&self, name: &str, on: bool);
+    fn rows(&self) -> Vec<Row>;
+    /// Shows the folder with the patch files.
+    fn open_folder(&self);
+    /// Reads the files again. Says what came of it.
+    fn reload(&self) -> String;
+}
+
+pub(super) const EDGE: Color32 = Color32::from_rgb(74, 91, 105);
 const MUTED: Color32 = Color32::from_rgb(185, 196, 206);
 
 pub(super) fn known(value: &str) -> &str {
@@ -40,15 +61,7 @@ impl Editor {
         let icon = Rect::from_min_size(rect.min + vec2(25., 19.) * k, Vec2::splat(36. * k));
         match kind {
             Kind::Config => crate::transport::icon_sliders(ui.painter(), icon, false, 1.),
-            Kind::Patches => {
-                // A pair of stacked patch layers.
-                let at = |x,y| icon.min + vec2(x,y) * k;
-                let stroke = Stroke::new(2. * k, Color32::WHITE);
-                ui.painter().add(Shape::closed_line(vec![at(2.,12.), at(18.,4.), at(34.,12.), at(18.,20.)], stroke));
-                for y in [18., 24.] {
-                    ui.painter().add(Shape::line(vec![at(2.,y), at(18.,y+8.), at(34.,y)], stroke));
-                }
-            }
+            Kind::Patches => layers(ui.painter(), icon.min, k),
         }
         Some(Self { ui, rect, k, dismiss })
     }
@@ -92,6 +105,16 @@ impl Editor {
             *shown = false;
         }
         *shown && ready && save.clicked()
+    }
+}
+
+/// The sign for patches, a pile of layers, 36 wide and high.
+pub(super) fn layers(p: &Painter, corner: Pos2, k: f32) {
+    let at = |x,y| corner + vec2(x,y) * k;
+    let stroke = Stroke::new(2. * k, Color32::WHITE);
+    p.add(Shape::closed_line(vec![at(2.,12.), at(18.,4.), at(34.,12.), at(18.,20.)], stroke));
+    for y in [18., 24.] {
+        p.add(Shape::line(vec![at(2.,y), at(18.,y+8.), at(34.,y)], stroke));
     }
 }
 
@@ -139,14 +162,17 @@ pub(super) fn sidebar(ui: &mut Ui, r: Rect, k: f32, title: &str, items: impl Ite
 pub(super) fn switch(ui: &Ui, r: Rect, k: f32, enabled: &mut bool) -> bool {
     let resp = ui.interact(r, ui.scope_id().with("toggle"), Sense::click());
     if resp.clicked() { *enabled = !*enabled; }
-    let accent = crate::song_tint(ui.ctx()).unwrap_or(oxide::ICE);
-    let p = ui.painter();
-    p.rect(r, 13. * k, if *enabled { accent.gamma_multiply(0.26) } else { Color32::from_black_alpha(90) },
-        Stroke::new(k, if *enabled || resp.hovered() || resp.has_focus() { accent } else { EDGE }),
-        StrokeKind::Inside);
-    let dx = if *enabled { 11. } else { -11. };
-    p.circle_filled(r.center() + vec2(dx * k, 0.), 9. * k, if *enabled { accent } else { MUTED });
+    knob(ui.painter(), r, k, *enabled, resp.hovered() || resp.has_focus());
     resp.clicked()
+}
+
+/// The look of a switch.
+pub(super) fn knob(p: &Painter, r: Rect, k: f32, on: bool, bright: bool) {
+    let accent = crate::song_tint(p.ctx()).unwrap_or(oxide::ICE);
+    p.rect(r, 13. * k, if on { accent.gamma_multiply(0.26) } else { Color32::from_black_alpha(90) },
+        Stroke::new(k, if on || bright { accent } else { EDGE }), StrokeKind::Inside);
+    let dx = if on { 11. } else { -11. };
+    p.circle_filled(r.center() + vec2(dx * k, 0.), 9. * k, if on { accent } else { MUTED });
 }
 
 pub(super) fn patches<T>(ui: &mut Ui, r: Rect, k: f32, entries: &mut [T], loading: bool,
@@ -194,4 +220,49 @@ pub(super) fn patches<T>(ui: &mut Ui, r: Rect, k: f32, entries: &mut [T], loadin
         }
     });
     dirty
+}
+
+/// Writes a picture of a window to a file, for a look at its layout.
+#[cfg(test)]
+pub(super) fn picture([w, h]: [u32; 2], file: &std::path::Path, mut window: impl FnMut(&mut Ui, Rect)) {
+    use super::ps2::tests::block_on;
+    use eframe::egui_wgpu::{Renderer, ScreenDescriptor};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (dev, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(crate::app_font_definitions());
+    let area = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32));
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut renderer = Renderer::new(&dev, format, Default::default());
+    let target = dev.create_texture(&wgpu::TextureDescriptor {
+        label: None, size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let screen = ScreenDescriptor { size_in_pixels: [w, h], pixels_per_point: 1. };
+    // Windows fade in.
+    for round in 0..4 {
+        let input = egui::RawInput { screen_rect: Some(area), time: Some(round as f64), ..Default::default() };
+        let mut frame = ctx.run_ui(input, |ui| window(ui, area));
+        for (id, delta) in frame.textures_delta.set.drain() {
+            for part in delta { renderer.update_texture(&dev, &queue, id, &part); }
+        }
+        let jobs = ctx.tessellate(frame.shapes, frame.pixels_per_point);
+        let mut enc = dev.create_command_encoder(&Default::default());
+        let prepared = renderer.update_buffers(&dev, &queue, &mut enc, &jobs, &screen);
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None,
+                    depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store } })],
+                ..Default::default()
+            }).forget_lifetime();
+            renderer.render(&mut pass, &jobs, &screen);
+        }
+        queue.submit(prepared.into_iter().chain([enc.finish()]));
+    }
+    let bytes = super::cap_shader::nr_bench::readback_rgba(&dev, &queue, &target, w, h);
+    image::save_buffer(file, &bytes, w, h, image::ColorType::Rgba8).unwrap();
 }

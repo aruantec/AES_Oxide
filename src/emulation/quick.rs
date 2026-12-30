@@ -38,9 +38,10 @@ enum Action {
     Insert(usize),
     Tunnel,
     Library,
+    Patches,
 }
 
-fn focus_ring(p: &egui::Painter, rect: Rect, k: f32) {
+pub(super) fn focus_ring(p: &egui::Painter, rect: Rect, k: f32) {
     let cyan = Color32::from_rgb(0, 221, 255);
     let radius = 23. * k;
     p.rect_filled(rect, radius, Color32::from_black_alpha(52));
@@ -68,6 +69,7 @@ fn glyph(p: &egui::Painter, c: Pos2, s: f32, action: Action, gamepad: egui::Text
         ));
     };
     match action {
+        Action::Patches => super::patch_ui::layers(p, at(-20., -18.), 1.12 * s),
         Action::Controls => {
             p.image(gamepad, Rect::from_center_size(c, Vec2::splat(52. * s)),
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)), Color32::WHITE);
@@ -227,6 +229,9 @@ impl EmuView {
                     rows.push((Controls, "Controls".into()));
                 } else if cfg!(windows) || session.embedded() {
                     rows.push((Tunnel, "Control Emulator".into()));
+                }
+                if session.patches().is_some() {
+                    rows.push((Patches, "Patches".into()));
                 }
                 rows.push((Settings, "Game Settings".into()));
                 rows.push((Library, "Browse Library".into()));
@@ -445,6 +450,8 @@ impl EmuView {
                 self.mapping.open = true;
             }
             Settings => self.render_open = true,
+            // The game waits for this menu, which is there again afterwards.
+            Patches => self.open_patches(),
             Library => {
                 self.viewport_dismissed = true;
                 self.game_fs = false;

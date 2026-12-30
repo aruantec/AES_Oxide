@@ -155,7 +155,7 @@ impl Worker {
     }
 }
 
-fn deliver(view: &mut EmuView, sent: &mut Instant) {
+pub(super) fn deliver(view: &mut EmuView, sent: &mut Instant) {
     let game = view.session.as_ref().unwrap();
     if matches!(game, Session::N3ds(_)) { return; } // Published by the LCD worker.
     let shader = view.cap_shader.as_mut().unwrap();
@@ -199,22 +199,16 @@ fn deliver(view: &mut EmuView, sent: &mut Instant) {
     } else {
         let mut slot = game.frames().lock().unwrap_or_else(|e| e.into_inner());
         let (w, h, seq) = (slot.w, slot.h, slot.seq);
-        if view.slot_seq != seq && w > 0 && h > 0 {
+        if let Some(source) = game.take_frame_source(&slot, view.slot_seq, true) {
             view.frame_aspect = slot.aspect;
-            if let Session::Gcn(gs) = game
-                && let Some(tex) = gs.take_texture()
-            {
-                drop(slot);
-                shader.display_texture(tex);
-            } else if let Some(buf) = slot.direct.clone() {
-                drop(slot);
-                shader.display_buffer(&buf, w as u32, h as u32);
-            } else if slot.rgba.len() == w * h * 4 {
+            if matches!(source, FrameSource::Rgba) {
                 std::mem::swap(&mut slot.rgba, &mut view.frame_buf);
-                drop(slot);
-                shader.upload_frame(seq, &view.frame_buf, w as u32, h as u32);
-            } else {
-                return;
+            }
+            drop(slot);
+            match source {
+                FrameSource::Texture(tex) => shader.display_texture(tex),
+                FrameSource::Buffer(buf) => shader.display_buffer(&buf, w as u32, h as u32),
+                FrameSource::Rgba => shader.upload_frame(seq, &view.frame_buf, w as u32, h as u32),
             }
             view.slot_seq = seq;
             view.direct_size = Some((w, h));

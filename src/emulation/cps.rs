@@ -686,7 +686,7 @@ fn handle_state(emu: &mut Machine, game: &Path, req: StateReq, saves: &mut psx::
             let state = emu.save_state();
             saves.save(game, n, move || (px, cps1::video::WIDTH, cps1::video::HEIGHT, state)).err()
         }
-        StateReq::Load(n) => Some(match std::fs::read(psx::state_path(game, n)) {
+        StateReq::Load(n) => Some(match super::state_load::read(psx::state_path(game, n)) {
             Err(_) => super::psx::state_empty(n),
             Ok(bytes) => {
                 // A failed load can leave the machine half-written —
@@ -886,7 +886,7 @@ fn run_native_panel<B: aruanarcade::NativeBoard>(
                 message(psx::state_empty(slot))
             }
             Some(StateReq::Load(slot)) => {
-                match std::fs::read(psx::state_path(&w.game, slot))
+                match super::state_load::read(psx::state_path(&w.game, slot))
                     .map_err(|e| e.to_string())
                     .and_then(|bytes| machine.load_state(psx::unpack_state(&bytes).1))
                 {

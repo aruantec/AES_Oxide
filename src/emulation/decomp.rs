@@ -1745,7 +1745,7 @@ fn stage_asset(
     result
 }
 
-pub(super) fn open_in_file_manager(dir: &Path) {
+pub(crate) fn open_in_file_manager(dir: &Path) {
     let _ = if cfg!(windows) {
         std::process::Command::new("explorer").arg(dir).spawn()
     } else if cfg!(target_os = "macos") {

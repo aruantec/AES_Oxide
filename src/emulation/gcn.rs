@@ -1,6 +1,6 @@
 //! AruanGCX runs in-process on its own thread. The core is linked into AES.
 use super::{
-    n3ds::{ScaleCtl, catching_up},
+    n3ds::catching_up,
     psx, wgc, xenia,
 };
 use crate::settings::{GcnIpl, RenderOpts};
@@ -12,6 +12,10 @@ mod saves;
 mod screens;
 #[path = "gcn_wiiu.rs"]
 mod wiiu;
+use super::gpu_scale::{self, GpuScale};
+pub(super) use super::gpu_scale::choices as scale_choices;
+#[cfg(all(test, windows))]
+pub(super) use {display::read as read_texture, wiiu::ui_device};
 pub(super) use screens::Screens;
 #[cfg(windows)]
 #[path = "gcn_display.rs"]
@@ -20,7 +24,7 @@ mod display;
 #[path = "gcn_replay.rs"]
 mod replay;
 #[cfg(windows)]
-pub(super) use display::Display;
+pub(super) use display::{ChipClock, Display, PipelineFile, VideoMemory};
 #[cfg(not(windows))]
 struct Display;
 use std::{
@@ -154,8 +158,8 @@ struct Shared {
     /// Place in the picture the mouse points the Wii Remote at, or where it touches the
     /// GamePad of a Wii U.
     pointer: Mutex<Option<[f32; 2]>>,
-    /// The running Wii game needs a Nunchuk.
-    nunchuk: AtomicBool,
+    /// How the running Wii game wants its remote to be held.
+    grip: Mutex<Grip>,
     turbo: AtomicBool,
     paused: AtomicBool,
     stop: AtomicBool,
@@ -169,6 +173,8 @@ pub struct Session {
     shared: Arc<Shared>,
     worker: Option<std::thread::JoinHandle<()>>,
     mouse_armed: bool,
+    /// Place in the picture that the left stick moves in menus made for pointing.
+    glove: [f32; 2],
     /// The state of the small second screen of a Wii U, as for the 3DS.
     pub overlay: super::n3ds::overlay::Overlay,
     /// Whether that screen is visible, and how far its animation is, 0 to 1.
@@ -235,7 +241,7 @@ impl Session {
             worker: Some(worker),
             mouse_armed: false,
             overlay: Default::default(),
-            inset: (false, 0.),
+            inset: (false, 0.), glove: [0.5; 2],
             shared,
         })
     }
@@ -270,7 +276,7 @@ impl Session {
         let mut changed = false;
         let auto = format!("Auto (now {}x)", self.active_upscale());
         ui.menu_button("Internal Resolution", |ui| {
-            for (v, label) in super::upscale_choices_to_eight(&auto) {
+            for &(v, label) in scale_choices(&super::upscale_choices_to_eight(&auto), self.highest_upscale()) {
                 if ui.add_enabled(v <= 1 || self.gpu_active(),
                     egui::Button::selectable(r.gcn_upscale == v, label)).clicked() {
                     r.gcn_upscale = v;
@@ -355,7 +361,9 @@ impl Session {
         use egui::Key::*;
         let (main, c) = self.gamepad.sticks();
         let held = self.gamepad.dualshock_buttons();
-        let nunchuk = self.shared.nunchuk.load(Relaxed);
+        let grip = *self.shared.grip.lock().unwrap();
+        let nunchuk = grip == Grip::Nunchuk;
+        let sideways = matches!(grip, Grip::Sideways | Grip::Wheel | Grip::Both);
         let pos = if self.uses_pointer() {
             ui.input(|i| i.pointer.hover_pos().filter(|_| i.focused))
                 .filter(|&p| crate::input_gate::pointer_free(ui.ctx(), ui.layer_id(), p))
@@ -376,6 +384,10 @@ impl Session {
                     pad.buttons |= aruangcx::buttons::Z;
                 }
             }
+            let mut way = [0.; 2];
+            if sideways {
+                way = sideways_controls(&mut pad, grip, held, |key| !i.modifiers.command && i.key_down(key));
+            }
             if self.shared.wii_u {
                 wiiu::shoulders(&mut pad, held, |key| !i.modifiers.command && i.key_down(key));
                 let [l, r] = wiiu::stick_clicks(held, |key| !i.modifiers.command && i.key_down(key));
@@ -394,9 +406,20 @@ impl Session {
                 // Last active input wins. An idle mouse must not fight the stick.
                 // With a Nunchuk the right stick points and the left one walks.
                 let stick = if nunchuk { pad.c_stick } else { pad.stick };
-                if pos.is_none() || stick.iter().any(|a| a.abs_diff(128) > 24) {
+                let mouse = pressed || i.pointer.delta() != egui::Vec2::ZERO;
+                if grip == Grip::Both {
+                    // The picture is wider than high, but the hand is as fast both ways.
+                    let step = i.stable_dt.min(0.1) * GLOVE_SPEED;
+                    let [x, y] = self.glove;
+                    let moved = [x + way[0] * step, y - way[1] * step * 4. / 3.];
+                    self.glove = pos.filter(|_| mouse).unwrap_or(moved.map(|v| v.clamp(0.02, 0.98)));
+                    *aim = Some(self.glove);
+                    if pos.is_some() && (click || pressed) {
+                        pad.buttons |= aruangcx::buttons::A;
+                    }
+                } else if pos.is_none() || way != [0.; 2] || stick.iter().any(|a| a.abs_diff(128) > 24) {
                     *aim = None;
-                } else if pressed || i.pointer.delta() != egui::Vec2::ZERO || aim.is_some() {
+                } else if mouse || aim.is_some() {
                     *aim = pos;
                     if click || pressed {
                         pad.buttons |= aruangcx::buttons::A;
@@ -408,7 +431,7 @@ impl Session {
             for k in [C, V, D, I, J, K, L, T] {
                 i.consume_key(egui::Modifiers::NONE, k);
             }
-            if nunchuk || self.shared.wii_u {
+            if nunchuk || sideways || self.shared.wii_u {
                 for k in [Backspace, F, H] {
                     i.consume_key(egui::Modifiers::NONE, k);
                 }
@@ -417,6 +440,10 @@ impl Session {
     }
     pub fn active_upscale(&self) -> u32 {
         self.shared.active.load(Relaxed).max(1)
+    }
+    /// The highest scale of the core.
+    pub fn highest_upscale(&self) -> u32 {
+        if self.shared.wii_u { wiiu::MAX_SCALE } else { 8 }
     }
     pub fn gpu_active(&self) -> bool {
         self.shared.hardware.load(Relaxed)
@@ -465,51 +492,120 @@ impl Drop for Session {
     }
 }
 
-/// Tells overloads that a lower scale can cure from the game's own CPU work.
-/// Mario Kart Wii costs the same at 1x and 4x, and its busy scenes stepped
-/// Auto down to native for nothing.
-#[derive(Default)]
-struct GpuShare {
-    /// Smoothed share of the frame budget spent waiting for the GPU.
-    share: f64,
-    /// Total wait reported by the core so far.
-    seen: u64,
-}
-
-impl GpuShare {
-    /// Waiting this much of the budget makes the GPU part of the problem.
-    /// Measured in a Mario Kart Wii race: 2% at 4x and 32% at 7x.
-    const BOUND: f64 = 0.12;
-
-    /// Whether Auto should learn from this frame. `total` is the core's
-    /// counter, which restarts from zero when its profile is taken.
-    fn counts(&mut self, total: u64, handoff: Duration, budget: Duration, late: bool) -> bool {
-        let wait = total.checked_sub(self.seen).unwrap_or(total);
-        self.seen = total;
-        let now = (Duration::from_nanos(wait) + handoff).as_secs_f64() / budget.as_secs_f64();
-        self.share += (now.min(2.) - self.share) * 0.1;
-        !late || self.share > Self::BOUND
-    }
-}
-
-/// Scaled drawing runs next to the emulation, so up to 4x costs nearly
-/// nothing and Auto may climb close to a full frame of work.
-fn auto_scale(start: u32) -> ScaleCtl {
-    ScaleCtl::with_gpu_model(start, 0.05, 0.87)
-}
-
-/// Beyond 4x the GPU can become the limit within a single step. Only games
-/// with time to spare try that. A fixed choice and the scale in use stay.
-fn auto_ceiling(max: u32, now: u32, load: Option<f64>) -> u32 {
-    if load.is_some_and(|l| l > 0.7) { max.min(now.max(4)) } else { max }
-}
-
 /// Wii games that cannot be played without a Nunchuk. All others keep the
 /// Wii Remote on its own, with unchanged controls.
 fn needs_nunchuk(id: &[u8]) -> bool {
     // Super Mario Galaxy 1 and 2, The Legend of Zelda: Twilight Princess,
-    // Metroid Prime 3 and Metroid Prime Trilogy, in every region.
-    [b"RMG", b"SB4", b"RZD", b"RM3", b"R3M"].iter().any(|game| id.starts_with(*game))
+    // Metroid Prime 3, Metroid Prime Trilogy, Crystal Bearers, Sin and
+    // Punishment 2 and Skyward Sword, in every region.
+    [b"RMG", b"SB4", b"RZD", b"RM3", b"R3M", b"RFC", b"R2V", b"SOU"].iter().any(|game| id.starts_with(*game))
+}
+
+/// How a Wii game wants its remote to be held. The player of a gamepad should not have to
+/// know: up is up with every one of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Grip {
+    /// Towards the screen.
+    #[default]
+    Upright,
+    /// Towards the screen, with a Nunchuk in the other hand.
+    Nunchuk,
+    /// Across, like a small gamepad. The remote does not see the screen then.
+    Sideways,
+    /// Across, and turned like a steering wheel.
+    Wheel,
+    /// Across while playing, towards the screen in the menus.
+    Both,
+}
+impl Grip {
+    fn of(id: &[u8]) -> Self {
+        // New Super Mario Bros. Wii, Super Mario All-Stars, Super Paper Mario, Kirby's
+        // Adventure and Epic Yarn, Donkey Kong Country Returns, Wario Land and Metroid
+        // Other M, in every region. Games that also take a GameCube controller are
+        // played with that.
+        const ACROSS: [&[u8]; 8] = [
+            b"SMN", b"SVM", b"R8P", b"SUK", b"RK5", b"SF8", b"RWL", b"R3O",
+        ];
+        // Excite Truck, Excitebots and Sonic and the Secret Rings.
+        const WHEEL: [&[u8]; 3] = [b"REX", b"RX3", b"RSR"];
+        if needs_nunchuk(id) {
+            Self::Nunchuk
+        } else if id.starts_with(b"R7P") {
+            // Punch-Out!!
+            Self::Both
+        } else if ACROSS.iter().any(|game| id.starts_with(game)) {
+            Self::Sideways
+        } else if WHEEL.iter().any(|game| id.starts_with(game)) {
+            Self::Wheel
+        } else {
+            Self::Upright
+        }
+    }
+    /// Where the remote points without the mouse or a stick. `None` is ahead.
+    fn rest(self) -> Option<[f32; 2]> {
+        matches!(self, Self::Sideways | Self::Wheel | Self::Both).then_some([-4., 0.5])
+    }
+}
+/// Part of the width of the picture that the left stick moves the pointer in a second.
+const GLOVE_SPEED: f32 = 0.8;
+
+/// A Wii Remote held across, as a gamepad. The left stick is a second d-pad, or it turns
+/// the wheel, where a direction of the d-pad would do something else. The four
+/// buttons lie as in the games: 2 is the main one and 1 left of it, or in a game that
+/// punches with both of them 1 is left and 2 right. R1 and R2 shake the remote.
+/// Returns the direction, right and up, for a game that also has a pointer.
+fn sideways_controls(pad: &mut Pad, grip: Grip, held: u16, down: impl Fn(egui::Key) -> bool) -> [f32; 2] {
+    use aruangcx::buttons as g;
+    let on = |button: u16| pad.buttons & button != 0;
+    let axis = |v: u8| (f32::from(v) - 128.) / 127.;
+    let wheel = grip == Grip::Wheel;
+    // Lists of menus also follow the stick of a wheel: straight up or down without a pedal.
+    let list = !on(g::A | g::B) && axis(pad.stick[0]).abs() < 0.3 && axis(pad.stick[1]).abs() > 0.7;
+    let way = [(0, g::LEFT, g::RIGHT), (1, g::DOWN, g::UP)].map(|(i, minus, plus)| {
+        match (on(minus), on(plus)) {
+            (true, false) => -1.,
+            (false, true) => 1.,
+            _ if on(minus) || wheel && !(i == 1 && list) => 0.,
+            _ => Some(axis(pad.stick[i])).filter(|v| v.abs() > 0.2).unwrap_or(0.),
+        }
+    });
+    // The end with the d-pad is in the left hand, so its top points left.
+    let turned = [
+        (way[0] < -0.4, g::UP),
+        (way[0] > 0.4, g::DOWN),
+        (way[1] < -0.4, g::LEFT),
+        (way[1] > 0.4, g::RIGHT),
+        (on(g::A), if grip == Grip::Both { g::A } else { g::Y }),
+        (on(g::B), g::X),
+        (on(g::X), if grip == Grip::Both { g::Y } else { g::A }),
+        (on(g::Y), g::B),
+        (on(g::Z | g::R), g::C),
+        (on(g::L), g::L),
+        (on(g::START), g::START),
+    ];
+    pad.buttons = turned.iter().filter(|(on, _)| *on).fold(0, |bits, (_, button)| bits | button);
+    // Turned to the right the end with the d-pad goes up, and forwards the side that
+    // points to the player. Excite Truck's tutorial steers right with the lower value.
+    let [x, y] = if wheel && pad.c_stick == [128; 2] { pad.stick } else { pad.c_stick };
+    pad.c_stick = [y, (256 - u16::from(x)).min(255) as u8];
+    pad.stick = [128; 2];
+    pad.triggers[1] = 0;
+    menu_buttons(pad, held, down);
+    way
+}
+
+/// Minus and HOME, where the buttons that press them otherwise do something else.
+fn menu_buttons(pad: &mut Pad, held: u16, down: impl Fn(egui::Key) -> bool) {
+    use aruangcx::buttons as g;
+    use aruanpsx::buttons as b;
+    if held & (b::SELECT | b::START) == b::SELECT | b::START {
+        pad.buttons = pad.buttons & !g::START | g::HOME;
+    } else if held & b::SELECT != 0 || down(egui::Key::Backspace) {
+        pad.buttons |= g::MINUS;
+    }
+    if down(egui::Key::H) {
+        pad.buttons |= g::HOME;
+    }
 }
 
 /// The remaining buttons of a Wii Remote with a Nunchuk. The left stick
@@ -527,14 +623,7 @@ fn nunchuk_controls(pad: &mut Pad, held: u16, down: impl Fn(egui::Key) -> bool) 
     if on(aruanps2::pad::BTN_L3, F) {
         pad.buttons |= g::TILT;
     }
-    if held & (b::SELECT | b::START) == b::SELECT | b::START {
-        pad.buttons = pad.buttons & !g::START | g::HOME;
-    } else if on(b::SELECT, Backspace) {
-        pad.buttons |= g::MINUS;
-    }
-    if down(H) {
-        pad.buttons |= g::HOME;
-    }
+    menu_buttons(pad, held, down);
 }
 
 // Map the drawn image through the current crop.
@@ -610,9 +699,46 @@ fn dump(core: &mut GameCube) -> Result<PathBuf, String> {
 // worker timeline. Allow the same 40 ms of headroom on PAL and NTSC
 // for alternating long draws and short repeats. Preserve past deadlines
 // so that presentation measurements also include worker overruns.
-fn presentation_due(now: Instant, wait: Duration, lag: Duration) -> Instant {
-    let target = now + Duration::from_millis(40) + wait;
+/// `lead` is how far the pictures are behind the clock, in milliseconds.
+fn presentation_due(now: Instant, wait: Duration, lag: Duration, lead: f64) -> Instant {
+    let shift = Duration::from_secs_f64(lead.abs() / 1e3);
+    let target = if lead < 0. { now + wait.saturating_sub(shift) } else { now + wait + shift };
     target.checked_sub(lag).unwrap_or(now)
+}
+
+/// Pictures appear at an even rate although some fields take longer than others. For that
+/// all of them have to wait as long as the slow ones need, which the player feels as lag.
+/// So this follows what the last fields needed.
+struct Lead {
+    now: f64,
+    needs: [f64; Self::FIELDS],
+    next: usize,
+}
+impl Lead {
+    const FIELDS: usize = 64;
+    /// Milliseconds: enough for a long and a short field in turns.
+    const MOST: f64 = 40.;
+    /// For the copy and the thread that shows it.
+    const MARGIN: f64 = 4.;
+    fn new() -> Self {
+        Self { now: Self::MOST, needs: [Self::MOST; Self::FIELDS], next: 0 }
+    }
+    /// A field was done `late` milliseconds behind the clock, or before it if that is
+    /// negative, and the graphics chip needed `busy` more.
+    fn field(&mut self, late: f64, busy: f64) {
+        self.needs[self.next] = (late + busy + Self::MARGIN).clamp(-12., Self::MOST);
+        self.next = (self.next + 1) % Self::FIELDS;
+        // Three slow fields a second are hitches. Waiting for them helps nobody.
+        let mut sorted = self.needs;
+        sorted.sort_unstable_by(|a, b| b.total_cmp(a));
+        let need = sorted[3];
+        if need > self.now {
+            self.now = need
+        } else if self.next == 0 {
+            // In a few steps, so that no single picture is cut short.
+            self.now -= ((self.now - need) / 3.).max(0.5).min(self.now - need)
+        }
+    }
 }
 
 fn publish(core: &mut GameCube, s: &Shared, scratch: &mut Vec<u8>, _display: &mut Option<Display>, _due: Option<Instant>) -> bool {
@@ -721,6 +847,12 @@ fn run(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>) -> Result<
     let root = bios_root();
     #[cfg(not(test))]
     if root.is_none() { return Err("AES data folder is unavailable".into()); }
+    if let Some(root) = &root {
+        // Lists that let the core compile a game's shaders while it starts. Deleting them
+        // is harmless.
+        let console = if core.is_wii() { "WII" } else { "GCN" };
+        core.set_cache_dir(root.join("Emulators").join(console).join("AruanGCX").join("cache"));
+    }
     let mut media = root.map(|root| saves::Saves::open(&root, &mut core)).transpose()?;
     let result = play(game, s, gpu, _ui, &mut core, &mut media);
     if let Some(mut media) = media { media.flush(&core)?; }
@@ -781,8 +913,10 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
     let _stream = psx::start_buffered_audio(audio.clone(), 48000., 3840);
     let mut scratch = Vec::new();
     let mut writer = psx::StateWriter::default();
-    let mut scale = auto_scale(2);
-    let mut gpu = GpuShare::default();
+    let mut scale = GpuScale::new(2);
+    // What the core and the display have reported so far.
+    let mut seen = (0, 0);
+    let mut lead = Lead::new();
     let mut pacer = psx::Pacer::new();
     let mut paused = false;
     let mut redraw = false;
@@ -810,7 +944,7 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
                     Some(psx::state_empty(n))
                 }
                 psx::StateReq::Load(n) => Some(
-                    match std::fs::read(psx::state_path(game, n))
+                    match super::state_load::read(psx::state_path(game, n))
                         .map_err(|e| e.to_string())
                         .and_then(|b| core.load_state_keep_saves(psx::unpack_state(&b).1))
                     {
@@ -843,11 +977,10 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
         let hardware = core.raster_ready() && core.gpu_active();
         s.hardware.store(hardware, Relaxed);
         let (setting, options) = *s.options.lock().unwrap();
-        // AruanGCX renders up to 8x: Auto may climb past 4x while the device
-        // limit and the measured load allow it; fixed choices stop there too.
-        scale.set_max(auto_ceiling(core.max_scale().min(8), core.scale(), scale.load()));
         let k = if hardware {
-            scale.pick(u32::from(setting), true)
+            let (k, text) = scale.pick(setting, core.max_scale().min(8));
+            gpu_scale::tell(&s.notice, text);
+            k
         } else {
             1
         };
@@ -878,18 +1011,20 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
         }
         if paused {
             pacer.restart();
+            scale.restart();
             paused = false;
         }
         redraw = false;
+        #[cfg(all(test, windows))]
         let start = Instant::now();
         core.set_pad(0, Some(*s.input.lock().unwrap()));
         if s.wii {
-            let nunchuk = core.ram().get(..4).is_some_and(needs_nunchuk);
-            s.nunchuk.store(nunchuk, Relaxed);
-            core.set_wii_nunchuk(nunchuk);
+            let grip = core.ram().get(..4).map(Grip::of).unwrap_or_default();
+            *s.grip.lock().unwrap() = grip;
+            core.set_wii_nunchuk(grip == Grip::Nunchuk);
             // At full precision: eight bits would let the pointer stand still
             // and then jump four pixels while the mouse moves slowly.
-            core.set_wii_aim(*s.pointer.lock().unwrap());
+            core.set_wii_aim(s.pointer.lock().unwrap().or(grip.rest()));
         }
         #[cfg(all(test, windows))]
         if let Some(tape) = &mut replay {
@@ -942,7 +1077,7 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
         let mut accepted = false;
         if timed || pace.show {
             core.poll_picture();
-            let due = timed.then(|| presentation_due(present, pace.wait, pace.lag));
+            let due = timed.then(|| presentation_due(present, pace.wait, pace.lag, lead.now));
             accepted = publish(core, s, &mut scratch, &mut display, due);
             if accepted && !s.loaded.load(Relaxed) {
                 s.loaded.store(true, Relaxed);
@@ -954,12 +1089,15 @@ fn play(game: &Path, s: &Shared, gpu: bool, _ui: Option<wgpu::Device>,
         #[cfg(all(test, windows))]
         let times = (start.elapsed(), present.elapsed());
         if !turbo {
-            let work = start.elapsed();
             let skipped = catching_up(accepted, pace.lag.saturating_sub(if timed { budget } else { Duration::ZERO }), budget);
-            let late = skipped || work > budget || pace.lag > budget;
-            if gpu.counts(core.gpu_wait_ns(), present.elapsed(), budget, late) {
-                scale.frame_paced(work, budget, skipped, pace.lag);
+            let mut busy = gpu_scale::newer(core.gpu_wait_ns(), &mut seen.0);
+            #[cfg(windows)]
+            if let Some(output) = &mut display {
+                busy += gpu_scale::newer(output.gpu_ns(), &mut seen.1);
             }
+            scale.field(busy, budget, skipped || pace.lag > budget);
+            let ms = |d: Duration| d.as_secs_f64() * 1e3;
+            lead.field(ms(pace.lag) - ms(pace.wait), ms(busy));
             let remaining = pace.wait.saturating_sub(present.elapsed());
             if !remaining.is_zero() {
                 std::thread::sleep(remaining);
@@ -1028,13 +1166,40 @@ mod tests {
         let start = Instant::now();
         let ms = Duration::from_millis;
         // A 31 ms field followed by a 6 ms repeat, then a short one.
-        let a = presentation_due(start + ms(31), ms(0), ms(14));
-        let b = presentation_due(start + ms(37), ms(0), ms(3));
-        let c = presentation_due(start + ms(43), ms(8), ms(0));
+        let a = presentation_due(start + ms(31), ms(0), ms(14), 40.);
+        let b = presentation_due(start + ms(37), ms(0), ms(3), 40.);
+        let c = presentation_due(start + ms(43), ms(8), ms(0), 40.);
         assert_eq!(b - a, ms(17));
         assert_eq!(c - b, ms(17));
         assert_eq!(a - start, ms(57));
-        assert_eq!(presentation_due(start + ms(77), ms(0), ms(60)), a);
+        assert_eq!(presentation_due(start + ms(77), ms(0), ms(60), 40.), a);
+        // Ahead of the clock the order and the distance stay the same.
+        let a = presentation_due(start + ms(4), ms(12), ms(0), -8.);
+        let b = presentation_due(start + ms(22), ms(11), ms(0), -8.);
+        assert_eq!((a - start, b - a), (ms(8), ms(17)));
+        assert_eq!(presentation_due(start, ms(3), ms(0), -8.), start);
+    }
+
+    #[test]
+    fn pictures_wait_no_longer_than_the_slow_fields_need() {
+        let mut lead = Lead::new();
+        // Every field is done 12 ms before its time and drawn in 3.
+        for _ in 0..64 * 14 {
+            lead.field(-12., 3.);
+        }
+        assert!((-5.1..-4.4).contains(&lead.now), "{}", lead.now);
+        // One hitch changes nothing.
+        lead.field(30., 3.);
+        assert!(lead.now < -4.4);
+        // A game with a long and a short field in turns gets the time at once.
+        for i in 0..8 {
+            lead.field(if i % 2 == 0 { 14. } else { 3. }, 2.);
+        }
+        assert_eq!(lead.now, 20.);
+        for _ in 0..64 {
+            lead.field(90., 9.);
+        }
+        assert_eq!(lead.now, Lead::MOST);
     }
 
     #[test]
@@ -1116,7 +1281,7 @@ mod tests {
             shared: Arc::new(Shared { wii_u: true, ..Default::default() }),
             game: PathBuf::new(), gamepad: psx::Gamepad::new(),
             worker: None, mouse_armed: false,
-            overlay: Default::default(), inset: (false, 0.),
+            overlay: Default::default(), inset: (false, 0.), glove: [0.5; 2],
         };
         let layout = super::super::n3ds::pack_layout(super::super::retro_layout::Layout::Overlay, false);
         let cfg = Emulation { wiiu_layout: layout, ..Default::default() };
@@ -1154,7 +1319,7 @@ mod tests {
             shared: Arc::new(Shared { wii_u: true, ..Default::default() }),
             game: PathBuf::new(), gamepad: psx::Gamepad::new(),
             worker: None, mouse_armed: false,
-            overlay: Default::default(), inset: (false, 0.),
+            overlay: Default::default(), inset: (false, 0.), glove: [0.5; 2],
         };
         let layout = Screens { layout: Layout::Default, ..Default::default() };
         *session.shared.touch.lock().unwrap() = layout.touch(layout.plan(1280).as_ref());
@@ -1189,7 +1354,7 @@ mod tests {
             shared: Arc::new(Shared { wii: true, ..Default::default() }),
             game: PathBuf::new(), gamepad: psx::Gamepad::new(),
             worker: None, mouse_armed: false,
-            overlay: Default::default(), inset: (false, 0.),
+            overlay: Default::default(), inset: (false, 0.), glove: [0.5; 2],
         };
         let frame = |s: &mut Session, events: Vec<Event>| {
             let input = RawInput { screen_rect: Some(image), events, focused: true, ..Default::default() };
@@ -1217,7 +1382,7 @@ mod tests {
         assert_eq!(frame(&mut session, vec![Event::PointerGone]), (None, false));
         // With a Nunchuk the left stick walks while the mouse keeps aiming.
         // Only the right stick takes over.
-        session.shared.nunchuk.store(true, Relaxed);
+        *session.shared.grip.lock().unwrap() = Grip::Nunchuk;
         frame(&mut session, vec![Event::PointerMoved(pos2(10., 10.))]);
         assert_eq!(frame(&mut session, vec![Event::PointerMoved(pos)]), (center, false));
         session.gamepad.router.sticks[0] = [1., 0.];
@@ -1229,59 +1394,129 @@ mod tests {
     }
 
     #[test]
-    fn auto_only_gives_up_resolution_the_gpu_is_waited_for() {
-        let budget = Duration::from_micros(16_667);
-        let run = |wait_us: u64, frames: u32| {
-            let (mut gpu, mut scale) = (GpuShare::default(), auto_scale(4));
-            let mut total = 0;
-            for i in 0..frames {
-                scale.pick(0, true);
-                // Every third field is skipped while catching up.
-                let skipped = i % 3 == 0;
-                total += wait_us * 1000;
-                if gpu.counts(total, Duration::ZERO, budget, true) {
-                    scale.frame_paced(Duration::from_millis(19), budget, skipped, budget * 2);
-                }
-            }
-            scale.pick(0, true)
-        };
-        assert_eq!(run(330, 2000), 4);
-        assert!(run(5300, 2000) < 4);
-        // The counter restarts when the core's profile is taken.
-        let mut gpu = GpuShare { share: 0., seen: u64::MAX };
-        assert!(gpu.counts(0, Duration::ZERO, budget, false));
-        assert_eq!((gpu.share, gpu.seen), (0., 0));
-    }
-
-    #[test]
-    fn auto_climbs_to_four_in_a_busy_game_and_further_in_a_light_one() {
-        let budget = Duration::from_micros(16_667);
-        let run = |work_us: u64| {
-            let mut scale = auto_scale(2);
-            for _ in 0..6000 {
-                let now = scale.pick(0, true);
-                scale.set_max(auto_ceiling(8, now, scale.load()));
-                scale.frame_paced(Duration::from_micros(work_us), budget, false, Duration::ZERO);
-            }
-            scale.pick(0, true)
-        };
-        assert_eq!(run(13_300), 4);
-        assert_eq!(run(5_000), 8);
-        // A lower device limit and a fixed choice are respected.
-        assert_eq!(auto_ceiling(3, 3, Some(0.9)), 3);
-        assert_eq!(auto_ceiling(8, 6, None), 8);
-        assert_eq!(auto_ceiling(8, 6, Some(0.9)), 6);
-    }
-
-    #[test]
     fn only_games_that_need_a_nunchuk_get_one() {
-        for id in [b"SB4E", b"SB4P", b"RMGP", b"RZDP", b"RM3E", b"R3ME"] {
+        for id in [b"SB4E", b"SB4P", b"RMGP", b"RZDP", b"RM3E", b"R3ME", b"RFCP", b"R2VP", b"SOUE"] {
             assert!(needs_nunchuk(id));
         }
         // Mario Kart Wii, Tatsunoko vs. Capcom and an empty drive.
         for id in [b"RMCP", b"STKE", b"\0\0\0\0"] {
             assert!(!needs_nunchuk(id));
         }
+    }
+
+    #[test]
+    fn a_remote_held_across_feels_like_a_gamepad() {
+        use aruangcx::buttons as g;
+        use aruanpsx::buttons as b;
+        for (id, grip) in [
+            (b"R7PP", Grip::Both), (b"SMNP", Grip::Sideways), (b"SF8E", Grip::Sideways),
+            (b"RMGP", Grip::Nunchuk), (b"RMCP", Grip::Upright), (b"STKE", Grip::Upright),
+            (b"REXP", Grip::Wheel),
+            (b"\0\0\0\0", Grip::Upright),
+        ] {
+            assert_eq!(Grip::of(id), grip);
+            assert_eq!(grip.rest().is_some(), !matches!(grip, Grip::Upright | Grip::Nunchuk));
+        }
+        let press = |grip, held: u16, stick, key: Option<egui::Key>| {
+            let down = |k| Some(k) == key;
+            let mut pad = controller(held, stick, [0.; 2], down);
+            let way = sideways_controls(&mut pad, grip, held, down);
+            assert_eq!((pad.stick, pad.triggers[1]), ([128; 2], 0));
+            (pad.buttons, way)
+        };
+        // The stick, the d-pad and the keys do the same, also at an angle.
+        for (dpad, stick, key, button) in [
+            (b::UP, [0., 1.], egui::Key::W, g::RIGHT),
+            (b::RIGHT, [1., 0.], egui::Key::D, g::DOWN),
+            (b::DOWN, [0., -1.], egui::Key::S, g::LEFT),
+            (b::LEFT, [-1., 0.], egui::Key::A, g::UP),
+        ] {
+            for grip in [Grip::Sideways, Grip::Both] {
+                assert_eq!(press(grip, dpad, [0.; 2], None).0, button);
+                assert_eq!(press(grip, 0, stick, None).0, button);
+                assert_eq!(press(grip, 0, [0.; 2], Some(key)).0, button);
+            }
+        }
+        assert_eq!(press(Grip::Sideways, 0, [0.7, 0.7], None).0, g::DOWN | g::RIGHT);
+        // A resting stick is none, and the d-pad wins against it.
+        assert_eq!(press(Grip::Both, 0, [0.1, -0.1], None), (0, [0.; 2]));
+        assert_eq!(press(Grip::Both, b::LEFT, [1., 0.], None), (g::UP, [-1., 0.]));
+        let faces = [b::CROSS, b::SQUARE, b::CIRCLE, b::TRIANGLE];
+        for (grip, native) in [(Grip::Sideways, [g::Y, g::X, g::A, g::B]), (Grip::Both, [g::A, g::X, g::Y, g::B])] {
+            assert_eq!(faces.map(|face| press(grip, face, [0.; 2], None).0), native);
+        }
+        for (held, native) in [
+            (b::R1, g::C), (b::R2, g::C), (b::L2, g::L), (b::START, g::START),
+            (b::SELECT, g::MINUS), (b::SELECT | b::START, g::HOME), (b::L1, 0),
+        ] {
+            assert_eq!(press(Grip::Sideways, held, [0.; 2], None).0, native);
+        }
+        // A wheel is turned with either stick, and only the d-pad presses directions.
+        let turn = |grip, main, c| {
+            let mut pad = controller(0, main, c, |_| false);
+            sideways_controls(&mut pad, grip, 0, |_| false);
+            (pad.buttons, pad.c_stick)
+        };
+        for (stick, tilt) in [
+            ([0., 0.], [128, 128]), ([1., 0.], [128, 1]), ([-1., 0.], [128, 255]),
+            ([0., 1.], [255, 128]), ([0., -1.], [0, 128]),
+        ] {
+            assert_eq!(turn(Grip::Wheel, stick, [0.; 2]).1, tilt);
+            assert_eq!(turn(Grip::Wheel, [0.; 2], stick), (0, tilt));
+            assert_eq!(turn(Grip::Sideways, [0.; 2], stick), (0, tilt));
+        }
+        assert_eq!(press(Grip::Wheel, b::UP, [0.; 2], None).0, g::RIGHT);
+        for (held, stick, buttons) in [
+            (0, [1., 0.], 0), (0, [0.7, 0.7], 0), (0, [0., 1.], g::RIGHT), (0, [0.1, -1.], g::LEFT),
+            (b::CROSS, [1., 0.], g::Y), (b::CROSS, [0., 1.], g::Y), (b::SQUARE, [0., -1.], g::X),
+        ] {
+            assert_eq!(press(Grip::Wheel, held, stick, None).0, buttons);
+        }
+    }
+
+    #[test]
+    fn the_left_stick_moves_the_glove_of_a_game_with_pointing_menus() {
+        use egui::{Context, Event, RawInput, Rect, pos2};
+        let ctx = Context::default();
+        let image = Rect::from_min_max(pos2(0., 0.), pos2(640., 480.));
+        let uv = Rect::from_min_max(pos2(0., 0.), pos2(1., 1.));
+        let mut session = Session {
+            shared: Arc::new(Shared { wii: true, grip: Mutex::new(Grip::Both), ..Default::default() }),
+            game: PathBuf::new(), gamepad: psx::Gamepad::new(),
+            worker: None, mouse_armed: false,
+            overlay: Default::default(), inset: (false, 0.), glove: [0.5; 2],
+        };
+        let mut time = 0.;
+        let mut frame = |s: &mut Session, stick: [f32; 2], events: Vec<Event>| {
+            time += 0.05;
+            s.gamepad.router.sticks[0] = stick;
+            let input = RawInput {
+                screen_rect: Some(image), events, focused: true, time: Some(time), ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| s.input(ui, Some((image, uv))));
+            s.shared.pointer.lock().unwrap().unwrap()
+        };
+        assert_eq!(frame(&mut session, [0.; 2], vec![]), [0.5; 2]);
+        let mut last = [0.5; 2];
+        for _ in 0..4 {
+            let at = frame(&mut session, [1., 1.], vec![]);
+            assert!(at[0] > last[0] && at[1] < last[1], "{at:?}");
+            last = at;
+        }
+        // It stays where the stick left it and never leaves the picture.
+        assert_eq!(frame(&mut session, [0.; 2], vec![]), last);
+        for _ in 0..200 {
+            last = frame(&mut session, [1., 1.], vec![]);
+        }
+        assert_eq!(last, [0.98, 0.02]);
+        // The mouse takes over, and the stick goes on from there.
+        frame(&mut session, [0.; 2], vec![Event::PointerMoved(pos2(10., 10.))]);
+        assert_eq!(frame(&mut session, [0.; 2], vec![Event::PointerMoved(pos2(320., 240.))]), [0.5; 2]);
+        assert_eq!(frame(&mut session, [0.; 2], vec![]), [0.5; 2]);
+        assert!(frame(&mut session, [-1., 0.], vec![])[0] < 0.5);
+        // Nobody plays: the remote rests and does not see the screen.
+        session.release_input();
+        assert!(session.shared.pointer.lock().unwrap().is_none());
     }
 
     #[test]
@@ -1418,7 +1653,6 @@ mod tests {
         let mut emu = super::super::EmuView::new();
         emu.loaded_key = Some(super::super::GCN_SECTION.into());
         emu.launch(&crate::settings::Emulation::default(), &game);
-        assert!(emu.embedded_fallback.is_none());
         let session = emu.launch_rx.take().unwrap()
             .recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
         let super::super::Session::Gcn(s) = session else { panic!("wrong handler") };
@@ -1434,7 +1668,6 @@ mod tests {
         let mut emu = super::super::EmuView::new();
         emu.loaded_key = Some(std::env::var("AES_GCX_SECTION").unwrap());
         emu.launch(&crate::settings::Emulation::default(), &game);
-        assert!(emu.embedded_fallback.is_none());
         let session = emu.launch_rx.take().unwrap().recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
         let super::super::Session::Gcn(s) = session else { panic!("wrong handler") };
         let target: u64 = std::env::var("AES_GCX_PRESENTATIONS").unwrap().parse().unwrap();
@@ -1471,7 +1704,6 @@ mod tests {
         let mut emu = super::super::EmuView::new();
         emu.loaded_key = Some(super::super::GCN_SECTION.into());
         emu.launch(&crate::settings::Emulation::default(), &game);
-        assert!(emu.embedded_fallback.is_none());
         let session = emu
             .launch_rx
             .take()

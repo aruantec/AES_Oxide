@@ -957,7 +957,7 @@ pub fn ps4_is_installed_folder(dir: &Path) -> bool {
 }
 
 /// `\b[A-Z]{4}\d{5}\b` — CUSA/PCAS/PPSA-style PS4 title ids, a token
-/// anywhere in the text (shadPS4 dumps are named `CUSA12345 - Title`).
+/// anywhere in the text (dumps are named `CUSA12345 - Title`).
 pub(crate) fn ps4_title_id_token(s: &str) -> Option<String> {
     let b = s.as_bytes();
     // Same guard — a <9-byte name whose first 4 letters are all alpha
@@ -976,39 +976,6 @@ pub(crate) fn ps4_title_id_token(s: &str) -> Option<String> {
                 && b[i + 4..i + 9].iter().all(|c| c.is_ascii_digit())
         })
         .map(|i| s[i..i + 9].to_uppercase())
-}
-
-/// TITLE_ID + APP_VER for a PS4 rom — `sce_sys/param.sfo` first,
-/// then a title-id token from the path segments.
-pub(crate) fn ps4_ids(path: &Path) -> (Option<String>, Option<String>) {
-    let roots: Vec<PathBuf> = if path.is_dir() {
-        vec![path.to_path_buf()]
-    } else {
-        path.ancestors()
-            .skip(1)
-            .take(3)
-            .map(|d| d.to_path_buf())
-            .collect()
-    };
-    let mut tid = None;
-    let mut ver = None;
-    for root in &roots {
-        for sfo in ps4_sfo_candidates(root) {
-            if tid.is_none() {
-                tid = sfo_value(&sfo, "TITLE_ID");
-            }
-            if ver.is_none() {
-                ver = sfo_value(&sfo, "APP_VER");
-            }
-        }
-    }
-    if tid.is_none() {
-        tid = path
-            .ancestors()
-            .filter_map(|a| a.file_name().and_then(|n| n.to_str()))
-            .find_map(ps4_title_id_token);
-    }
-    (tid, ver)
 }
 
 /// ClearAlbumCache — drop the fetch sidecars (`{key}.img` cover +
@@ -2583,85 +2550,6 @@ fn wiiu_title(path: &Path) -> Option<String> {
     }
     let t = out.trim();
     (t.len() >= 2).then(|| t.to_string())
-}
-
-/// `WiiUInstalledGameHelper.GetTitleId` + `ExtractTitleIdFromText` —
-/// `<title_id>` out of the installed package's meta.xml first, else a
-/// 16-hex (or `XXXXXXXX-_XXXXXXXX`) token embedded in the path.
-/// Normalized to Cemu's `XXXXXXXX-XXXXXXXX` display form
-/// (CemuTitleIdHelper.NormalizeDisplayTitleId).
-pub fn wiiu_title_id(path: &Path) -> Option<String> {
-    if let Some(dir) = wiiu_installed_dir(path) {
-        if let Some(xml_path) = wiiu_meta_xml(dir) {
-            if let Ok(xml) = std::fs::read_to_string(xml_path) {
-                if let Some(v) = wiiu_tag(&xml, "title_id") {
-                    if let Some(tid) = crate::emulation::cemu_gpack::normalize_display_title_id(&v) {
-                        return Some(tid);
-                    }
-                }
-            }
-        }
-    }
-    wiiu_title_id_in(&path.to_string_lossy()).or_else(|| {
-        path.file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(wiiu_title_id_in)
-    })
-}
-
-/// Cached-first variant for the overlay — Lacrima's
-/// `ResolveWiiUTitleId`: metadata cache (`WiiUTitleId`) wins, then
-/// the live helper, persisted back into the `.meta` doc.
-pub fn wiiu_title_id_cached(rom: &Path) -> Option<String> {
-    if let Some(doc) = load_meta(rom) {
-        if let Some(tid) = crate::emulation::cemu_gpack::normalize_display_title_id(&doc.wiiu_title_id) {
-            return Some(tid);
-        }
-    }
-    let live = wiiu_title_id(rom)?;
-    // Persist like GenericAlbumNormalizer's metadata cache write.
-    let mut doc = load_meta(rom).unwrap_or_default();
-    if doc.wiiu_title_id.trim().is_empty() {
-        doc.wiiu_title_id = live.clone();
-        let _ = save_meta(rom, &doc);
-    }
-    Some(live)
-}
-
-/// `TitleIdTextRegex` — a maximal hex/`-`/`_` run whose hex digits
-/// total exactly 16, with at most one separator sitting at position
-/// 8 (the `XXXXXXXX-XXXXXXXX` / contiguous forms).
-fn wiiu_title_id_in(text: &str) -> Option<String> {
-    let is_tok = |c: char| c.is_ascii_hexdigit() || c == '-' || c == '_';
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if !is_tok(chars[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < chars.len() && is_tok(chars[i]) {
-            i += 1;
-        }
-        let run: String = chars[start..i].iter().collect();
-        let hex: String = run.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-        let seps: Vec<usize> = run
-            .char_indices()
-            .filter(|(_, c)| *c == '-' || *c == '_')
-            .map(|(i, _)| i)
-            .collect();
-        let ok = hex.len() == 16
-            && match seps.as_slice() {
-                [] => true,
-                [pos] => *pos == 8,
-                _ => false,
-            };
-        if ok {
-            return crate::emulation::cemu_gpack::normalize_display_title_id(&hex);
-        }
-    }
-    None
 }
 
 // ------------------------------------------------------------------
@@ -6713,22 +6601,14 @@ mod tests {
         .unwrap();
         // Package dir itself.
         assert_eq!(wiiu_title(&pkg).as_deref(), Some("Test Quest"));
-        assert_eq!(wiiu_title_id(&pkg).as_deref(), Some("00050000-10101A00"));
         // The .rpx inside code/ resolves via the grandparent walk.
         let rpx = pkg.join("code").join("game.rpx");
         std::fs::write(&rpx, b"bin").unwrap();
         assert_eq!(wiiu_title(&rpx).as_deref(), Some("Test Quest"));
-        assert_eq!(wiiu_title_id(&rpx).as_deref(), Some("00050000-10101A00"));
         // A bare .wud outside a package → cleaned stem.
         let wud = dir.join("Great Game 00050000101ABC00.wud");
         std::fs::write(&wud, b"bin").unwrap();
         assert_eq!(wiiu_title(&wud).as_deref(), Some("Great Game"));
-        // …and its title id comes from the filename token.
-        assert_eq!(wiiu_title_id(&wud).as_deref(), Some("00050000-101ABC00"));
-        // Hex noise under 16 digits is not a title id.
-        let plain = dir.join("No Id Here.wud");
-        std::fs::write(&plain, b"bin").unwrap();
-        assert_eq!(wiiu_title_id(&plain), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

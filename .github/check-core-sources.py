@@ -6,7 +6,8 @@ import sys
 REPOS = {
     'aes-companion': 'AES_Companion',
     'aruanarcade': 'AES_Arcade',
-    'aruanbox': 'AES_DOS',
+    'aruandos': 'AES_DOS',
+    'aruanbox': 'AES_XBOX',
     'aruanbx': 'AES_BX',
     'aruancpsx': 'AES_CPS-X',
     'aruangcx': 'AES_GCX',

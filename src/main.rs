@@ -766,15 +766,57 @@ mod win_dpi_defer {
         unsafe { DefSubclassProc(hwnd, umsg, wparam, lparam) }
     }
 
+    fn root_hwnd(window: &impl raw_window_handle::HasWindowHandle) -> Option<HWND> {
+        let raw_window_handle::RawWindowHandle::Win32(win) = window.window_handle().ok()?.as_raw()
+            else { return None };
+        Some(HWND(win.hwnd.get() as *mut core::ffi::c_void))
+    }
+
+    fn center_origin(work: RECT, outer: RECT) -> (i32, i32) {
+        let dx = (work.right - work.left) - (outer.right - outer.left);
+        let dy = (work.bottom - work.top) - (outer.bottom - outer.top);
+        (work.left + (dx.max(0) + 1) / 2, work.top + (dy.max(0) + 1) / 2)
+    }
+
+    /// Keep both rectangles in physical pixels, including on mixed-DPI desktops.
+    pub fn center_window(window: &impl raw_window_handle::HasWindowHandle) -> bool {
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, IsZoomed, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        };
+        let Some(hwnd) = root_hwnd(window) else { return false };
+        let mut info = MONITORINFO::default();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut outer = RECT::default();
+        unsafe {
+            if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                return true;
+            }
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(hwnd, &mut outer).is_err() {
+                return false;
+            }
+            let (x, y) = center_origin(info.rcWork, outer);
+            (outer.left, outer.top) == (x, y) ||
+                SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_ok()
+        }
+    }
+
+    #[test]
+    fn pinned_launch_centers_outer_window_above_taskbar() {
+        let outer = RECT { left: 432, top: 128, right: 3117, bottom: 2016 };
+        let work = RECT { left: 0, top: 0, right: 3840, bottom: 2016 };
+        assert_eq!(center_origin(work, outer), (578, 64));
+        let secondary = RECT { left: -3840, top: 144, right: 0, bottom: 2160 };
+        assert_eq!(center_origin(secondary, outer), (-3262, 208));
+    }
+
     /// Subclass the root winit window — `SetWindowSubclass` keeps
     /// winit's own proc untouched and forwards through it.
     pub fn install(cc: &eframe::CreationContext<'_>) {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Ok(handle) = cc.window_handle() else { return };
-        let RawWindowHandle::Win32(win) = handle.as_raw() else {
-            return;
-        };
-        let hwnd = HWND(win.hwnd.get() as *mut core::ffi::c_void);
+        let Some(hwnd) = root_hwnd(cc) else { return };
         let _ = unsafe { SetWindowSubclass(hwnd, Some(proc), 0xA25_0DF1, 0) };
     }
 }
@@ -986,6 +1028,8 @@ struct AesRustApp {
     icons: icons::MenuIcons,
     menu_scales: [f32; 4],
     centered: bool,
+    #[cfg(windows)]
+    check_launch_position: Option<std::time::Instant>,
     /// Armed by the title-bar switch button; drives the crossfade.
     mode_switch: Option<ModeSwitch>,
     /// When the last mode switch applied its geometry — the size mirror
@@ -2136,7 +2180,7 @@ impl AesRustApp {
         let have_light_font = defs.font_data.contains_key("segoe-light");
         cc.egui_ctx.set_fonts(defs);
         boot_mark("fonts loaded");
-        emulation::prepare_ps2(&settings.emulation);
+        emulation::prepare_cores(&settings.emulation);
         let mut transport = transport::Transport::new();
         transport.cover_layout = settings.carousel.layout_mode.min(3);
         transport.repeat = match settings.audio.repeat_mode {
@@ -2191,6 +2235,8 @@ impl AesRustApp {
             companion: Default::default(),
             icons: icons::load(&cc.egui_ctx),
             menu_scales: [0.0; 4],
+            #[cfg(windows)]
+            check_launch_position: None,
             // Positions are session-only so this is always None on a
             // fresh launch → the work-area centering below runs.
             centered: if settings.window.mini {
@@ -2385,6 +2431,13 @@ impl AesRustApp {
                     app.restore_album = Some(key);
                 }
             }
+        }
+        // eframe shows the window before applying first-frame viewport
+        // commands. Give the shell a centered restore rect from the start.
+        #[cfg(windows)]
+        if !app.centered {
+            app.centered = win_dpi_defer::center_window(cc);
+            app.check_launch_position = Some(std::time::Instant::now());
         }
         boot_mark("app::new done");
         app
@@ -3107,7 +3160,35 @@ impl eframe::App for AesRustApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(windows)]
-        if self.remote_tray.is_some() { return; }
+        {
+            if self.remote_tray.is_some() {
+                self.check_launch_position = None;
+                return;
+            }
+            // A taskbar launcher can restore a cascaded position after show.
+            // Check once, and yield immediately to user input or a mode change.
+            if let Some(start) = self.check_launch_position {
+                let elapsed = start.elapsed();
+                let delay = std::time::Duration::from_millis(350);
+                if ui.ctx().cumulative_frame_nr() == 0 {
+                    // First-frame setup can be slow while the window is hidden.
+                    self.check_launch_position = Some(std::time::Instant::now());
+                    ui.ctx().request_repaint();
+                } else if self.mode_switch.is_some() || self.switch_settle.is_some()
+                    || elapsed.as_secs() >= 2
+                    || ui.ctx().input(|i| i.pointer.any_down() || i.pointer.any_pressed()
+                        || i.viewport().fullscreen == Some(true) || i.viewport().minimized == Some(true)
+                        || i.viewport().maximized == Some(true))
+                {
+                    self.check_launch_position = None;
+                } else if elapsed >= delay {
+                    self.check_launch_position = None;
+                    win_dpi_defer::center_window(frame);
+                } else {
+                    ui.ctx().request_repaint_after(delay - elapsed);
+                }
+            }
+        }
         gpu_recovery::notice(ui.ctx());
         let _ = frame; // only the unix miniwin path below uses it
         icons::set_custom_cursor(ui.ctx(), self.settings.ui.custom_cursor);
@@ -3219,8 +3300,8 @@ impl AesRustApp {
                 boot_mark(&format!("frame {n} built"));
             }
         }
-        // Center the window once, before it is shown — on the work
-        // area (screen minus the taskbar), not the full monitor.
+        // Center on a mode switch without a prior position, or on launch
+        // on platforms without native pre-show positioning.
         if !self.centered {
             if let Some(wa) = work_area_rect(ui.ctx()) {
                 let size = ui.max_rect().size();
@@ -4726,7 +4807,6 @@ impl AesRustApp {
                     && !egui::Popup::is_any_open(ui.ctx())
                     && !emu.editor.is_open()
                     && !emu.game_editor_open()
-                    && !emu.cemu_packs.is_open()
                     && !emu.prof_prompt.is_open()
                     && !emu.render_open
                     && !emu.mapping.open
@@ -7763,8 +7843,6 @@ fn music_view(
         | carousel::Action::ClearCache
         | carousel::Action::Patches(_)
         | carousel::Action::CustomConfig(_)
-        | carousel::Action::Cheats(_)
-        | carousel::Action::GraphicPacks(_)
         | carousel::Action::Download(_)
         | carousel::Action::OpenFolder(_)
         | carousel::Action::Uninstall(_)

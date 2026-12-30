@@ -186,7 +186,7 @@ Select a screenshot to see the full AES window.
   through the GPU. On Saturn and Dreamcast, choose a smoothing filter for 2D artwork or
   keep the game's original look.
 - **External emulators** — Choose an available external handler in the system's
-  settings card, including Flycast for Dreamcast and Dolphin for GameCube and Wii.
+  settings card: Xenia for Xbox 360, RPCS3 for PlayStation 3 and Eden for Switch.
 
 ## Music and media
 
@@ -295,14 +295,14 @@ Text fields capture their own keys while focused — no shortcuts fire while typ
 
 ## Built-in emulation cores
 
-These cores run inside AES. If an unpinned Dreamcast game fails to load, AES
-retries with Flycast. For other systems, choose an available external handler
-in the system settings if you want to use one.
+These cores run inside AES and need no other emulator. Xbox 360, PlayStation 3 and
+Switch games run in an external emulator that AES downloads and starts for you.
 
 | Section | Core | What it needs |
 |---|---|---|
-| GameCube | AruanGCX | Raw ISO or GCM discs and DOL executables. Dolphin remains available for NKit and compressed images. |
+| GameCube | AruanGCX | Raw ISO or GCM discs and DOL executables. Convert NKit and compressed images to ISO first. |
 | PS2 | AruanPS2 | Use **Folder** to open `Emulators\PS2\AruanPS2\bios`. Select a 4 MiB `.BIN` or `.ROM0` BIOS from the list or with **Browse**. Keep matching companion files alongside it. **Clear** restores **Auto**. With firmware, Auto uses the BIOS startup and disc logo sequence before switching to the native disc loader. The logo runs at native resolution to avoid edge artifacts. Gameplay resumes at the selected scale. An explicit BIOS selection keeps firmware in control and can stop at the disc check. **Built-in startup** skips the animation. **System** follows your OS language with English as the fallback. A manual language choice takes effect at the next launch. The screen menu supports 1x to 8x GPU rendering. Auto and built-in startup share an 8 MiB PS2 memory card in slot 1. In-game saves persist in `AruanPS2\saves\slot1.ps2` independently of save states. Text files in `AruanPS2\Patches` add cheats or higher frame rates: right-click a game and choose **Patches**, or use the menu of the running game. The folder holds a guide to the format and the patch that comes with AES: Rayman 2: Revolution (USA) at 60 FPS. Change it there, or delete the file to get the original back. PCSX2 remains selectable separately. |
+| Xbox | AruanBox | Your own Flash BIOS, MCPX ROM, EEPROM and hard disk image, selected on the Xbox handler card. Discs start on Windows x64 with **Windows Hypervisor Platform** enabled. |
 | PSX | AruanPSX | Nothing — it boots with **AES-PSX**, our own built-in BIOS (AruanBX), written from public hardware documentation with no Sony code. BIOS dumps (`scph*.bin`) dropped in `Emulators\PSX\AruanPSX\bios` appear in the BIOS selector on the AruanPSX row |
 | CPS1-3 | AruanCPSX | Nothing — CPS-1, CPS-2 and CPS-3 sets run as-is |
 | Arcade | AruanArcade and AruanModelX | Add compatible Capcom, Sega, SSV, Neo Geo MVS or Namco System 12 sets. Select adds a credit. The GPU screen menu for System 12 includes internal resolution and texture filtering. The screen menu offers a Smooth Edges filter and shaders. AruanArcade reports a native error when it cannot run a set. |
@@ -314,7 +314,7 @@ in the system settings if you want to use one.
 | GENESIS | AruanGEN | Nothing — Mega Drive / Genesis cartridges (`.md`, `.gen`, `.bin`, `.smd`, plain or zipped) run as-is. Battery saves (SRAM, EEPROM) live in `Emulators\GENESIS\AruanGEN\saves`; a `.srm` (or `.sav`) file next to the ROM under the same name is imported on the first launch. 32X games belong in the Sega 32X section. This core does not open SG-1000 games or `.7z` archives. |
 | SEGACD | AruanGEN | Open a `.chd`, `.cue` or `.iso` in the Sega CD section. Keep track files beside their cue sheet. No BIOS dump is required. Backup RAM is stored in `Emulators\SEGACD\AruanGEN\saves` as `.brm` files. |
 | DC (arcade) | AruanGEN | Add supported NAOMI and Atomiswave `.zip` sets to Dreamcast. AES detects the board. Use Select to insert a credit and the left stick or D-pad to move. |
-| DC | AruanGEN | Open a `.gdi` with its track files or a DiscJuggler `.cdi`. Use Flycast for `.chd`, `.cue` or `.iso`. The built-in boot option needs no BIOS. See [Dreamcast settings](#dreamcast-settings) for the optional console BIOS and VMU saves. |
+| DC | AruanGEN | Open a `.gdi` with its track files or a DiscJuggler `.cdi`. Convert `.chd`, `.cue` or `.iso` images to `.gdi` first. The built-in boot option needs no BIOS. See [Dreamcast settings](#dreamcast-settings) for the optional console BIOS and VMU saves. |
 | 32X | AruanGEN | Nothing — 32X cartridges (`.32x`, `.bin` with a 32X header, plain or zipped) boot with AruanGEN's own start-up code; no BIOS is needed. Optionally, Sega's three boot ROMs (`32X_G_BIOS.BIN`, `32X_M_BIOS.BIN`, `32X_S_BIOS.BIN`, any case) dropped in `Emulators\32X\AruanGEN\bios` make **Real BIOS** available in the BIOS selector on the AruanGEN row (Built-in stays the default; if the files go missing the built-in start-up is used). Battery saves live in `Emulators\32X\AruanGEN\saves`; a `.srm` (or `.sav`) file next to the ROM under the same name is imported on the first launch. `.7z` archives are unsupported. |
 | SATURN | AruanGEN | Nothing — discs boot with AruanGEN's own start-up code, no BIOS needed (region-free). Discs as `.cue` (BIN / ISO data, BIN / WAV / MP3 / FLAC audio tracks), `.ccd` + `.img`, `.mds` + `.mdf`, plain `.iso` / `.bin`, or packed in `.7z` / `.zip` (extracted once to a temp folder); `.rar` and `.chd` are unsupported. Optionally, a 512 KiB boot ROM (`saturn_bios.bin`, `sega_101.bin` or `mpr-17933.bin`, any case) dropped in `Emulators\SATURN\AruanGEN\bios` makes **Real BIOS** available in the BIOS selector on the AruanGEN row (untested; Built-in stays the default). Backup RAM is saved per game in `Emulators\SATURN\AruanGEN\saves` (`<product number>.bkr`). Drawn on the graphics card at up to 4x (software renderer as the fallback). Some games may still fail to boot. |
 
@@ -417,8 +417,7 @@ they're prepared.
 
 ### GameCube settings
 
-AruanGCX is the GameCube default. An explicit handler choice takes priority. Wii keeps its
-own selection. Right-click the game to change **Internal Resolution** or **GameCube Filters**.
+AruanGCX runs the GameCube, Wii and Wii U sections. Right-click the game to change **Internal Resolution** or **GameCube Filters**.
 Auto adjusts GPU resolution to the current load. Software rendering runs at native resolution.
 
 Use WASD for the main stick, IJKL for the C-stick and arrows for the D-pad. Z, X, C and V
@@ -448,13 +447,14 @@ with Avalonia UI.
 ## Build
 
 For local builds, clone [AES_PS4](https://github.com/aruantec/AES_PS4) to
-`../AruanPS4` (including `system-avc`) and
+`../AruanPS4` (including `system-avc` and `native`),
+[AES_XBOX](https://github.com/aruantec/AES_XBOX) to `../AruanBox`,
+[AES_DOS](https://github.com/aruantec/AES_DOS) to `../AruanDOS` and
 [AES_Companion](https://github.com/aruantec/AES_Companion) to `../AESCompanion`.
 Cargo embeds the phone server and its web interface in AES.
 GitHub Actions resolves each repository's `main` branch and pins those revisions
-in the runner's lockfile. Both PS4 crates use the same revision.
-In **Settings → Emulation → PlayStation 4**, choose **Set default** on the
-**AruanPS4 (diagnostics)** row to use it. shadPS4 remains the initial default.
+in the runner's lockfile. All PS4 crates use the same revision.
+AruanPS4 runs the PlayStation 4 section.
 
 Cargo fetches the other embedded cores from their GitHub repositories at the
 revisions recorded in `Cargo.lock`. A fresh checkout needs network access

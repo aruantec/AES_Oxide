@@ -181,9 +181,10 @@ impl Router {
         self.samples[i] = raw;
         if self.menu_enabled {
             self.menu_bits |= raw.held;
-            let y = raw.sticks[0][1];
-            if y > 0.6 { self.menu_bits |= 1<<4; }
-            if y < -0.6 { self.menu_bits |= 1<<6; }
+            let [x, y] = raw.sticks[0];
+            for (far, bit) in [(y > 0.6, 4), (x > 0.6, 5), (y < -0.6, 6), (x < -0.6, 7)] {
+                if far { self.menu_bits |= 1 << bit; }
+            }
             const BOTH: u16 = aruanps2::pad::BTN_L3 | aruanps2::pad::BTN_R3;
             if raw.held & BOTH == BOTH {
                 self.menu_chord = true;
@@ -258,6 +259,7 @@ impl Session {
             Self::External(_) => return None,
             Self::Psx(s) => &mut s.gamepad,
             Self::Ps4(s) => &mut s.gamepad,
+            Self::Xbox(s) => &mut s.gamepad,
             Self::Ps2(s) => &mut s.gamepad,
             Self::Psp(s) => &mut s.gamepad,
             Self::Gcn(s) => &mut s.gamepad,
@@ -306,6 +308,10 @@ impl Session {
             return t;
         }
         match self {
+            Self::Xbox(_) => {
+                t[..4].copy_from_slice(&["Back", "L3", "R3", "Start"]);
+                t[8..].copy_from_slice(&["LT", "RT", "White", "Black", "Y", "B", "A", "X"]);
+            }
             Self::Ps4(_) => {
                 t[0] = "Touchpad";
                 t[1] = "L3";

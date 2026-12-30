@@ -482,7 +482,7 @@ fn run(
     // naming the render node as main_device. Without the device
     // tranche Mesa's wayland EGL can't resolve a GPU ("failed to get
     // driver name for fd -1") and clients fall back to llvmpipe —
-    // xemu's GL display path then dies on a create_display_image
+    // some GL display paths then die on a create_display_image
     // assertion.
     let mut dmabuf_state = DmabufState::new();
     if let Some((r, path)) = renderer.as_ref() {
@@ -1544,7 +1544,7 @@ impl XwmHandler for Comp {
         _reorder: Option<Reorder>,
     ) {
         // We own the layout: managed windows stay inside the virtual
-        // output. Clients that restore a remembered geometry (Flycast
+        // output. Clients that restore a remembered geometry (one
         // maps at 2559x1380) get clamped to the output and resize to
         // the notified size.
         let out = self
